@@ -158,7 +158,9 @@ one explicitly, skipping persistent reservations. Removing a letter alone
 does not prevent reassignment on discovery. Explicit GPT restrictions still
 exclude the partition. A failed assignment leaves the volume interface enabled.
 
-Run `cargo run -p ext4ctl -- --help` for commands and arguments. Use `volumes`
+Run `cargo run -p ext4ctl -- --help` for Windows administration. Build independent
+commands with `cargo build -p ext4ctl --bins` and invoke the `.exe` names explicitly
+where shell aliases or other installations would take precedence. Use `volumes`
 to find a mounted filesystem's UUID and `whoami` to inspect the effective user
 and primary group.
 
@@ -194,16 +196,18 @@ applied generations in `identity show`. `NotSaved` means no change was accepted.
 
 ### File and directory permissions
 
-`ext4ctl chmod show <path>` reads the nine rwx bits. `ext4ctl chmod <mode> <path>`
+`stat.exe -c %a <path>` reads permissions including special bits. Use `-L` to
+follow the final symbolic link. `chmod.exe <mode> <path>...`
 applies an octal mode such as `755` or symbolic edits such as `u+x` and
 `u=rw,go=r`. Omitted classes mean all users. `X` selects directories and
 files with an execute bit set. Quote comma-separated modes in PowerShell.
 
-The command follows the path and uses one handle for the query and DACL
+`chmod.exe` follows a named link and skips links found during `-R` traversal.
+It uses one handle for the query and DACL
 replacement. Changes require `WRITE_DAC`. Special bits remain unchanged.
 An extended access ACL cannot be represented by these three classes, so the
 command rejects it. Serialize concurrent permission edits to avoid overwriting
-another writer's changes. After an uncertain outcome, check `chmod show`
+another writer's changes. After an uncertain outcome, check `stat.exe -L -c %a`
 before retrying.
 
 ### Mounted-session policy
@@ -233,8 +237,10 @@ requests are unavailable.
 Changing either setting requires an empty directory and attribute-write access.
 The two settings are mutually exclusive.
 
-- `casefold` uses the filesystem's declared encoding and forces case-insensitive lookup.
-- `case-sensitive` requires exact spelling on Windows. Directories created through
+- `chattr.exe +F <directory>` enables casefold using the filesystem's declared
+  encoding and forces case-insensitive lookup. Use `-F` to disable it. Check the
+  `F` flag with `lsattr.exe -d <directory>` before retrying an uncertain change.
+- `ext4ctl case-sensitive` requires exact spelling on Windows. Directories created through
   Windows inherit the marker. Linux ignores it. Without the marker or casefold,
   ordinary Windows lookup tries exact spelling before case-insensitive or short-name matches.
 

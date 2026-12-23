@@ -23,3 +23,65 @@ fn scheduled_trim_needs_a_filesystem_uuid() -> std::io::Result<()> {
     assert!(String::from_utf8_lossy(&invalid.stderr).contains("invalid filesystem UUID"));
     Ok(())
 }
+
+/// # Errors
+/// Propagates failure to execute a separately built command.
+/// # Panics
+/// No invalid mode or attribute may reach the file operation.
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "the process status and streams are asserted independently of spawn errors"
+)]
+#[test]
+fn file_commands_validate_before_submission() -> std::io::Result<()> {
+    for (program, args, message) in [
+        (
+            env!("CARGO_BIN_EXE_chmod"),
+            ["u+q", "absent"],
+            "invalid chmod mode",
+        ),
+        (
+            env!("CARGO_BIN_EXE_chattr"),
+            ["+Fi", "absent"],
+            "unsupported attribute",
+        ),
+        (
+            env!("CARGO_BIN_EXE_lsattr"),
+            ["-Q", "absent"],
+            "unknown option",
+        ),
+        (
+            env!("CARGO_BIN_EXE_stat"),
+            ["-Q", "absent"],
+            "unknown option",
+        ),
+    ] {
+        let help = Command::new(program).arg("--help").output()?;
+        assert!(help.status.success());
+        assert!(String::from_utf8_lossy(&help.stdout).contains("Usage:"));
+        let invalid = Command::new(program).args(args).output()?;
+        assert_eq!(invalid.status.code(), Some(1));
+        assert!(invalid.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&invalid.stderr).contains(message));
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns errors starting the command in the test environment.
+/// # Panics
+/// Failed lookups must not terminate processing of later operands.
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "both file diagnostics and the aggregate exit code belong to this CLI contract"
+)]
+#[test]
+fn chmod_continues_after_a_failed_lookup() -> std::io::Result<()> {
+    let output = Command::new(env!("CARGO_BIN_EXE_chmod"))
+        .args(["-x", "Cargo.toml/first", "Cargo.toml/second"])
+        .output()?;
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(errors.contains("first") && errors.contains("second"));
+    Ok(())
+}

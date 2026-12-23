@@ -1329,14 +1329,18 @@ fn exercise_io(
         }
     }
     println!("live filesystem I/O: verify execute access after chmod");
-    windows_host::change_file_mode(&alpha, |bits, _| bits | 0o100)?;
+    windows_host::change_file_mode(&alpha, windows_host::LinkMode::Follow, |bits, _| {
+        bits | 0o100
+    })?;
     if windows_host::file_mode(&alpha)? != 0o744 {
         return Err(io::Error::other("owner execute bit was not published").into());
     }
     let mut execute = OpenOptions::new();
     execute.access_mode(0x20); // FILE_EXECUTE
     windows_host::close_file(execute.open(&alpha)?)?;
-    windows_host::change_file_mode(&alpha, |bits, _| bits & !0o100)?;
+    windows_host::change_file_mode(&alpha, windows_host::LinkMode::Follow, |bits, _| {
+        bits & !0o100
+    })?;
     if windows_host::file_security(&alpha)? != descriptor {
         return Err(io::Error::other("chmod round trip changed the security descriptor").into());
     }

@@ -93,3 +93,111 @@ pub fn symbolic(mode: u16) -> String {
     }
     text
 }
+
+/// How directory operands contribute to the set of selected paths.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Selection {
+    /// Address only the named entries.
+    Named,
+    /// Apply to a whole hierarchy, skipping links discovered within it.
+    Tree,
+    /// List directory contents, optionally descending through real directories.
+    Contents {
+        /// Include dot-prefixed names.
+        hidden: bool,
+        /// Also list descendants of each directory entry.
+        recursive: bool,
+    },
+}
+
+/// Examines reparse points before deciding whether to enumerate a directory.
+fn redirect(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    meta.is_symlink()
+}
+
+/// Processes each operand independently. A failed child does not discard siblings.
+/// # Errors
+/// Empty paths are rejected before visiting anything. Per-entry failures set the exit status.
+pub fn visit_paths(
+    name: &str,
+    paths: &[String],
+    selection: Selection,
+    quiet: bool,
+    mut visit: impl FnMut(&Path, bool) -> Result<(), String>,
+) -> Result<ExitCode, String> {
+    if paths.is_empty() || paths.iter().any(String::is_empty) {
+        return Err("missing file operand".into());
+    }
+    let mut result = ExitCode::SUCCESS;
+    let mut fail = |path: &Path, message: String| {
+        if !quiet {
+            eprintln!("{name}: '{}': {message}", path.display());
+        }
+        result = ExitCode::FAILURE;
+    };
+    for root in paths {
+        let mut pending = vec![(std::path::PathBuf::from(root), true)];
+        while let Some((path, named)) = pending.pop() {
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(error) => {
+                    fail(&path, error.to_string());
+                    continue;
+                }
+            };
+            let link = redirect(&meta);
+            if link && !named && selection == Selection::Tree {
+                continue;
+            }
+            let directory = meta.is_dir() && !link;
+            let listing = matches!(selection, Selection::Contents { .. });
+            if !(directory && named && listing)
+                && let Err(error) = visit(&path, named)
+            {
+                fail(&path, error);
+            }
+            if !directory
+                || selection == Selection::Named
+                || (!named
+                    && matches!(
+                        selection,
+                        Selection::Contents {
+                            recursive: false,
+                            ..
+                        }
+                    ))
+            {
+                continue;
+            }
+            let entries = match std::fs::read_dir(&path) {
+                Ok(entries) => entries,
+                Err(error) => {
+                    fail(&path, error.to_string());
+                    continue;
+                }
+            };
+            let mut children = Vec::new();
+            for item in entries {
+                match item {
+                    Ok(child) => {
+                        if matches!(selection, Selection::Contents { hidden: false, .. })
+                            && child.file_name().as_encoded_bytes().starts_with(b".")
+                        {
+                            continue;
+                        }
+                        children.push((child.path(), false));
+                    }
+                    Err(error) => fail(&path, error.to_string()),
+                }
+            }
+            pending.extend(children.into_iter().rev());
+        }
+    }
+    Ok(result)
+}

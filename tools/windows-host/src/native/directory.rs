@@ -104,6 +104,7 @@ enum DirectoryControl<S> {
 /// failure carries the observed state instead.
 fn request<S: DirectoryControlState>(
     path: &Path,
+    links: crate::LinkMode,
     action: DirectoryControl<S>,
     exchange: impl FnOnce(&FileHandle, DirectoryControl<S>) -> io::Result<S>,
 ) -> Result<S, DirectoryControlError<S>> {
@@ -111,8 +112,18 @@ fn request<S: DirectoryControlState>(
         DirectoryControl::Query => FILE_READ_ATTRIBUTES,
         DirectoryControl::Set(_) => FILE_WRITE_ATTRIBUTES,
     };
-    let file = FileHandle::open(path, access, FILE_FLAG_BACKUP_SEMANTICS)
-        .map_err(DirectoryControlError::Preparation)?;
+    let file = FileHandle::open(
+        path,
+        access,
+        FILE_FLAG_BACKUP_SEMANTICS
+            | match links {
+                crate::LinkMode::Follow => 0,
+                crate::LinkMode::Itself => {
+                    windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT
+                }
+            },
+    )
+    .map_err(DirectoryControlError::Preparation)?;
     let result = exchange(&file, action);
     let close = file.close();
     match result {
@@ -224,15 +235,20 @@ pub fn set_directory_casefold(
     path: &Path,
     state: DirectoryCasefold,
 ) -> Result<DirectoryCasefold, DirectoryControlError<DirectoryCasefold>> {
-    request(path, DirectoryControl::Set(state), |file, _| {
-        control::exchange(
-            file,
-            ext4_control::SET_DIRECTORY_CASEFOLD_FSCTL,
-            &ext4_control::encode_casefold(state),
-            &mut [],
-        )
-        .map(|_| state)
-    })
+    request(
+        path,
+        crate::LinkMode::Itself,
+        DirectoryControl::Set(state),
+        |file, _| {
+            control::exchange(
+                file,
+                ext4_control::SET_DIRECTORY_CASEFOLD_FSCTL,
+                &ext4_control::encode_casefold(state),
+                &mut [],
+            )
+            .map(|_| state)
+        },
+    )
 }
 
 /// Observes the Windows case sensitivity of the directory selected by `path`.
@@ -242,7 +258,12 @@ pub fn set_directory_casefold(
 pub fn query_directory_case_sensitivity(
     path: &Path,
 ) -> Result<DirectoryCaseSensitivity, DirectoryControlError<DirectoryCaseSensitivity>> {
-    request(path, DirectoryControl::Query, case_sensitivity_exchange)
+    request(
+        path,
+        crate::LinkMode::Follow,
+        DirectoryControl::Query,
+        case_sensitivity_exchange,
+    )
 }
 /// Changes Windows case sensitivity through a retained attribute-write handle; no automatic retry
 /// occurs. The directory must be empty unless it already has the requested state.
@@ -255,6 +276,7 @@ pub fn set_directory_case_sensitivity(
 ) -> Result<DirectoryCaseSensitivity, DirectoryControlError<DirectoryCaseSensitivity>> {
     request(
         path,
+        crate::LinkMode::Follow,
         DirectoryControl::Set(state),
         case_sensitivity_exchange,
     )
