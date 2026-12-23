@@ -31,7 +31,14 @@ enum Action {
 /// A copy observes the current mode after all preceding edits.
 #[derive(Debug, Eq, PartialEq)]
 enum Source {
-    /// Explicit octal bits or symbolic permissions repeated across the classes.
+    /// Numeric assignment, retaining unmentioned directory setid bits for short octal operands.
+    Octal {
+        /// Bits after stripping any operator.
+        bits: u16,
+        /// A five-digit operand or explicit operator names the special bits too.
+        explicit: bool,
+    },
+    /// Symbolic permissions repeated across the classes.
     Bits {
         /// Unconditional rwx bits.
         mask: u16,
@@ -46,23 +53,28 @@ impl FromStr for Change {
     type Err = String;
 
     fn from_str(mode: &str) -> Result<Self, Self::Err> {
-        let invalid = || format!("invalid chmod mode '{mode}' (expected 000-777 or symbolic rwxX)");
-        if mode.starts_with(|c: char| c.is_ascii_digit()) {
-            let digits = match mode.len() {
-                1..=3 => mode,
-                4 => mode.strip_prefix('0').ok_or_else(invalid)?,
-                _ => return Err(invalid()),
-            };
+        let invalid =
+            || format!("invalid chmod mode '{mode}' (expected 0000-7777 or symbolic rwxXst)");
+        let (action, digits) = match mode.as_bytes().first() {
+            Some(b'+') => (Action::Add, mode.get(1..).ok_or_else(invalid)?),
+            Some(b'-') => (Action::Remove, mode.get(1..).ok_or_else(invalid)?),
+            Some(b'=') => (Action::Assign, mode.get(1..).ok_or_else(invalid)?),
+            _ => (Action::Assign, mode),
+        };
+        if digits.starts_with(|c: char| c.is_ascii_digit()) {
             if !digits.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(invalid());
             }
-            let mask = u16::from_str_radix(digits, 8).map_err(|_| invalid())?;
+            let bits = u16::from_str_radix(digits, 8).map_err(|_| invalid())?;
+            if bits > 0o7777 {
+                return Err(invalid());
+            }
             return Ok(Self(vec![Edit {
-                classes: 0o777,
-                action: Action::Assign,
-                source: Source::Bits {
-                    mask,
-                    conditional_execute: false,
+                classes: 0o7777,
+                action,
+                source: Source::Octal {
+                    bits,
+                    explicit: mode != digits || digits.len() >= 5,
                 },
             }]));
         }
@@ -72,14 +84,14 @@ impl FromStr for Change {
             let mut classes = 0;
             while let Some(who) = input.next_if(|c| matches!(c, 'u' | 'g' | 'o' | 'a')) {
                 classes |= match who {
-                    'u' => 0o700,
-                    'g' => 0o070,
-                    'o' => 0o007,
-                    _ => 0o777,
+                    'u' => 0o4700,
+                    'g' => 0o2070,
+                    'o' => 0o1007,
+                    _ => 0o7777,
                 };
             }
             if classes == 0 {
-                classes = 0o777;
+                classes = 0o7777;
             }
             if input.peek().is_none() {
                 return Err(invalid());
@@ -119,6 +131,8 @@ fn parse_actions(
                     'w' => mask |= 0o222,
                     'x' => mask |= 0o111,
                     'X' => conditional_execute = true,
+                    's' => mask |= 0o6000,
+                    't' => mask |= 0o1000,
                     _ => return None,
                 }
             }
@@ -140,12 +154,13 @@ fn parse_actions(
 }
 
 impl Change {
-    /// Evaluates against only the rwx bits of the object that will receive the DACL.
+    /// Evaluates successive edits against the security state bound to the pending request.
     #[cfg(any(windows, test))]
     pub(super) fn apply(&self, mut bits: u16, directory: bool) -> u16 {
         for edit in &self.0 {
             let selected = edit.classes
                 & match edit.source {
+                    Source::Octal { bits, .. } => bits,
                     Source::Bits {
                         mask,
                         conditional_execute,
@@ -164,7 +179,16 @@ impl Change {
             match edit.action {
                 Action::Add => bits |= selected,
                 Action::Remove => bits &= !selected,
-                Action::Assign => bits = (bits & !edit.classes) | selected,
+                Action::Assign => {
+                    let preserve = if directory
+                        && !matches!(edit.source, Source::Octal { explicit: true, .. })
+                    {
+                        0o6000
+                    } else {
+                        0
+                    };
+                    bits = (bits & (!edit.classes | preserve)) | selected;
+                }
             }
         }
         bits
@@ -193,6 +217,15 @@ mod tests {
             ("a+X", 0o644, false, 0o644),
             ("a+X", 0o644, true, 0o755),
             ("a+X", 0o744, false, 0o755),
+            ("u+s,g+s,o+t", 0o755, false, 0o7755),
+            ("0755", 0o6750, true, 0o6755),
+            ("00755", 0o6750, true, 0o755),
+            ("=755", 0o6750, true, 0o755),
+            ("g-s", 0o2750, true, 0o750),
+            ("u=rx", 0o4755, false, 0o555),
+            ("4755", 0o2750, false, 0o4755),
+            ("-4000", 0o4750, false, 0o750),
+            ("+111", 0o644, false, 0o755),
         ] {
             assert_eq!(
                 mode.parse::<Change>().map(|c| c.apply(start, directory)),
@@ -203,10 +236,10 @@ mod tests {
     }
 
     #[test]
-    fn reject_incomplete_edits_and_non_rwx_bits() {
+    fn reject_incomplete_edits_and_file_type_bits() {
         for mode in [
-            "", "8", "4755", "0+77", "u", "u+", "x", "g+ur", "u+s", "o+t", "u+x,", "g+r,,o-r",
-            "07550",
+            "", "8", "17777", "0+77", "u", "u+", "x", "g+ur", "u+p", "o+z", "u+x,", "g+r,,o-r",
+            "007558",
         ] {
             assert!(mode.parse::<Change>().is_err(), "{mode}");
         }

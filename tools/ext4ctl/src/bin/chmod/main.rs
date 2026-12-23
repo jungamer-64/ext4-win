@@ -1,13 +1,13 @@
-//! Change the rwx projection of an ext4 object through its security descriptor.
+//! Change the ext4 permission bits and any corresponding access ACL.
 mod mode;
 use ext4ctl::Selection;
 use mode::Change;
 use std::{path::Path, process::ExitCode};
 
-/// The supported symbolic grammar is narrower than the twelve-bit stat output.
+/// Mode classes and traversal options are independent.
 const USAGE: &str = "Usage: chmod [-Rcfv] MODE FILE...
        chmod [-Rcfv] --reference=FILE FILE...
-  MODE is octal 000-777 or symbolic [ugoa][+-=][rwxXugo], e.g. u+x,go=r
+  MODE is octal 0000-7777 or symbolic [ugoa][+-=][rwxXstugo], e.g. u+x,go=r
   -R, --recursive   skip links encountered during descent
   -c, --changes     report changed modes
   -v, --verbose     report all successful modes
@@ -25,28 +25,23 @@ enum Report {
 }
 
 /// # Errors
-/// Refuses to silently omit special bits on the reference.
+/// Propagates a reference lookup or mode conversion failure.
 fn reference(path: &str) -> Result<Change, String> {
     let stat = ext4ctl::stat(Path::new(path), windows_host::LinkMode::Follow)
         .map_err(|e| format!("'{path}': {e}"))?;
-    if stat.mode & 0o7000 != 0 {
-        return Err("reference contains unsupported special bits".into());
-    }
-    format!("{:o}", stat.mode & 0o777).parse()
+    format!("{:05o}", stat.mode & 0o7777).parse()
 }
 
 /// # Errors
 /// Preserves the requested and acknowledged modes when the setter or close fails.
 #[cfg(windows)]
 fn apply(path: &Path, named: bool, change: &Change, report: Report) -> Result<(), String> {
-    let mut before = 0;
     let links = if named {
         windows_host::LinkMode::Follow
     } else {
         windows_host::LinkMode::Itself
     };
-    let after = windows_host::change_file_mode(path, links, |bits, directory| {
-        before = bits;
+    let (before, after) = windows_host::change_permissions(path, links, |bits, directory| {
         change.apply(bits, directory)
     })
     .map_err(|e| e.to_string())?;

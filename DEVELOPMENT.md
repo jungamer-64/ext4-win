@@ -203,12 +203,12 @@ applies an octal mode such as `755` or symbolic edits such as `u+x` and
 files with an execute bit set. Quote comma-separated modes in PowerShell.
 
 `chmod.exe` follows a named link and skips links found during `-R` traversal.
-It uses one handle for the query and DACL
-replacement. Changes require `WRITE_DAC`. Special bits remain unchanged.
-An extended access ACL cannot be represented by these three classes, so the
-command rejects it. Serialize concurrent permission edits to avoid overwriting
-another writer's changes. After an uncertain outcome, check `stat.exe -L -c %a`
-before retrying.
+It requires `WRITE_DAC` and applies the mode and access ACL mask together.
+The driver checks the observed UID, GID and starting permissions again
+during journal preparation. Adding setid bits or enabling execution with
+setid requires enabled `SeManageVolumePrivilege`. Short numeric modes retain
+directory setid bits. Use a five-digit mode such as `00755` to clear them.
+After an uncertain outcome, check `stat.exe -L -c %a` before retrying.
 
 ### Mounted-session policy
 

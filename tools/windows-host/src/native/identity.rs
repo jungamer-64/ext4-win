@@ -497,7 +497,7 @@ pub(super) fn with_volume_management<T: Send>(
 mod file_security;
 pub use file_security::{file_security, set_file_dacl};
 mod mode;
-pub use mode::{SecurityChangeError, change_permissions, change_ownership};
+pub use mode::{SecurityChangeError, change_ownership, change_permissions};
 
 #[cfg(test)]
 mod access_tests;
