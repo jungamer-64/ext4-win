@@ -302,6 +302,8 @@ mod artifact_record {
     use serde::{Deserialize, Deserializer, Serializer};
 
     /// Keeps the on-disk field a string independent of the in-memory representation.
+    /// # Errors
+    /// Propagates the journal writer's failure to emit the identity string.
     pub(super) fn serialize<S: Serializer>(
         id: &ArtifactIdentity,
         serializer: S,
@@ -310,6 +312,8 @@ mod artifact_record {
     }
 
     /// Rejects development builds before a recovered session can acquire package authority.
+    /// # Errors
+    /// Rejects non-string fields, noncanonical hexadecimal digits and the development identity.
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<ArtifactIdentity, D::Error> {

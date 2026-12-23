@@ -1784,6 +1784,10 @@ mod tests {
     /// Durable recovery evidence is projected directly from the verified production identity.
     #[test]
     #[cfg(windows)]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "JSON fixture errors propagate to the harness while assertions identify which production binding changed during recovery"
+    )]
     fn verified_bundle_recovery_identity() -> TaskResult<()> {
         let bundle = VerifiedProductionBundle {
             source: SourceSnapshot([7; 32]),
