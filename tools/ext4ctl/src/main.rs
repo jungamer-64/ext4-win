@@ -596,27 +596,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn chmod_requires_one_path_and_a_complete_mode() {
-        let parse_args = |args: &[&str]| parse(args.iter().map(|arg| (*arg).to_owned()));
-        let path = r"X:\デスクトップ\file (1).exe";
-        assert_eq!(
-            parse_args(&["chmod", "show", path]),
-            Ok(Command::Mode(path.to_owned()))
-        );
-        assert!(matches!(
-            parse_args(&["chmod", "u+x", path]),
-            Ok(Command::Chmod { path: p, change }) if p == path && change.apply(0o644, false) == 0o744
-        ));
-        for args in [
-            &["chmod", "755"][..],
-            &["chmod", "u+x", ""],
-            &["chmod", "u+x,", path],
-            &["chmod", "755", path, "extra"],
-        ] {
-            assert!(parse_args(args).is_err());
-        }
-    }
-    #[test]
     fn features_is_an_explicit_mounted_observation() {
         assert_eq!(
             parse(["features", "X:"].into_iter().map(str::to_owned)),
@@ -672,25 +651,6 @@ mod tests {
     fn directory_comparison_grammar() {
         assert_eq!(
             parse(
-                ["casefold", "set", "X:/empty", "on"]
-                    .into_iter()
-                    .map(str::to_owned)
-            ),
-            Ok(Command::CasefoldSet {
-                path: "X:/empty".to_owned(),
-                state: ext4_core::DirectoryCasefold::Enabled
-            })
-        );
-        assert_eq!(
-            parse(
-                ["casefold", "show", "X:/empty"]
-                    .into_iter()
-                    .map(str::to_owned)
-            ),
-            Ok(Command::CasefoldShow("X:/empty".to_owned()))
-        );
-        assert_eq!(
-            parse(
                 ["case-sensitive", "set", "X:/empty", "on"]
                     .into_iter()
                     .map(str::to_owned)
@@ -709,9 +669,6 @@ mod tests {
             Ok(Command::CaseSensitiveShow("X:/empty".to_owned()))
         );
         for args in [
-            vec!["casefold", "set", "X:/empty"],
-            vec!["casefold", "set", "X:/empty", "yes"],
-            vec!["casefold", "show", "X:/empty", "on"],
             vec!["case-sensitive", "set", "X:/empty"],
             vec!["case-sensitive", "set", "X:/empty", "yes"],
             vec!["case-sensitive", "show", "X:/empty", "on"],

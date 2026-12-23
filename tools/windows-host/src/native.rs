@@ -2907,6 +2907,8 @@ pub use policy::{query_policy, replace_policy};
 mod identity;
 pub use identity::*;
 
+mod stat;
+pub use stat::posix_stat;
 mod directory;
 pub use directory::{
     DirectoryControlError, DirectoryControlState, query_directory_case_sensitivity,

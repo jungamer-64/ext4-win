@@ -44,7 +44,7 @@ impl core::fmt::Display for ChmodError {
             } => {
                 write!(
                     f,
-                    "chmod {requested:03o} outcome unknown: {source}. Check chmod show before retrying"
+                    "chmod {requested:03o} outcome unknown: {source}. Check stat -c %a before retrying"
                 )?;
                 if let Some(error) = release {
                     write!(f, ". Handle release failed: {error}")?;
