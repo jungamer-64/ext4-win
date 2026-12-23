@@ -21,7 +21,7 @@ pub use control::{
 pub use creation::{ChildKind, child_security};
 pub use descriptor::{Components, MAX_DESCRIPTOR_BYTES, required_permissions};
 #[cfg(windows)]
-pub use descriptor::{Descriptor, ProjectedMode};
+pub use descriptor::Descriptor;
 pub use identity::{
     GroupMapping, IdentityMap, MappingSnapshot, Sid, UserMapping, parse_uuid, uuid_text,
 };

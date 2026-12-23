@@ -82,7 +82,12 @@ enum PreparedMutationRequest {
         quota_admission: CreateQuotaAdmission,
     },
     /// Owner/mode mutation pins the same mapping for every replay and reverse conversion.
-    Security(crate::identity::IdentitySnapshot),
+    Security {
+        /// Both entry points pin the same identity table for access and notifications.
+        mapping: crate::identity::IdentitySnapshot,
+        /// Determines how the captured request represents the requested security state.
+        source: crate::request::security::SecuritySource,
+    },
     /// File-information mutation pins the mapping used for replacement-target authorization.
     SetInformation(crate::identity::IdentitySnapshot),
     /// Regular-file data write with handle or paging stream authority.

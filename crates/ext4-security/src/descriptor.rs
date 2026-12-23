@@ -143,7 +143,7 @@ impl Descriptor {
 /// Special bits stay on the inode and are never inferred from Windows permissions.
 #[cfg(any(windows, test))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ProjectedMode {
+struct ProjectedMode {
     /// Principal governing the owner class.
     owner: Sid,
     /// Principal governing the owning group class.
@@ -169,37 +169,6 @@ impl ProjectedMode {
 
 #[cfg(windows)]
 impl ProjectedMode {
-    /// Reads a complete owner/group/DACL query without needing the privileged UID mapping table.
-    /// # Errors
-    /// Rejects malformed images and ACLs outside the plain three-class projection.
-    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        if bytes.first() != Some(&1) || u16_at(bytes, 2)? != 0x8004 || u32_at(bytes, 12)? != 0 {
-            return Err(Error::UnrepresentableDescriptor);
-        }
-        let owner = sid_component(bytes, 4)?;
-        let group = sid_component(bytes, 8)?;
-        Ok(Self {
-            owner,
-            group,
-            bits: decode_mode(bytes, owner, group)?,
-        })
-    }
-
-    /// Returns the rwx bits visible to Windows.
-    pub const fn bits(self) -> u16 {
-        self.bits
-    }
-
-    /// Constructs a DACL-only change for these exact principals.
-    /// # Errors
-    /// Rejects special or file type bits and propagates native construction failures.
-    pub fn replacement(self, bits: u16) -> Result<Descriptor, Error> {
-        if bits & !0o777 != 0 {
-            return Err(Error::UnrepresentableDescriptor);
-        }
-        Self { bits, ..self }.encode(None, Components::new(4)?, 0)
-    }
-
     /// Measures and constructs the same ordered ACL before publishing an owned descriptor.
     /// # Errors
     /// Returns identity, size, allocation or RTL failures from either pass.
