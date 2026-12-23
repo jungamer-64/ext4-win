@@ -41,7 +41,6 @@ use crate::volume::block_group::{
     materialize_uninitialized_inode_bitmap, read_group_metadata_layouts, set_cluster_bitmap_bit,
     set_inode_bitmap_bit,
 };
-#[cfg(test)]
 use crate::volume::block_group::{ClusterReferenceDeltas, ClusterReferenceIndex};
 use crate::volume::inode_record::{AllocatedInodeRecord, RawInodeRecord};
 #[cfg(test)]
@@ -49,6 +48,7 @@ use crate::volume::session::CommittedEpoch;
 use crate::volume::transaction::fast_commit::SupersededInode;
 #[cfg(test)]
 use crate::volume::view::EpochReadView;
+use alloc::borrow::Cow;
 use alloc::vec::Vec;
 
 use super::*;
@@ -168,6 +168,97 @@ impl AllocationExclusionSource {
                 ranges.get(index).map(|range| range.first..range.end)
             }
         }
+    }
+}
+
+/// Immutable constraints on clear bitmap bits, independent of the device
+/// supplying the bitmap and of the mutable claim operation.
+struct ClusterAvailability<'a> {
+    /// Committed owners remain unavailable until retirement is published.
+    committed: &'a ClusterReferenceIndex,
+    /// Staged owners must agree with the private bitmap.
+    staged: &'a ClusterReferenceDeltas,
+    /// Independent reservations can exclude otherwise free clusters.
+    exclusions: &'a AllocationExclusionSource,
+}
+
+impl ClusterAvailability<'_> {
+    /// Extends the last candidate across adjacent words and groups. Bitmap gaps
+    /// break the run but do not invalidate ownership or reservation boundaries.
+    /// # Errors
+    /// Rejects invalid group geometry, short bitmaps and conflicting staged owners.
+    fn scan_group(
+        &self,
+        geometry: &Superblock,
+        bitmap: &[u8],
+        group: BlockGroupId,
+        start: u32,
+        count: crate::ClusterCount,
+        run: &mut core::ops::Range<ClusterAddress>,
+    ) -> Result<Option<ClusterAddress>> {
+        let origin = ClusterBitmapPosition::new(group, 0).cluster(geometry)?;
+        let address = |bit: u32| {
+            origin
+                .get()
+                .checked_add(u64::from(bit))
+                .map(ClusterAddress::new)
+                .ok_or(Error::ArithmeticOverflow)
+        };
+        let limit = geometry.full_cluster_end()?;
+        let (mut until, mut available) = (origin, false);
+        for bits in free_bitmap_runs(bitmap, start..geometry.clusters_in_group(group)?)? {
+            let mut cluster = address(bits.start)?;
+            let end = address(bits.end)?.min(limit);
+            while cluster < end {
+                if cluster >= until {
+                    (until, available) = self.allocation_segment(cluster, limit)?;
+                }
+                let stop = until.min(end);
+                if available {
+                    if run.end != cluster {
+                        run.start = cluster;
+                    }
+                    run.end = stop;
+                    if stop
+                        .get()
+                        .checked_sub(run.start.get())
+                        .ok_or(Error::ArithmeticOverflow)?
+                        >= count.as_u64()
+                    {
+                        return Ok(Some(run.start));
+                    }
+                }
+                cluster = stop;
+            }
+        }
+        Ok(None)
+    }
+
+    /// For full clusters with clear bitmap bits, returns the exclusive end of the
+    /// first interval with uniform availability. A committed owner still prevents
+    /// reuse when this transaction has staged its retirement.
+    /// # Errors
+    /// Rejects a staged owner on an otherwise free cluster.
+    fn allocation_segment(
+        &self,
+        cluster: ClusterAddress,
+        mut end: ClusterAddress,
+    ) -> Result<(ClusterAddress, bool)> {
+        if let Some(reserved) = self.exclusions.next_range(cluster) {
+            if reserved.start <= cluster {
+                return Ok((end.min(reserved.end), false));
+            }
+            end = end.min(reserved.start);
+        }
+        let (end, count) = self.committed.segment(cluster, end);
+        if count != 0 {
+            return Ok((end, false));
+        }
+        let (end, delta) = self.staged.segment(cluster, end);
+        if delta != 0 {
+            return Err(Error::ClusterReferenceConflict);
+        }
+        Ok((end, true))
     }
 }
 
@@ -398,7 +489,8 @@ impl MetadataMutation<'_, '_> {
             .get(bitmap_index)
             .ok_or(Error::InvalidSuperblock)?;
         let mut run = ClusterAddress::new(0)..ClusterAddress::new(0);
-        let Some(cluster) = self.scan_group(
+        let Some(cluster) = self.cluster_availability()?.scan_group(
+            &self.volume.superblock,
             &bitmap.bytes,
             group,
             start,
@@ -447,6 +539,11 @@ impl MetadataMutation<'_, '_> {
         // Only static descriptor locations are shared. A suspended scan drops this snapshot.
         let mut layouts = None;
         let mut from = ClusterAddress::new(0);
+        let availability = ClusterAvailability {
+            committed: self.volume.committed_clusters()?,
+            staged: &self.cluster_deltas,
+            exclusions: &self.allocation,
+        };
         while let Some(position) = self.next_unowned_position(from)? {
             let group = position.group();
             from = self.group_cluster_end(group)?;
@@ -457,15 +554,14 @@ impl MetadataMutation<'_, '_> {
             )?;
             // Candidate exploration owns no bitmap update or allocation authority. Only the
             // subsequently claimed chunk contributes group writes to mutation admission.
-            let owned_bitmap;
             let bitmap = if let Some(staged) = self
                 .block_bitmap_updates
                 .iter()
                 .find(|image| image.block == descriptor.block_bitmap())
             {
-                staged.bytes.as_slice()
+                Cow::Borrowed(staged.bytes.as_slice())
             } else {
-                owned_bitmap = match descriptor.block_bitmap_initialization() {
+                match descriptor.block_bitmap_initialization() {
                     AllocationBitmapInitialization::Initialized => descriptor.read_bitmap(
                         &mut self.volume.device,
                         &self.volume.superblock,
@@ -478,71 +574,26 @@ impl MetadataMutation<'_, '_> {
                                 &self.volume.superblock,
                             )?);
                         }
-                        materialize_uninitialized_block_bitmap(
+                        Cow::Owned(materialize_uninitialized_block_bitmap(
                             &self.volume.superblock,
                             group,
                             layouts.as_deref().ok_or(Error::InvalidSuperblock)?,
-                        )?
+                        )?)
                     }
-                };
-                owned_bitmap.as_slice()
+                }
             };
-            if let Some(first) = self.scan_group(bitmap, group, position.bit(), count, &mut run)? {
+            if let Some(first) = availability.scan_group(
+                &self.volume.superblock,
+                &bitmap,
+                group,
+                position.bit(),
+                count,
+                &mut run,
+            )? {
                 return Ok(first);
             }
         }
         Err(Error::NoSpace)
-    }
-
-    /// Extends the last candidate across adjacent words and groups. Bitmap gaps
-    /// break the run but do not invalidate ownership or reservation boundaries.
-    /// # Errors
-    /// Rejects invalid group geometry, short bitmaps and conflicting staged owners.
-    fn scan_group(
-        &self,
-        bitmap: &[u8],
-        group: BlockGroupId,
-        start: u32,
-        count: crate::ClusterCount,
-        run: &mut core::ops::Range<ClusterAddress>,
-    ) -> Result<Option<ClusterAddress>> {
-        let geometry = &self.volume.superblock;
-        let origin = ClusterBitmapPosition::new(group, 0).cluster(geometry)?;
-        let address = |bit: u32| {
-            origin
-                .get()
-                .checked_add(u64::from(bit))
-                .map(ClusterAddress::new)
-                .ok_or(Error::ArithmeticOverflow)
-        };
-        let limit = geometry.full_cluster_end()?;
-        let (mut until, mut available) = (origin, false);
-        for bits in free_bitmap_runs(bitmap, start..geometry.clusters_in_group(group)?)? {
-            let mut cluster = address(bits.start)?;
-            let end = address(bits.end)?.min(limit);
-            while cluster < end {
-                if cluster >= until {
-                    (until, available) = self.allocation_segment(cluster, limit)?;
-                }
-                let stop = until.min(end);
-                if available {
-                    if run.end != cluster {
-                        run.start = cluster;
-                    }
-                    run.end = stop;
-                    if stop
-                        .get()
-                        .checked_sub(run.start.get())
-                        .ok_or(Error::ArithmeticOverflow)?
-                        >= count.as_u64()
-                    {
-                        return Ok(Some(run.start));
-                    }
-                }
-                cluster = stop;
-            }
-        }
-        Ok(None)
     }
 
     /// Allocates a logical block at an exact physical coordinate, sharing only its own already
@@ -597,34 +648,20 @@ impl MetadataMutation<'_, '_> {
         if cluster >= end || cluster_bitmap_bit_state(bitmap, position)? == BitmapBitState::Used {
             return Ok(false);
         }
-        Ok(self.allocation_segment(cluster, end)?.1)
+        Ok(self
+            .cluster_availability()?
+            .allocation_segment(cluster, end)?
+            .1)
     }
 
-    /// For full clusters with clear bitmap bits, returns the exclusive end of the
-    /// first interval with uniform availability. A committed owner still prevents
-    /// reuse when this transaction has staged its retirement.
     /// # Errors
-    /// Rejects missing ownership or a staged owner on an otherwise free cluster.
-    fn allocation_segment(
-        &self,
-        cluster: ClusterAddress,
-        mut end: ClusterAddress,
-    ) -> Result<(ClusterAddress, bool)> {
-        if let Some(reserved) = self.allocation.next_range(cluster) {
-            if reserved.start <= cluster {
-                return Ok((end.min(reserved.end), false));
-            }
-            end = end.min(reserved.start);
-        }
-        let (end, count) = self.volume.committed_clusters()?.segment(cluster, end);
-        if count != 0 {
-            return Ok((end, false));
-        }
-        let (end, delta) = self.cluster_deltas.segment(cluster, end);
-        if delta != 0 {
-            return Err(Error::ClusterReferenceConflict);
-        }
-        Ok((end, true))
+    /// Fails if recovery has not established committed cluster ownership.
+    fn cluster_availability(&self) -> Result<ClusterAvailability<'_>> {
+        Ok(ClusterAvailability {
+            committed: self.volume.committed_clusters()?,
+            staged: &self.cluster_deltas,
+            exclusions: &self.allocation,
+        })
     }
 
     /// Claims a full unowned cluster, or reports a destination unavailable without changing it.

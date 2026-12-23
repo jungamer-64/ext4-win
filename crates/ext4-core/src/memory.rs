@@ -1,6 +1,7 @@
 //! Fallible allocation helpers for the ext4 domain.
 
 use crate::order::reverse_checked;
+use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
@@ -45,6 +46,16 @@ pub(crate) fn copied_slice<T: Copy>(source: &[T]) -> Result<Vec<T>> {
     let mut output = Vec::try_with_capacity(source.len()).map_err(allocation_failed)?;
     output.extend(source.iter().copied());
     Ok(output)
+}
+
+/// Detaches bytes for staging, reusing an already private image.
+/// # Errors
+/// Returns allocation failure if a borrowed image cannot be copied.
+pub(crate) fn owned_bytes(bytes: Cow<'_, [u8]>) -> Result<Vec<u8>> {
+    match bytes {
+        Cow::Borrowed(bytes) => copied_slice(bytes),
+        Cow::Owned(bytes) => Ok(bytes),
+    }
 }
 
 /// Copies between equal-length slices without calling the panicking slice copy intrinsic.

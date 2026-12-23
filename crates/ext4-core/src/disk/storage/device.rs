@@ -391,6 +391,49 @@ impl<'transcript> OperationDevice<'transcript> {
         Ok(Some(memory::copied_slice(bytes)?))
     }
 
+    /// Borrows an aligned metadata image without consuming the retained transfer.
+    /// Overlay reconstruction and mismatched cache geometry require a private image.
+    /// # Errors
+    /// Propagates invalid ranges, allocation, overlay, lower read and suspension failures.
+    pub(crate) fn read_metadata_block(
+        &mut self,
+        block: BlockAddress,
+        size: BlockSize,
+    ) -> Result<Cow<'_, [u8]>> {
+        let offset = size.offset_of(block)?;
+        let width = usize::try_from(size.bytes()).map_err(|_| Error::ArithmeticOverflow)?;
+        if !self.exact_reads_are_passthrough()
+            || self.transcript.target != StorageTarget::Filesystem
+            || self
+                .cache
+                .as_ref()
+                .is_some_and(|cache| cache.block_size() != size)
+        {
+            let mut bytes = memory::repeated_vec(0, width)?;
+            self.read_metadata_exact_at(offset, &mut bytes)?;
+            return Ok(Cow::Owned(bytes));
+        }
+        validate_device_range(self.transcript.len(), offset, width)?;
+        if let Some(bytes) = self
+            .cache
+            .as_ref()
+            .and_then(|cache| cache.resident_range(block, 0..width))
+        {
+            return Ok(Cow::Borrowed(bytes));
+        }
+        let stamp = self.cache.as_ref().map(BlockCacheAccess::stamp);
+        let read = self
+            .transcript
+            .read_exact_bytes(offset, width, stamp)?
+            .ok_or(Error::DeviceIo)?;
+        if let Some(cache) = self.cache.as_mut()
+            && let Some(stamp) = read.stamp
+        {
+            cache.insert(block, &read.bytes, stamp);
+        }
+        Ok(Cow::Borrowed(&read.bytes))
+    }
+
     /// Reads metadata with overlay precedence. With caching enabled, each chunk checks the
     /// overlay before resident bytes and a whole-block lower read.
     /// # Errors
@@ -1081,6 +1124,72 @@ mod tests {
             CompletedStorageTransfer::from_request(request),
             1024,
         ))
+    }
+
+    #[test]
+    fn metadata_block_borrows_replay_but_registers_only_the_issuing_generation() -> Result<()> {
+        use crate::disk::block_cache::{CacheReuse, CacheStorage};
+
+        let size = BlockSize::from_superblock_log(0)?;
+        let block = BlockAddress::new(1);
+        let issued = CacheReadStamp::new(1, 2, 3);
+        let length = DeviceLength::from_bytes(4096);
+        for replay in [issued, CacheReadStamp::new(1, 2, 4)] {
+            let mut storage = CacheStorage::try_new(size, 8192)?;
+            let mut transcript = StorageTranscript::new(StorageTarget::Filesystem, length);
+            let cache = BlockCacheAccess::new(CacheReuse::Register(&mut storage), issued, size);
+            let mut device =
+                OperationDevice::with_overlay(&mut transcript, &EmptyOverlay, Some(cache));
+            assert_eq!(
+                device.read_metadata_block(block, size),
+                Err(Error::OperationSuspended)
+            );
+            complete_metadata_table_block(&mut transcript, size.offset_of(block)?)?;
+            let cache = BlockCacheAccess::new(CacheReuse::Register(&mut storage), replay, size);
+            let mut device =
+                OperationDevice::with_overlay(&mut transcript, &EmptyOverlay, Some(cache));
+            let image = device.read_metadata_block(block, size)?;
+            assert!(matches!(image, Cow::Borrowed(_)));
+            assert_eq!(image.get(128..256), Some([0x53; 128].as_slice()));
+            let mut private = memory::owned_bytes(image)?;
+            private.fill(0);
+
+            // A separate operation can see the original bytes only on a valid registration.
+            let mut fresh = StorageTranscript::new(StorageTarget::Filesystem, length);
+            let cache = BlockCacheAccess::new(CacheReuse::Lookup(&mut storage), replay, size);
+            let mut other = OperationDevice::with_overlay(&mut fresh, &EmptyOverlay, Some(cache));
+            let resident = other.read_metadata_block(block, size);
+            if issued == replay {
+                let bytes = resident?;
+                assert!(matches!(bytes, Cow::Borrowed(_)));
+                assert_eq!(bytes.get(128..256), Some([0x53; 128].as_slice()));
+            } else {
+                assert_eq!(resident, Err(Error::OperationSuspended));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn metadata_block_overlay_preserves_the_retained_image() -> Result<()> {
+        let size = BlockSize::from_superblock_log(0)?;
+        let block = BlockAddress::new(1);
+        let mut transcript =
+            StorageTranscript::new(StorageTarget::Filesystem, DeviceLength::from_bytes(2048));
+        let mut device = OperationDevice::with_overlay(&mut transcript, &DescriptorOverlay, None);
+        assert_eq!(
+            device.read_metadata_block(block, size),
+            Err(Error::OperationSuspended)
+        );
+        complete_metadata_table_block(&mut transcript, size.offset_of(block)?)?;
+        let mut device = OperationDevice::with_overlay(&mut transcript, &DescriptorOverlay, None);
+        let patched = device.read_metadata_block(block, size)?;
+        assert_eq!(patched.get(32..64), Some([0x6b; 32].as_slice()));
+        let mut plain = OperationDevice::new(&mut transcript);
+        let lower = plain.read_metadata_block(block, size)?;
+        assert!(matches!(lower, Cow::Borrowed(_)));
+        assert_eq!(lower.get(32..64), Some([0x42; 32].as_slice()));
+        Ok(())
     }
 
     #[test]

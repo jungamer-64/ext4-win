@@ -167,7 +167,7 @@ impl<'storage, 'epoch> EpochReadView<'storage, 'epoch> {
     /// # Errors
     ///
     /// Returns [`Error::ClusterReferenceConflict`] whenever this view has no cluster index.
-    pub(super) fn committed_clusters(&self) -> Result<&ClusterReferenceIndex> {
+    pub(super) fn committed_clusters(&self) -> Result<&'epoch ClusterReferenceIndex> {
         match &self.origin {
             ViewOrigin::Recovery(clusters) => *clusters,
             ViewOrigin::Resolving(epoch) => epoch.clusters.as_ref().map(ext4_shared::Shared::get),

@@ -748,11 +748,11 @@ impl MetadataMutation<'_, '_> {
         {
             return Ok(CensusBitmap::Staged(index));
         }
-        let bytes = descriptor.read_bitmap(
+        let bytes = memory::owned_bytes(descriptor.read_bitmap(
             &mut self.volume.device,
             superblock,
             AllocationBitmapKind::Inode,
-        )?;
+        )?)?;
         // Even a late block-only delta refreshes bg_itable_unused if a bitmap is staged.
         // Its checksum is already verified; omit the image only if the tail also matches.
         if descriptor.inode_bitmap_tail_matches(superblock, &bytes) {

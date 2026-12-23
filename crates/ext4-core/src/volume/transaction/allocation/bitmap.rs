@@ -23,11 +23,13 @@ impl MetadataMutation<'_, '_> {
             return Ok(index);
         }
         let bytes = match descriptor.block_bitmap_initialization() {
-            AllocationBitmapInitialization::Initialized => descriptor.read_bitmap(
-                &mut self.volume.device,
-                &self.volume.superblock,
-                AllocationBitmapKind::Block,
-            )?,
+            AllocationBitmapInitialization::Initialized => {
+                memory::owned_bytes(descriptor.read_bitmap(
+                    &mut self.volume.device,
+                    &self.volume.superblock,
+                    AllocationBitmapKind::Block,
+                )?)?
+            }
             AllocationBitmapInitialization::Uninitialized => {
                 let layouts =
                     read_group_metadata_layouts(&mut self.volume.device, &self.volume.superblock)?;
@@ -70,11 +72,13 @@ impl MetadataMutation<'_, '_> {
             return Ok(index);
         }
         let bytes = match descriptor.inode_bitmap_initialization() {
-            AllocationBitmapInitialization::Initialized => descriptor.read_bitmap(
-                &mut self.volume.device,
-                &self.volume.superblock,
-                AllocationBitmapKind::Inode,
-            )?,
+            AllocationBitmapInitialization::Initialized => {
+                memory::owned_bytes(descriptor.read_bitmap(
+                    &mut self.volume.device,
+                    &self.volume.superblock,
+                    AllocationBitmapKind::Inode,
+                )?)?
+            }
             AllocationBitmapInitialization::Uninitialized => {
                 let bytes = materialize_uninitialized_inode_bitmap(&self.volume.superblock, group)?;
                 self.record_group_inode_bitmap_initialization(group)?;
