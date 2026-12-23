@@ -65,10 +65,12 @@ pub(crate) fn trim(
             return Err(DriverError::AccessDenied);
         }
         TrimOperation::authorize(&mut owned, access)?;
-        let bounds = owned.request().with_active(|active| {
+        let bounds = owned.request().with_active(|active| -> DriverResult<_> {
             let control = active.current_stack()?.file_system_control()?;
-            let bounds = ext4_control::TrimBounds::decode(active.buffered_input(control.input_buffer_length())?)
-                .map_err(|_| DriverError::InvalidParameter)?;
+            let bounds = ext4_control::TrimBounds::decode(
+                active.buffered_input(control.input_buffer_length())?,
+            )
+            .map_err(|_| DriverError::InvalidParameter)?;
             active.buffered_output(
                 control
                     .output_buffer_length()
@@ -78,7 +80,7 @@ pub(crate) fn trim(
         })?;
         let epoch = access.acquire_epoch()?;
         Ok((
-            bounds.cursor(),
+            bounds.cursor().map_err(|_| DriverError::InvalidParameter)?,
             epoch.epoch().identity().uuid(),
             access.storage_route().trim_alignment()?,
         ))

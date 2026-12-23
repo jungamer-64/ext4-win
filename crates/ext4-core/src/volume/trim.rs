@@ -96,15 +96,43 @@ impl TrimRange {
 pub struct TrimCursor {
     /// Next physical byte to consider; absence means the complete filesystem range was considered.
     next: Option<ByteOffset>,
+    /// Exclusive device limit shared by all batches of this scan.
+    end: ByteOffset,
+    /// Small free runs are excluded before physical reservation.
+    minimum: u64,
 }
 impl TrimCursor {
     /// Starts a fresh scan, including free space earlier than a previous completed scan.
     pub const fn start() -> Self {
         Self {
             next: Some(ByteOffset::new(0)),
+            end: ByteOffset::new(u64::MAX),
+            minimum: 0,
         }
     }
-    /// Whether this scan reached the filesystem's physical end.
+    /// Limits every selection to the half-open byte window, even across group boundaries.
+    /// # Errors
+    /// Rejects empty windows and thresholds larger than one physical discard batch.
+    pub fn bounded(start: ByteOffset, end: ByteOffset, minimum: u64) -> Result<Self> {
+        if start.get() >= end.get() || minimum > TRIM_BATCH_BYTES {
+            return Err(Error::DeviceRange);
+        }
+        Ok(Self {
+            next: Some(start),
+            end,
+            minimum,
+        })
+    }
+
+    /// Advances without dropping the original selection limits.
+    fn advance(self, next: u64, geometry: TrimGeometry) -> Self {
+        Self {
+            next: (next < geometry.end.min(self.end.get())).then_some(ByteOffset::new(next)),
+            ..self
+        }
+    }
+
+    /// Whether this scan reached the end of the requested extent.
     pub const fn is_complete(self) -> bool {
         self.next.is_none()
     }
@@ -199,12 +227,6 @@ impl TrimGeometry {
                     .ok_or(Error::InvalidClusterGeometry)?,
             ),
         })
-    }
-    /// Retains sub-cluster progress without widening the next physical request.
-    fn cursor(self, next: u64) -> TrimCursor {
-        TrimCursor {
-            next: (next < self.end).then_some(ByteOffset::new(next)),
-        }
     }
 }
 
@@ -605,8 +627,9 @@ fn select(
         return Ok(selection);
     };
     let mut position = offset.get().max(geometry.first);
-    if position >= geometry.end {
-        selection.next = TrimCursor { next: None };
+    let limit = geometry.end.min(cursor.end.get());
+    if position >= limit {
+        selection.next = cursor.advance(position, geometry);
         return Ok(selection);
     }
     let first_cluster = geometry.cluster(position)?;
@@ -621,7 +644,7 @@ fn select(
             .checked_add(u64::from(superblock.clusters_in_group(group)?))
             .ok_or(Error::InvalidClusterGeometry)?;
         let mut cluster = first_cluster.get();
-        while cluster < group_end {
+        while cluster < group_end && position < limit {
             let free = |cluster: u64| -> Result<bool> {
                 let address = ClusterAddress::new(cluster);
                 if epoch
@@ -661,11 +684,18 @@ fn select(
                     .checked_add(1)
                     .ok_or(Error::InvalidClusterGeometry)?;
             }
-            let end = geometry.boundary(ClusterAddress::new(cluster))?;
-            if let Some(mut range) = alignment.inward(start, end)? {
+            let end = geometry.boundary(ClusterAddress::new(cluster))?.min(limit);
+            if let Some(mut range) = alignment.inward(start, end)?
+                && range.length_bytes() >= cursor.minimum
+            {
                 let remaining = TRIM_BATCH_BYTES
                     .checked_sub(selection.bytes)
                     .ok_or(Error::DeviceRange)?;
+                // Do not split an otherwise eligible run just to fill a preceding batch.
+                if range.length.get() > remaining && !selection.ranges.is_empty() {
+                    selection.next = cursor.advance(start, geometry);
+                    return Ok(selection);
+                }
                 if range.length.get() > remaining {
                     range.length = NonZeroU64::new(remaining).ok_or(Error::DeviceRange)?;
                 }
@@ -680,13 +710,13 @@ fn select(
                 if selection.bytes == TRIM_BATCH_BYTES
                     || selection.ranges.len() == TRIM_BATCH_RANGES
                 {
-                    selection.next = geometry.cursor(range.end()?);
+                    selection.next = cursor.advance(range.end()?, geometry);
                     return Ok(selection);
                 }
             }
             position = end;
         }
-        selection.next = geometry.cursor(position);
+        selection.next = cursor.advance(position, geometry);
         Ok(selection)
     };
     match descriptor.block_bitmap_initialization() {
@@ -871,6 +901,7 @@ mod tests {
         let lower = [(4096, descriptor), (12288, bitmap)];
         let mid_run = TrimCursor {
             next: Some(ByteOffset::new(40963)),
+            ..TrimCursor::start()
         };
         for (cursor, alignment, expected) in [
             (TrimCursor::start(), 4096, full.as_slice()),
@@ -882,7 +913,18 @@ mod tests {
             assert_fixture_ranges(selection, expected)?;
         }
 
-        let (done, reads) = fixture_selection(&epoch, length, TrimCursor { next: None }, 4096)?;
+        let window = TrimCursor::bounded(ByteOffset::new(40963), ByteOffset::new(131073), 40960)?;
+        let (selected, _) = fixture_selection(&epoch, length, window, 4096)?;
+        assert_fixture_ranges(selected, &[(20, 32)])?;
+        let (done, reads) = fixture_selection(
+            &epoch,
+            length,
+            TrimCursor {
+                next: None,
+                ..window
+            },
+            4096,
+        )?;
         assert!(reads.is_empty());
         assert_fixture_ranges(done, &[])?;
 
@@ -929,7 +971,7 @@ mod tests {
         assert_eq!(first_span.first, ClusterAddress::new(0));
         assert_eq!(first_span.end, ClusterAddress::new(1));
         assert_eq!(
-            geometry.cursor(first_end).next,
+            TrimCursor::start().advance(first_end, geometry).next,
             Some(ByteOffset::new(64 * 1024 * 1024))
         );
         assert_eq!(geometry.cluster(first_end)?, ClusterAddress::new(0));
@@ -941,7 +983,11 @@ mod tests {
         assert_eq!(second_span.first, first_span.first);
         assert_eq!(second_span.end, first_span.end);
         assert_eq!(geometry.cluster(second.end()?)?, ClusterAddress::new(1));
-        assert!(geometry.cursor(geometry.end).is_complete());
+        assert!(
+            TrimCursor::start()
+                .advance(geometry.end, geometry)
+                .is_complete()
+        );
         Ok(())
     }
 }

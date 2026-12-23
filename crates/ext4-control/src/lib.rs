@@ -89,6 +89,71 @@ impl FeaturesState {
     }
 }
 
+/// One validated, half-open filesystem byte window for a discard scan.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TrimBounds {
+    /// First byte eligible for discard.
+    offset: ext4_core::ByteOffset,
+    /// Exclusive upper limit before clipping to the mounted filesystem.
+    end: ext4_core::ByteOffset,
+    /// Shorter aligned free runs are skipped.
+    minimum: u64,
+}
+
+impl TrimBounds {
+    /// Omitted length selects through the end of the filesystem.
+    /// # Errors
+    /// Returns malformed encoding for empty, overflowing or unrepresentable windows.
+    pub fn new(offset: u64, length: Option<u64>, minimum: u64) -> Result<Self, Error> {
+        let end = match length {
+            Some(bytes) => offset.checked_add(bytes).ok_or(Error::MalformedEncoding)?,
+            None => u64::MAX,
+        };
+        let bounds = Self {
+            offset: ext4_core::ByteOffset::new(offset),
+            end: ext4_core::ByteOffset::new(end),
+            minimum,
+        };
+        bounds.cursor()?;
+        Ok(bounds)
+    }
+
+    /// # Errors
+    /// The free-space scanner must be able to admit a run at the requested minimum.
+    pub fn cursor(self) -> Result<ext4_core::TrimCursor, Error> {
+        ext4_core::TrimCursor::bounded(self.offset, self.end, self.minimum)
+            .map_err(|_| Error::MalformedEncoding)
+    }
+
+    /// Fixed-width byte coordinates have the same meaning for 32-bit and native callers.
+    pub fn encode(self) -> [u8; 24] {
+        let mut bytes = [0; 24];
+        for (out, byte) in bytes.iter_mut().zip(
+            self.offset
+                .get()
+                .to_le_bytes()
+                .into_iter()
+                .chain(self.end.get().to_le_bytes())
+                .chain(self.minimum.to_le_bytes()),
+        ) {
+            *out = byte;
+        }
+        bytes
+    }
+
+    /// # Errors
+    /// Rejects truncated, extended, reversed or empty ranges before issuing any discard.
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        if bytes.len() != 24 {
+            return Err(Error::MalformedEncoding);
+        }
+        let offset = u64::from_le_bytes(field(bytes, 0)?);
+        let end = u64::from_le_bytes(field(bytes, 8)?);
+        let length = end.checked_sub(offset).ok_or(Error::MalformedEncoding)?;
+        Self::new(offset, Some(length), u64::from_le_bytes(field(bytes, 16)?))
+    }
+}
+
 /// Terminal reason is separate from acknowledged or uncertain physical byte counts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TrimOutcome {
@@ -519,6 +584,19 @@ mod tests {
             FeaturesState::decode(&vector[..47]),
             Err(Error::MalformedEncoding)
         );
+    }
+    #[test]
+    fn discard_windows_use_exclusive_byte_limits() {
+        let bytes = [
+            1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0,
+        ];
+        let range = TrimBounds::new(1, Some(65535), 4096);
+        assert_eq!(range.map(TrimBounds::encode), Ok(bytes));
+        assert_eq!(TrimBounds::decode(&bytes), range);
+        assert!(TrimBounds::decode(&[]).is_err());
+        assert!(TrimBounds::decode(&[0; 24]).is_err());
+        assert!(TrimBounds::new(1, Some(u64::MAX), 0).is_err());
+        assert!(TrimBounds::new(0, None, ext4_core::TRIM_BATCH_BYTES.saturating_add(1)).is_err());
     }
     #[test]
     fn trim_progress_wire_contract() {

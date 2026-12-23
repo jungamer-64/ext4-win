@@ -87,17 +87,41 @@ fn select_volume(
     Ok(volume)
 }
 
-/// Establishes the requested filesystem identity before acquiring discard authority.
-/// # Errors
-/// Returns path/UUID discovery failures without submitting discard.
-fn resolve_target(target: &str) -> io::Result<(String, FilesystemUuid)> {
-    match ext4_security::parse_uuid(target) {
-        Ok(uuid) => Ok((select_volume(uuid, identity::identity_volumes()?)?, uuid)),
-        Err(_) => {
-            let uuid = identity::volume_identity(target)?;
-            let root = format!("{}\\", target.trim_end_matches('\\'));
-            Ok((volume_at_mount(Path::new(&root))?, uuid))
-        }
+/// Discovery binds a device name to the filesystem that must still be present at submission.
+#[derive(Debug)]
+pub struct TrimTarget {
+    /// Mount Manager device selected before enabling volume management.
+    device: String,
+    /// Rechecked on the same handle that submits the scan.
+    expected: FilesystemUuid,
+}
+impl TrimTarget {
+    /// # Errors
+    /// Refuses an unmounted UUID, multiple mounted copies or an inaccessible mount point.
+    pub fn resolve(target: &str) -> io::Result<Self> {
+        let (device, expected) = match ext4_security::parse_uuid(target) {
+            Ok(uuid) => (select_volume(uuid, identity::identity_volumes()?)?, uuid),
+            Err(_) => {
+                let expected = identity::volume_identity(target)?;
+                let root = format!("{}\\", target.trim_end_matches('\\'));
+                (volume_at_mount(Path::new(&root))?, expected)
+            }
+        };
+        Ok(Self { device, expected })
+    }
+
+    /// # Errors
+    /// Fails if the volume enumeration cannot complete. Unavailable volumes are omitted.
+    pub fn mounted() -> io::Result<Vec<Self>> {
+        Ok(identity::identity_volumes()?
+            .into_iter()
+            .map(|(device, expected)| Self { device, expected })
+            .collect())
+    }
+
+    /// Identifies the individual device even when mounted copies share a UUID.
+    pub fn device(&self) -> &str {
+        &self.device
     }
 }
 
@@ -105,16 +129,18 @@ fn resolve_target(target: &str) -> io::Result<(String, FilesystemUuid)> {
 /// # Errors
 /// Discovery or same-handle UUID verification fails before submission. Transport/release failure
 /// retains acknowledged progress or an unacknowledged submission independently of native cleanup.
-fn request(target: &str, bounds: ext4_control::TrimBounds) -> Result<TrimReport, TrimError> {
-    let (device, expected) = resolve_target(target)
-        .map_err(|error| TrimError::new(TrimSubmission::NotSubmitted, error))?;
-    let file = FileHandle::open(Path::new(device.trim_end_matches('\\')), FILE_WRITE_DATA, 0)
-        .map_err(|error| TrimError::new(TrimSubmission::NotSubmitted, error))?;
+fn request(target: &TrimTarget, bounds: ext4_control::TrimBounds) -> Result<TrimReport, TrimError> {
+    let file = FileHandle::open(
+        Path::new(target.device.trim_end_matches('\\')),
+        FILE_WRITE_DATA,
+        0,
+    )
+    .map_err(|error| TrimError::new(TrimSubmission::NotSubmitted, error))?;
     let mut bytes = [0; 16];
     let verified = file
         .control(ext4_security::QUERY_VOLUME_IDENTITY_FSCTL, &mut bytes)
         .and_then(|length| {
-            if length == bytes.len() && FilesystemUuid::from_bytes(bytes) == expected {
+            if length == bytes.len() && FilesystemUuid::from_bytes(bytes) == target.expected {
                 Ok(())
             } else {
                 Err(io::Error::other(
@@ -129,15 +155,20 @@ fn request(target: &str, bounds: ext4_control::TrimBounds) -> Result<TrimReport,
         });
     }
     let mut output = [0; ext4_control::TRIM_REPLY_BYTES];
-    let result = control::exchange(&file, ext4_control::TRIM_VOLUME_FSCTL, &bounds.encode(), &mut output)
-        .and_then(|length| {
-            TrimReport::decode(
-                output
-                    .get(..length)
-                    .ok_or_else(|| io::Error::other("invalid TRIM reply length"))?,
-            )
-            .map_err(|error| io::Error::other(format!("invalid TRIM reply: {error:?}")))
-        });
+    let result = control::exchange(
+        &file,
+        ext4_control::TRIM_VOLUME_FSCTL,
+        &bounds.encode(),
+        &mut output,
+    )
+    .and_then(|length| {
+        TrimReport::decode(
+            output
+                .get(..length)
+                .ok_or_else(|| io::Error::other("invalid TRIM reply length"))?,
+        )
+        .map_err(|error| io::Error::other(format!("invalid TRIM reply: {error:?}")))
+    });
     let close = file.close();
     match result {
         Ok(report) => close
@@ -156,9 +187,12 @@ fn request(target: &str, bounds: ext4_control::TrimBounds) -> Result<TrimReport,
 /// submission. Stopped scans return progress; transport success does not imply every batch succeeded.
 /// # Errors
 /// Preserves no-submission, unknown outcome and acknowledged progress after release failure.
-pub fn trim_volume(volume: &str, bounds: ext4_control::TrimBounds) -> Result<TrimReport, TrimError> {
-    let (result, reversion) =
-        identity::with_volume_management(|| request(volume, bounds)).map_err(|error| match error {
+pub fn trim_volume(
+    volume: &TrimTarget,
+    bounds: ext4_control::TrimBounds,
+) -> Result<TrimReport, TrimError> {
+    let (result, reversion) = identity::with_volume_management(|| request(volume, bounds))
+        .map_err(|error| match error {
             identity::ManagementFailure::Preparation(source) => {
                 TrimError::new(TrimSubmission::NotSubmitted, source)
             }

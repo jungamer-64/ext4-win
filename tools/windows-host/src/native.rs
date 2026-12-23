@@ -2924,7 +2924,7 @@ mod reparse;
 pub use reparse::verify_reparse_point_lifecycle;
 
 mod trim;
-pub use trim::{TrimError, TrimSubmission, trim_volume};
+pub use trim::{TrimError, TrimSubmission, TrimTarget, trim_volume};
 
 mod features;
 pub use features::{FeaturesQueryError, query_volume_features};
