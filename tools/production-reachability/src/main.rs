@@ -777,14 +777,6 @@ impl LinkMap {
     /// Returns an artifact error when a header field, entry point, or required linked symbol is
     /// absent or malformed.
     fn parse(map: &str) -> GateResult<Self> {
-        for (role, symbol) in REQUIRED_LINKED_SYMBOLS {
-            if !map.lines().any(|line| line.contains(symbol)) {
-                return Err(GateError::InvalidArtifact(format!(
-                    "link map omits {role} symbol containing {symbol}"
-                )));
-            }
-        }
-
         let timestamp = map
             .lines()
             .find_map(|line| {
@@ -869,15 +861,7 @@ impl LinkMap {
 ///
 /// Returns an artifact error when the public-symbol row is absent or its address is malformed.
 fn linked_symbol_address(map: &str, symbol: &str, role: &'static str) -> GateResult<u64> {
-    let address = map.lines().find_map(|line| {
-        let mut fields = line.split_whitespace();
-        let _section_offset = fields.next()?;
-        (fields.next()? == symbol).then(|| fields.next()).flatten()
-    });
-    let address = address.ok_or_else(|| {
-        GateError::InvalidArtifact(format!("link map omits the {role} public symbol {symbol}"))
-    })?;
-    parse_hex_u64(address, "linked public-symbol address")
+    required_address(pe_unwind::map_rows(map), symbol, role)
 }
 
 impl PeImage {
