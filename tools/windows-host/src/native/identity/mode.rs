@@ -1,14 +1,10 @@
 //! Inode-relative security changes preserve ACLs and do not round-trip Windows ACEs.
-use super::super::{control, stat};
-use super::{FileHandle, completed, invalid};
+use super::super::attributes::{Edit, InodeChangeError, change};
+use super::invalid;
 use crate::LinkMode;
 use ext4_core::{Ext4Gid, Ext4Owner, Ext4Permissions, Ext4Security, Ext4Uid};
-use ext4_security::{Ownership, SET_POSIX_SECURITY_FSCTL, SecurityEdit};
+use ext4_security::{Ownership, SecurityEdit};
 use std::{io, path::Path};
-use windows_sys::Win32::Storage::FileSystem::{
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, WRITE_DAC,
-    WRITE_OWNER,
-};
 
 /// Returns the old and acknowledged twelve-bit modes from a conditional update.
 /// # Errors
@@ -18,7 +14,7 @@ pub fn change_permissions(
     links: LinkMode,
     select: impl FnOnce(u16, bool) -> u16,
 ) -> Result<(u16, u16), InodeChangeError> {
-    change(path, links, WRITE_DAC, |current| {
+    change(path, links, Edit::Mode, |_, current| {
         let directory = match current.mode & 0o170000 {
             0o040000 => true,
             0o100000 => false,
@@ -38,7 +34,9 @@ pub fn change_permissions(
             SecurityEdit::Mode {
                 expected,
                 requested,
-            },
+            }
+            .encode()
+            .map_err(invalid)?,
             (bits, requested.as_u16()),
         ))
     })
@@ -52,7 +50,12 @@ pub fn change_ownership(
     links: LinkMode,
     ownership: Ownership,
 ) -> Result<(), InodeChangeError> {
-    change(path, links, WRITE_OWNER, |_| {
-        Ok((SecurityEdit::Ownership(ownership), ()))
+    change(path, links, Edit::Ownership, |_, _| {
+        Ok((
+            SecurityEdit::Ownership(ownership)
+                .encode()
+                .map_err(invalid)?,
+            (),
+        ))
     })
 }

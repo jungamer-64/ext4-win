@@ -2907,6 +2907,10 @@ pub use policy::{query_policy, replace_policy};
 mod identity;
 pub use identity::*;
 
+mod attributes;
+pub use attributes::{
+    InodeChangeError, UserAttribute, change_acl, change_user_attribute, read_acl, user_attributes,
+};
 mod stat;
 pub use stat::posix_stat;
 mod directory;
