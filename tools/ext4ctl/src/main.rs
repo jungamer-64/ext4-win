@@ -41,7 +41,7 @@ fn replace_policy_fields(
 }
 
 /// User-visible grammar; replacements contain the entire desired table.
-const USAGE: &str = "ext4ctl volumes\next4ctl chmod show <path>\next4ctl chmod <octal|symbolic> <path>  (e.g. 755, u+x, a+X, u=rw,go=r)\next4ctl features <volume-path>\next4ctl trim <volume-path|ext4-uuid>\next4ctl whoami\next4ctl identity show <volume-path|ext4-uuid>\next4ctl identity replace <volume-path|ext4-uuid> [--user <account|SID> <UID>]... [--group <account|SID> <GID>]...\next4ctl identity clear <volume-path|ext4-uuid>\next4ctl policy show <volume-path|ext4-uuid>\next4ctl policy set <volume-path|ext4-uuid> [--access read-write|read-only] [--recovery replay|noload|memory] [--recovery-memory <bytes>]\next4ctl casefold show <directory>\next4ctl casefold set <directory> on|off\next4ctl case-sensitive show <directory>\next4ctl case-sensitive set <directory> on|off";
+const USAGE: &str = "ext4ctl volumes\next4ctl chmod show <path>\next4ctl chmod <octal|symbolic> <path>  (e.g. 755, u+x, a+X, u=rw,go=r)\next4ctl features <volume-path>\next4ctl whoami\next4ctl identity show <volume-path|ext4-uuid>\next4ctl identity replace <volume-path|ext4-uuid> [--user <account|SID> <UID>]... [--group <account|SID> <GID>]...\next4ctl identity clear <volume-path|ext4-uuid>\next4ctl policy show <volume-path|ext4-uuid>\next4ctl policy set <volume-path|ext4-uuid> [--access read-write|read-only] [--recovery replay|noload|memory] [--recovery-memory <bytes>]\next4ctl casefold show <directory>\next4ctl casefold set <directory> on|off\next4ctl case-sensitive show <directory>\next4ctl case-sensitive set <directory> on|off";
 /// Fully parsed action before any replacement can be submitted.
 #[derive(Debug, Eq, PartialEq)]
 enum Command {
@@ -56,8 +56,6 @@ enum Command {
     },
     /// Mounted ext4 volumes and UUIDs.
     Volumes,
-    /// Discard free ranges through the currently mounted volume's allocation coordinator.
-    Trim(String),
     /// Observe the mounted format declarations without enabling or changing any feature.
     Features(String),
     /// Observe one opened directory's committed comparison state.
@@ -128,7 +126,6 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, String> {
             }
         }
         "whoami" => Command::Whoami,
-        "trim" => Command::Trim(args.next().ok_or_else(|| USAGE.to_owned())?),
         "features" => Command::Features(args.next().ok_or_else(|| USAGE.to_owned())?),
         "casefold" => {
             let action = args.next().ok_or_else(|| USAGE.to_owned())?;
@@ -304,19 +301,6 @@ fn directory_reply<S: windows_host::DirectoryControlState>(
     }
 }
 
-/// Presents physical progress before deciding the command's exit status.
-#[cfg(windows)]
-fn show_trim(report: ext4_control::TrimReport) {
-    println!(
-        "UUID {}\noutcome {:?}\nstatus {:#010x}\nacknowledged bytes {}\nuncertain bytes {}",
-        uuid_text(report.uuid),
-        report.outcome,
-        report.status,
-        report.acknowledged_bytes,
-        report.uncertain_bytes
-    );
-}
-
 /// Shows complete masks separately from named declarations and immutable admitted media access.
 #[cfg(windows)]
 fn show_features(state: ext4_control::FeaturesState) {
@@ -352,30 +336,6 @@ fn show_features(state: ext4_control::FeaturesState) {
     }
 }
 
-/// Retains an authoritative report even if host cleanup fails after the driver replied.
-/// # Errors
-/// Stopped, unknown or cleanup-failed operations fail the CLI without automatic resubmission.
-#[cfg(windows)]
-fn trim_reply(
-    result: Result<ext4_control::TrimReport, windows_host::TrimError>,
-) -> Result<(), String> {
-    match result {
-        Ok(report) => {
-            show_trim(report);
-            if report.outcome == ext4_control::TrimOutcome::Complete {
-                Ok(())
-            } else {
-                Err(format!("TRIM stopped: {:?}", report.outcome))
-            }
-        }
-        Err(error) => {
-            if let windows_host::TrimSubmission::Acknowledged(report) = error.submission {
-                show_trim(report);
-            }
-            Err(error.to_string())
-        }
-    }
-}
 /// Prints an observed or acknowledged ext4 comparison state.
 #[cfg(windows)]
 fn show_casefold(state: ext4_core::DirectoryCasefold) {
@@ -497,7 +457,6 @@ fn execute(command: Command) -> Result<(), String> {
                 .map_err(|error| format!("{path}: {error}"))?;
             println!("{bits:03o} {path}");
         }
-        Command::Trim(volume) => trim_reply(windows_host::trim_volume(&volume))?,
         Command::Features(volume) => match windows_host::query_volume_features(&volume) {
             Ok(state) => show_features(state),
             Err(error) => {
