@@ -30,11 +30,11 @@ const FLAGS: &[(u32, char, &str)] = &[
     (0x80000, 'e', "Extents"),
     (0x800000, 'C', "No_COW"),
     (0x2000000, 'x', "DAX"),
+    (0x40000000, 'F', "Casefold"),
     (0x10000000, 'N', "Inline_Data"),
     (0x20000000, 'P', "Project_Hierarchy"),
     (0x100000, 'V', "Verity"),
-    (0x40000000, 'F', "Casefold"),
-    (0x400, 'm', "No_Compression"),
+    (0x400, 'm', "Dont_Compress"),
 ];
 
 /// Keeps unrecognized format bits out of the symbolic names.
@@ -118,7 +118,7 @@ fn run(args: Vec<String>) -> Result<ExitCode, String> {
             );
         }
         if generation {
-            print!("{:10} ", value.generation.as_u32());
+            print!("{:<10} ", value.generation.as_u32());
         }
         if long {
             println!("{:28} {attributes}", path.display());
@@ -138,10 +138,10 @@ mod tests {
     /// Flags of different provenance must retain distinct columns.
     #[test]
     fn inode_flags() {
-        assert_eq!(super::display(0x4008_1000, false), "-----------I--e-----F-");
+        assert_eq!(super::display(0x4008_1000, false), "-----------I--e--F----");
         assert_eq!(
-            super::display(0x6010_0000, true),
-            "Project_Hierarchy, Verity, Casefold"
+            super::display(0x7010_0400, true),
+            "Casefold, Inline_Data, Project_Hierarchy, Verity, Dont_Compress"
         );
     }
 }
