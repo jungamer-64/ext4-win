@@ -9,9 +9,6 @@ pub const BLOCK_UNINIT: u16 = 2;
 /// The unused part of the inode table was zeroed.
 pub const ITABLE_ZEROED: u16 = 4;
 
-/// Offset of the descriptor checksum, which covers everything around itself.
-const CHECKSUM: usize = 0x1e;
-
 /// One descriptor with both halves of its split fields joined.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Group {
@@ -203,23 +200,6 @@ fn expected_checksum(
     let truncated = || damaged("truncated group descriptor");
     let size = usize::try_from(superblock.descriptor_size).map_err(|_| truncated())?;
     let descriptor = bytes.get(..size).ok_or_else(truncated)?;
-    let head = descriptor.get(..CHECKSUM).ok_or_else(truncated)?;
-    let tail = descriptor.get(0x20..).ok_or_else(truncated)?;
-    let group = number.to_le_bytes();
-    if let Some(seed) = superblock.checksum_seed()? {
-        let covered: [&[u8]; 4] = [&group, head, &[0; 2], tail];
-        let sum = covered.into_iter().fold(seed, ext4_checksum::crc32c);
-        let [low, high, ..] = sum.to_le_bytes();
-        return Ok(Some(u16::from_le_bytes([low, high])));
-    }
-    if !superblock.descriptor_checksums()? {
-        return Ok(None);
-    }
-    let uuid = superblock.bytes::<16>(0x68)?;
-    let covered: [&[u8]; 4] = [&uuid, &group, head, tail];
-    Ok(Some(
-        covered.into_iter().fold(u16::MAX, ext4_checksum::crc16),
-    ))
 }
 
 /// Blocks of each group's inode table.

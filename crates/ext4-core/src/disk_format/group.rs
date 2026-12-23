@@ -47,10 +47,6 @@ const BG_BLOCK_BITMAP_CSUM_LO_OFFSET: usize = 24;
 const BG_INODE_BITMAP_CSUM_LO_OFFSET: usize = 26;
 /// Offset of `bg_itable_unused_lo` in a block group descriptor.
 const BG_ITABLE_UNUSED_LO_OFFSET: usize = 28;
-/// Offset of the descriptor checksum field.
-const BG_CHECKSUM_OFFSET: usize = 30;
-/// Width of the descriptor checksum field.
-const BG_CHECKSUM_SIZE: usize = 2;
 // High 32-bit fields exist only when the validated descriptor layout is 64-bit.
 /// Offset of `bg_block_bitmap_hi` in a 64-bit block group descriptor.
 const BG_BLOCK_BITMAP_HI_OFFSET: usize = 32;
@@ -711,62 +707,6 @@ fn block_group_descriptor_checksum(
         BlockGroupDescriptorChecksum::GdtCrc16 => gdt_checksum(superblock, group, bytes),
         BlockGroupDescriptorChecksum::MetadataCrc32c => metadata_checksum(superblock, group, bytes),
     }
-}
-
-/// Computes the legacy GDT CRC16 descriptor checksum.
-/// # Errors
-///
-/// Returns an error when checksum-field offset arithmetic overflows or the descriptor cannot be
-/// sliced around the checksum field.
-fn gdt_checksum(superblock: &Superblock, group: BlockGroupId, bytes: &[u8]) -> Result<u16> {
-    let checksum_end = BG_CHECKSUM_OFFSET
-        .checked_add(BG_CHECKSUM_SIZE)
-        .ok_or(Error::ArithmeticOverflow)?;
-    let uuid = superblock.uuid().bytes();
-    let group_bytes = group.as_u32().to_le_bytes();
-    let mut checksum = crc16(u16::MAX, &uuid);
-    checksum = crc16(checksum, &group_bytes);
-    checksum = crc16(
-        checksum,
-        bytes
-            .get(..BG_CHECKSUM_OFFSET)
-            .ok_or(Error::TruncatedStructure)?,
-    );
-    if checksum_end < bytes.len() {
-        checksum = crc16(
-            checksum,
-            bytes.get(checksum_end..).ok_or(Error::TruncatedStructure)?,
-        );
-    }
-    Ok(checksum)
-}
-
-/// Computes the metadata_csum CRC32C descriptor checksum.
-/// # Errors
-///
-/// Returns an error when checksum-field offset arithmetic overflows or the descriptor cannot be
-/// sliced around the checksum field.
-fn metadata_checksum(superblock: &Superblock, group: BlockGroupId, bytes: &[u8]) -> Result<u16> {
-    let checksum_end = BG_CHECKSUM_OFFSET
-        .checked_add(BG_CHECKSUM_SIZE)
-        .ok_or(Error::ArithmeticOverflow)?;
-    let group_bytes = group.as_u32().to_le_bytes();
-    let zero_checksum = [0_u8; BG_CHECKSUM_SIZE];
-    let mut checksum = crc32c(superblock.checksum_seed().as_u32(), &group_bytes);
-    checksum = crc32c(
-        checksum,
-        bytes
-            .get(..BG_CHECKSUM_OFFSET)
-            .ok_or(Error::TruncatedStructure)?,
-    );
-    checksum = crc32c(checksum, &zero_checksum);
-    if checksum_end < bytes.len() {
-        checksum = crc32c(
-            checksum,
-            bytes.get(checksum_end..).ok_or(Error::TruncatedStructure)?,
-        );
-    }
-    u16::try_from(checksum & u32::from(u16::MAX)).map_err(|_| Error::ArithmeticOverflow)
 }
 
 /// Computes the absolute byte offset of one descriptor table entry.
