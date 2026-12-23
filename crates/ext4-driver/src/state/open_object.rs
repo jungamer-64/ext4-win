@@ -973,7 +973,7 @@ impl HandleReleaseMark {
 /// Common per-handle state shared by every opened node kind.
 pub(super) struct OpenedHandleState {
     /// Only the two component grants can authorize POSIX security controls.
-    security_write: SecurityWriteAccess,
+    metadata_grants: MetadataGrants,
     /// Namespace interpretation selected when this handle was opened.
     node_mode: OpenedNodeMode,
     /// Shared current identity of the namespace link selected by this handle.
@@ -1006,8 +1006,8 @@ pub(super) struct OpenedHandleState {
 
 /// Captured component grants, independent of ordinary file and attribute writes.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct SecurityWriteAccess(u32);
-impl SecurityWriteAccess {
+pub(super) struct MetadataGrants(u32);
+impl MetadataGrants {
     /// Retain no unrelated access bits in this capability.
     pub(super) const fn from_mask(mask: u32) -> Self {
         Self(mask & (wdk_sys::WRITE_DAC | wdk_sys::WRITE_OWNER))
@@ -1035,10 +1035,10 @@ impl OpenedHandleState {
         namespace_replacement: NamespaceReplacementAccess,
         data_transfer_mode: DataTransferMode,
         normalized_name_access: NormalizedNameAccess,
-        security_write: SecurityWriteAccess,
+        metadata_grants: MetadataGrants,
     ) -> Self {
         Self {
-            security_write,
+            metadata_grants,
             node_mode,
             location,
             lifecycle: HandleLifecycle::active(),
@@ -1242,7 +1242,7 @@ impl OpenedHandle {
             access.namespace_replacement(),
             data_transfer_mode,
             normalized_name_access,
-            SecurityWriteAccess::from_mask(access.as_raw()),
+            MetadataGrants::from_mask(access.as_raw()),
         );
         let kind = match node {
             NodeId::File(_) => OpenedHandleKind::File {
@@ -1527,7 +1527,7 @@ impl<'owner> OpenedObject<'owner> {
         &self,
         edit: &ext4_security::SecurityEdit,
     ) -> DriverResult<()> {
-        self.handle().state.security_write.require(edit)
+        self.handle().state.metadata_grants.require(edit)
     }
 
     /// Selects the regular file whose data stream this handle may write by either data right.
