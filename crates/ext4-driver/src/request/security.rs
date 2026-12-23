@@ -154,6 +154,16 @@ pub(crate) fn set(
             let security = edit
                 .resolve(current, map)?
                 .ok_or(ext4_core::Error::ReadConflict)?;
+            if matches!(edit, ext4_security::SecurityEdit::Ownership(_)) {
+                let target = mutation.node(node)?;
+                mutation.chown(target, security.owner())?;
+                return Ok(SetSecurityOutcome::Staged);
+            }
+            if security == current {
+                let target = mutation.node(node)?;
+                mutation.touch_change_time(target)?;
+                return Ok(SetSecurityOutcome::Staged);
+            }
             (node, current, security)
         }
     };

@@ -499,8 +499,16 @@ Use `chown.exe OWNER[:GROUP] FILE...` or `chgrp.exe GROUP FILE...` with
 that the mounted driver interprets using the target volume's active mapping.
 Use `--passwd FILE` and `--group FILE` to select Linux name databases for
 each component. An unknown name in a selected file fails without falling
-back to Windows. A trailing colon selects the primary GID from `--passwd`.
+back to Windows. A trailing colon after a user selects the primary GID from `--passwd`.
+An operand of just `:` leaves both IDs intact. It still needs `WRITE_OWNER` and,
+updates ctime and retires execution privileges on non-directories. With group
+execute clear, the Windows projection retains the setgid bit. It does not
+reproduce Linux's caller-group and `CAP_FSETID` decision for that case.
 None of these lookups changes the caller's access token.
+
+`chmod -R` descends through a directory symlink named on the command line,
+but not through symlinks found inside a directory. An empty symbolic addition
+or removal such as `u+` keeps the mode bits; it does not bypass the normal chmod operation.
 
 `stat -c %N` quotes the Unicode operand and, on an undereferenced native ext4
 symlink, its stored target. Unlike the Windows reparse buffer, this preserves

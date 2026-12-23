@@ -136,9 +136,6 @@ fn parse_actions(
                     _ => return None,
                 }
             }
-            if mask == 0 && !conditional_execute && action != Action::Assign {
-                return None;
-            }
             Source::Bits {
                 mask,
                 conditional_execute,
@@ -210,6 +207,9 @@ mod tests {
             ("0000", 0o777, false, 0),
             ("0644", 0o777, true, 0o644),
             ("u+x", 0o644, false, 0o744),
+            ("u+", 0o640, false, 0o640),
+            ("u+,g-", 0o2750, true, 0o2750),
+            ("g+-w", 0o664, false, 0o644),
             ("+x", 0o644, false, 0o755),
             ("-x", 0o755, false, 0o644),
             ("u=rw,g=u,o=", 0o777, false, 0o660),
@@ -238,8 +238,7 @@ mod tests {
     #[test]
     fn reject_incomplete_edits_and_file_type_bits() {
         for mode in [
-            "", "8", "17777", "0+77", "u", "u+", "x", "g+ur", "u+p", "o+z", "u+x,", "g+r,,o-r",
-            "007558",
+            "", "8", "17777", "0+77", "u", "x", "g+ur", "u+p", "o+z", "u+x,", "g+r,,o-r", "007558",
         ] {
             assert!(mode.parse::<Change>().is_err(), "{mode}");
         }

@@ -2116,6 +2116,46 @@ fn ownership_mutation_retires_execution_privileges() -> Result<()> {
 }
 
 #[test]
+fn chown_while_retaining_both_ids_updates_ctime_and_preserves_acl() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let file = fixture.a;
+    let id = NodeId::File(file);
+    let owner = namespace_owner();
+    let old = Ext4Timestamp::from_seconds(1);
+    let acl_name = XattrName::new(XattrNamespace::System, b"posix_acl_access")?;
+    fixture.mutate(|pass| {
+        let node = pass.node(id)?;
+        pass.set_xattr(
+            node,
+            XattrName::new(XattrNamespace::System, b"posix_acl_access")?,
+            XattrValue::new(&NAMED_ACL)?,
+        )?;
+        pass.set_posix_security(
+            node,
+            Ext4Security::new(owner, Ext4Permissions::new(0o6755)?),
+        )?;
+        pass.set_times(node, Ext4Times::new(old, old, old, Some(old)))
+    })?;
+    let acl = fixture.read(|pass| pass.read_xattr(id, &acl_name))?;
+    fixture.mutate(|pass| {
+        let node = pass.node(id)?;
+        pass.chown(node, owner)
+    })?;
+    fixture.remount()?;
+    fixture.read(|pass| {
+        let file = pass.load_file(file)?;
+        assert_eq!(
+            file.security(),
+            Ext4Security::new(owner, Ext4Permissions::new(0o755)?)
+        );
+        assert_ne!(file.times().changed(), old);
+        assert_eq!(file.times().modified(), old);
+        assert_eq!(pass.read_xattr(id, &acl_name)?, acl);
+        Ok(())
+    })
+}
+
+#[test]
 fn append_only_metadata_changes_are_rejected() -> Result<()> {
     for operation in 0..3 {
         let mut fixture = Fixture::new()?;

@@ -895,6 +895,28 @@ impl MutationResolvePass<'_, '_, '_> {
         })
     }
 
+    /// Applies a POSIX chown without rewriting the access ACL. Even an unchanged UID and GID
+    /// update ctime and retire file execution privileges; directories keep their inheritance bits.
+    ///
+    /// # Errors
+    /// Propagates live-inode, metadata-policy, privilege-xattr and timestamp failures.
+    pub fn chown(&mut self, node: TransactionNode, owner: crate::Ext4Owner) -> Result<()> {
+        self.edit(|pass| {
+            let (edit, mut raw_inode) = pass.mutation.edit_live_inode(node.inode())?;
+            let inode = raw_inode.parse()?;
+            let _metadata = inode.metadata_mutation()?;
+            raw_inode.set_owner(owner)?;
+            if inode.kind() != InodeKind::Directory {
+                pass.mutation.retire_file_privileges(&mut raw_inode)?;
+            }
+            raw_inode.touch_metadata(pass.now)?;
+            pass.mutation
+                .inode_updates
+                .finish_edit(edit, raw_inode.into())?;
+            Ok(())
+        })
+    }
+
     /// Updates ext4 inode timestamps from a complete timestamp domain value.
     ///
     /// # Errors

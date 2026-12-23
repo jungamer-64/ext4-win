@@ -25,6 +25,9 @@ fn assignment(
     operation: Operation,
     operand: &str,
 ) -> Result<Ownership, String> {
+    if operand.is_empty() || (operation == Operation::Chown && operand == ":") {
+        return Ok(Ownership::Keep);
+    }
     if operation == Operation::Chgrp {
         if operand.contains(':') {
             return Err("expected a group name or ID".into());
@@ -161,15 +164,19 @@ mod tests {
         let gid = Principal::Numeric(Ext4Gid::from_u32(26));
         for (operation, operand, expected) in [
             (Operation::Chown, "1001", Ownership::User(uid)),
+            (Operation::Chown, ":", Ownership::Keep),
+            (Operation::Chown, "", Ownership::Keep),
+            (Operation::Chgrp, "", Ownership::Keep),
             (Operation::Chown, "+1001:26", Ownership::Both(uid, gid)),
             (Operation::Chown, ":26", Ownership::Group(gid)),
             (Operation::Chgrp, "+26", Ownership::Group(gid)),
         ] {
             assert_eq!(assignment(&accounts, operation, operand), Ok(expected));
         }
-        for operand in ["", ":", "1:2:3", "1001:", "4294967295"] {
+        for operand in ["1:2:3", "1001:", "4294967295"] {
             assert!(assignment(&accounts, Operation::Chown, operand).is_err());
         }
         assert!(assignment(&accounts, Operation::Chgrp, "1:2").is_err());
+        assert!(assignment(&accounts, Operation::Chgrp, ":").is_err());
     }
 }

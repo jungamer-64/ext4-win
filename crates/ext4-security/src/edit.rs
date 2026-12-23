@@ -126,6 +126,8 @@ impl QuotaPrincipal {
 /// Partial ownership operations preserve the other component at commit preparation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Ownership {
+    /// Perform a chown without replacing either numeric identity.
+    Keep,
     /// Change only the UID.
     User(Principal<Ext4Uid>),
     /// Change only the GID.
@@ -193,6 +195,7 @@ impl SecurityEdit {
             Principal::Windows(sid) => map.gid(sid),
         };
         let owner = match assignment {
+            Ownership::Keep => current.owner(),
             Ownership::User(uid) => Ext4Owner::new(user(uid)?, current.owner().gid()),
             Ownership::Group(gid) => Ext4Owner::new(current.owner().uid(), group(gid)?),
             Ownership::Both(uid, gid) => Ext4Owner::new(user(uid)?, group(gid)?),
@@ -226,6 +229,7 @@ impl SecurityEdit {
                 append_reserved(
                     &mut out,
                     &[match assignment {
+                        Ownership::Keep => 4,
                         Ownership::User(_) => 1,
                         Ownership::Group(_) => 2,
                         Ownership::Both(..) => 3,
@@ -263,6 +267,7 @@ impl SecurityEdit {
             });
         }
         let change = match tag {
+            4 => Ownership::Keep,
             1 => Ownership::User(take(&mut data, Ext4Uid::from_u32)?),
             2 => Ownership::Group(take(&mut data, Ext4Gid::from_u32)?),
             3 => Ownership::Both(
@@ -423,6 +428,11 @@ mod tests {
         );
         let map = IdentityMap::empty();
         let next = change.resolve(start, &map)?.ok_or(Error::InvalidEncoding)?;
+        let keep = SecurityEdit::Ownership(Ownership::Keep);
+        assert_eq!(keep.encode()?, [4]);
+        assert_eq!(SecurityEdit::decode(&[4]), Ok(keep));
+        assert_eq!(SecurityEdit::decode(&[4, 0]), Err(Error::InvalidEncoding));
+        assert_eq!(keep.resolve(start, &map)?, Some(start));
         assert_eq!(next.permissions().as_u16(), 0o4755);
         assert_eq!(change.resolve(next, &map)?, None);
         let owner =

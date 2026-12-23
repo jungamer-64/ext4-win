@@ -85,7 +85,7 @@ fn run(args: Vec<String>) -> Result<ExitCode, ext4ctl::CommandExit> {
                 paths.extend(args);
                 break;
             }
-            "--recursive" => selection = Selection::Tree,
+            "--recursive" => selection = Selection::FollowNamedTree,
             "--changes" => report = Report::Changed,
             "--verbose" => report = Report::All,
             "--silent" | "--quiet" => quiet = true,
@@ -102,7 +102,7 @@ fn run(args: Vec<String>) -> Result<ExitCode, ext4ctl::CommandExit> {
             {
                 for c in arg.chars().skip(1) {
                     match c {
-                        'R' => selection = Selection::Tree,
+                        'R' => selection = Selection::FollowNamedTree,
                         'f' => quiet = true,
                         'v' => report = Report::All,
                         _ => report = Report::Changed,

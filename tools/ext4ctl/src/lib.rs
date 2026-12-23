@@ -154,6 +154,8 @@ pub enum Selection {
     Named,
     /// Apply to a whole hierarchy, skipping links discovered within it.
     Tree,
+    /// Descend through a directory link only when the caller named it as an operand.
+    FollowNamedTree,
     /// Visit links by their own identity without descending into their targets.
     PhysicalTree,
     /// List directory contents, optionally descending through real directories.
@@ -216,10 +218,21 @@ pub fn visit_paths(
                 }
             };
             let link = redirect(&meta);
-            if link && !named && selection == Selection::Tree {
+            if link && !named && matches!(selection, Selection::Tree | Selection::FollowNamedTree) {
                 continue;
             }
-            let directory = meta.is_dir() && !link;
+            let directory = if meta.is_symlink() && named && selection == Selection::FollowNamedTree
+            {
+                match std::fs::metadata(&path) {
+                    Ok(target) => target.is_dir(),
+                    Err(error) => {
+                        fail(&path, error.to_string());
+                        continue;
+                    }
+                }
+            } else {
+                meta.is_dir() && !link
+            };
             let listing = matches!(selection, Selection::Contents { .. });
             if !(directory && named && listing)
                 && let Err(error) = visit(&path, named)
