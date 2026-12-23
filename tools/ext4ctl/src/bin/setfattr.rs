@@ -42,18 +42,20 @@ struct Entry<'a> {
     /// Literal Windows path printed by getfattr.
     path: &'a Path,
     /// Validated name without the namespace.
-    local: &'a [u8],
+    local: Vec<u8>,
     /// Decoded complete value.
     value: Vec<u8>,
 }
 
 /// # Errors
 /// Rejects bare names, missing headers and malformed values before the first restore.
-fn parse_dump(input: &str) -> Result<Vec<Entry<'_>>, String> {
+fn parse_dump(input: &[u8]) -> Result<Vec<Entry<'_>>, String> {
     let mut entries = Vec::new();
     let mut path = None;
-    for line in input.lines() {
-        if let Some(file) = line.strip_prefix("# file: ") {
+    for line in input.split(|&b| b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if let Some(file) = line.strip_prefix(b"# file: ") {
+            let file = core::str::from_utf8(file).map_err(|_| "invalid Unicode file header")?;
             if file.is_empty() || file.contains('\0') {
                 return Err("invalid file header".into());
             }
@@ -61,11 +63,15 @@ fn parse_dump(input: &str) -> Result<Vec<Entry<'_>>, String> {
         } else if line.is_empty() {
             path = None;
         } else {
-            let (name, value) = line.split_once('=').ok_or("expected name=value in dump")?;
+            let mut fields = line.splitn(2, |b| *b == b'=');
+            let name = fields.next().ok_or("missing name in dump")?;
+            let value = fields.next().ok_or("expected name=value in dump")?;
             entries.push(Entry {
                 path: path.ok_or("missing file header")?,
-                local: xattr::local(name)?,
-                value: xattr::decode(value)?,
+                local: xattr::set_local(name)?,
+                value: xattr::decode(
+                    core::str::from_utf8(value).map_err(|_| "invalid value encoding")?,
+                )?,
             });
         }
     }
@@ -77,22 +83,27 @@ fn parse_dump(input: &str) -> Result<Vec<Entry<'_>>, String> {
 /// without discarding acknowledged changes to other attributes.
 fn restore(source: &str, links: LinkMode) -> Result<ExitCode, String> {
     let input = if source == "-" {
-        std::io::read_to_string(std::io::stdin().lock())
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        std::io::stdin()
+            .lock()
+            .read_to_end(&mut bytes)
+            .map(|_| bytes)
     } else {
-        std::fs::read_to_string(source)
+        std::fs::read(source)
     }
     .map_err(|e| format!("'{source}': {e}"))?;
     let mut status = ExitCode::SUCCESS;
     for entry in parse_dump(&input)? {
         let edit = UserEdit {
-            local: entry.local,
+            local: &entry.local,
             value: Some(&entry.value),
         };
         if let Err(error) = apply(entry.path, links, &edit) {
             eprintln!(
                 "setfattr: '{}': user.{}: {error}",
                 entry.path.display(),
-                String::from_utf8_lossy(entry.local)
+                String::from_utf8_lossy(&entry.local)
             );
             status = ExitCode::FAILURE;
         }
@@ -136,8 +147,9 @@ fn run(args: Vec<String>) -> Result<ExitCode, String> {
         (None, Some(name), None) => (name, None),
         _ => return Err("specify -n with optional -v or -x alone".into()),
     };
+    let local = xattr::set_local(name.as_bytes())?;
     let edit = UserEdit {
-        local: xattr::local(&name)?,
+        local: &local,
         value: value.as_deref(),
     };
     ext4ctl::operands("setfattr", &paths, |path| apply(path, links, &edit))
@@ -154,11 +166,46 @@ mod tests {
     fn complete_restore() {
         let input = "# file: C:\\a b\nuser.one=0x00ff\nuser.two=\"\"\n\n";
         assert_eq!(
-            super::parse_dump(input)
+            super::parse_dump(input.as_bytes())
                 .map(|rows| rows.into_iter().map(|e| e.value).collect::<Vec<_>>()),
             Ok(vec![vec![0, 255], vec![]])
         );
-        assert!(super::parse_dump(&format!("{input}user.x=1")).is_err());
-        assert!(super::parse_dump("# file: x\nuser.ext4win.eas=0x00").is_err());
+        assert!(super::parse_dump(format!("{input}user.x=1").as_bytes()).is_err());
+        assert!(super::parse_dump(b"# file: x\nuser.ext4win.eas=0x00").is_err());
+    }
+
+    /// # Panics
+    /// Escaping a delimiter in the name must not change the value or select a different attribute.
+    #[test]
+    fn attr_dump_names_round_trip_without_unicode_or_namespace_aliases() {
+        let names: &[(&[u8], &[u8])] = &[
+            (b"user.alpha=beta", br"user.alpha\075beta"),
+            (b"user.line\n\r", br"user.line\012\015"),
+            (br"user.literal\075", br"user.literal\134075"),
+            (b"user.\xff", b"user.\xff"),
+            (b"user.plain", b"user.plain"),
+        ];
+        for &(name, encoded) in names {
+            assert_eq!(ext4ctl::xattr::dump_name(name), encoded);
+            let dump = [b"# file: C:\\a b\r\n", encoded, b"=\"v=x\"\r\n"].concat();
+            assert_eq!(
+                super::parse_dump(&dump).map(|rows| rows
+                    .into_iter()
+                    .map(|row| (row.local, row.value))
+                    .collect::<Vec<_>>()),
+                Ok(vec![(
+                    name.strip_prefix(b"user.").unwrap_or_default().to_vec(),
+                    b"v=x".to_vec()
+                )])
+            );
+        }
+        for name in [
+            br"user.ext4win\056eas".as_slice(),
+            br"user.a\000b",
+            br"system.example",
+        ] {
+            let dump = [b"# file: x\n", name, b"=\"\"\n"].concat();
+            assert!(super::parse_dump(&dump).is_err());
+        }
     }
 }

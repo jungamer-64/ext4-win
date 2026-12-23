@@ -28,7 +28,7 @@ const LONG: &[(&str, char)] = &[
 ];
 
 /// # Errors
-/// A non-Unicode name cannot be represented by the Windows restore command.
+/// Reports a failed native query or loss of the output stream.
 #[cfg(windows)]
 fn show(
     path: &Path,
@@ -41,13 +41,6 @@ fn show(
     use std::io::Write;
     let records =
         windows_host::user_attributes(path, links, local, dump).map_err(|e| e.to_string())?;
-    if !raw
-        && records
-            .iter()
-            .any(|r| r.name.iter().any(|b| matches!(*b, b'=' | b'\n' | b'\r')))
-    {
-        return Err("attribute name cannot be represented in a restore file".into());
-    }
     let mut output = std::io::stdout().lock();
     if records.is_empty() {
         return Ok(());
@@ -56,13 +49,20 @@ fn show(
         writeln!(output, "# file: {}", path.display()).map_err(|e| e.to_string())?;
     }
     for record in records {
-        let name = core::str::from_utf8(&record.name).map_err(|_| "non-UTF-8 attribute name")?;
-        match record.value {
-            Some(value) if raw => output.write_all(&value),
-            Some(value) => writeln!(output, "{name}={}", xattr::render(&value, encoding)),
-            None => writeln!(output, "{name}"),
+        if raw {
+            if let Some(value) = record.value {
+                output.write_all(&value).map_err(|e| e.to_string())?;
+            }
+        } else {
+            output
+                .write_all(&xattr::dump_name(&record.name))
+                .map_err(|e| e.to_string())?;
+            match record.value {
+                Some(value) => writeln!(output, "={}", xattr::render(&value, encoding)),
+                None => writeln!(output),
+            }
+            .map_err(|e| e.to_string())?;
         }
-        .map_err(|e| e.to_string())?;
     }
     if !raw {
         writeln!(output).map_err(|e| e.to_string())?;

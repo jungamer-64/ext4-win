@@ -4,10 +4,63 @@ use ext4_control::attributes::public_user_name;
 /// # Errors
 /// Namespace and local length checks run before any operand can be mutated.
 pub fn local(name: &str) -> Result<&[u8], String> {
-    name.as_bytes()
-        .strip_prefix(b"user.")
+    public_local(name.as_bytes())
+}
+
+/// # Errors
+/// The driver checks the decoded bytes, not any escaped spelling in a listing.
+fn public_local(name: &[u8]) -> Result<&[u8], String> {
+    name.strip_prefix(b"user.")
         .filter(|part| public_user_name(part))
-        .ok_or_else(|| format!("unsupported or reserved attribute '{name}'"))
+        .ok_or_else(|| {
+            format!(
+                "unsupported or reserved attribute '{}'",
+                String::from_utf8_lossy(name)
+            )
+        })
+}
+
+/// Quotes the delimiter, line endings and escape introducer used in attr name records.
+/// Non-Unicode bytes are data and are copied unchanged.
+pub fn dump_name(name: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for &byte in name {
+        if matches!(byte, b'=' | b'\n' | b'\r' | b'\\') {
+            out.extend([
+                b'\\',
+                b'0' | (byte >> 6),
+                b'0' | ((byte >> 3) & 7),
+                b'0' | (byte & 7),
+            ]);
+        } else {
+            out.push(byte);
+        }
+    }
+    out
+}
+
+/// # Errors
+/// Unquotes three-digit octal sequences before enforcing the public user namespace.
+/// An incomplete escape is a literal backslash, as in setfattr.
+pub fn set_local(mut name: &[u8]) -> Result<Vec<u8>, String> {
+    let mut decoded = Vec::new();
+    while let [first, rest @ ..] = name {
+        if let [
+            b'\\',
+            a @ b'0'..=b'7',
+            b @ b'0'..=b'7',
+            c @ b'0'..=b'7',
+            tail @ ..,
+        ] = name
+        {
+            decoded.push(((a & 3) << 6) | ((b & 7) << 3) | (c & 7));
+            name = tail;
+        } else {
+            decoded.push(*first);
+            name = rest;
+        }
+    }
+    Ok(public_local(&decoded)?.to_vec())
 }
 
 /// Encodings accepted by getfattr and setfattr.
