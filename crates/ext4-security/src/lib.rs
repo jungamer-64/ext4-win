@@ -14,8 +14,8 @@ mod descriptor;
 mod edit;
 mod identity;
 pub use edit::{
-    Ownership, Principal, PrincipalQuery, RESOLVE_PRINCIPAL_FSCTL, SET_POSIX_SECURITY_FSCTL,
-    SecurityEdit,
+    Ownership, Principal, PrincipalQuery, QuotaPrincipal, RESOLVE_PRINCIPAL_FSCTL,
+    SET_POSIX_SECURITY_FSCTL, SecurityEdit,
 };
 mod rights;
 pub use control::{

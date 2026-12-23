@@ -1423,9 +1423,9 @@ impl PreparedRequest {
                 let bytes = target
                     .buffered_input(control.input_buffer_length())
                     .map_err(IrpCompletion::from_error)?;
-                let query = ext4_security::PrincipalQuery::decode(bytes)
+                let query = ext4_security::QuotaPrincipal::decode(bytes)
                     .map_err(|error| IrpCompletion::from_error(error.into()))?;
-                quota::authorize_own_principal(target, query)?;
+                quota::authorize_own_principal(target, query.account)?;
                 PreparedFsControl::QueryOwnQuota
             }
             FsControlCode::SetProject => PreparedFsControl::SetProject,

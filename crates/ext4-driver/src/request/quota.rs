@@ -448,11 +448,11 @@ pub(crate) fn query_own(
     super::file_system_control::authorize_path_handle(&mut request, access)?;
     let query = request.with_active(|active| {
         let control = active.current_stack()?.file_system_control()?;
-        Ok::<_, DriverError>(ext4_security::PrincipalQuery::decode(
+        Ok::<_, DriverError>(ext4_security::QuotaPrincipal::decode(
             active.buffered_input(control.input_buffer_length())?,
         )?)
     })?;
-    let kind = match query {
+    let kind = match query.account {
         ext4_security::PrincipalQuery::User(_) => ext4_core::QuotaKind::User,
         ext4_security::PrincipalQuery::Group(_) => ext4_core::QuotaKind::Group,
     };

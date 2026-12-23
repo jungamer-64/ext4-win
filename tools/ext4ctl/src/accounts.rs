@@ -179,6 +179,15 @@ mod tests {
         assert_eq!(accounts.login_group("alice"), Ok(gid(25)));
         assert_eq!(accounts.login_group("1001"), Ok(gid(25)));
         assert_eq!(accounts.group("staff"), Ok(gid(26)));
+        for (kind, name, number) in [
+            (ext4_core::QuotaKind::User, "alice", "1001"),
+            (ext4_core::QuotaKind::Group, "staff", "26"),
+        ] {
+            assert_eq!(
+                crate::quota::Subject::parse(kind, &accounts, name),
+                crate::quota::Subject::parse(kind, &accounts, number),
+            );
+        }
         for value in ["nobody", "4294967295", "4294967296", ""] {
             assert!(accounts.user(value).is_err());
             assert!(accounts.group(value).is_err());

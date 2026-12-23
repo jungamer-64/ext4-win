@@ -3,7 +3,7 @@ use crate::accounts::Accounts;
 use core::num::NonZeroU64;
 use ext4_control::quota::{ListedQuota, QuotaUpdate};
 use ext4_core::{QuotaBlocks, QuotaGrace, QuotaInodes, QuotaKind};
-use ext4_security::{Principal, PrincipalQuery, Sid};
+use ext4_security::{Principal, PrincipalQuery, QuotaPrincipal, Sid};
 use std::io;
 
 /// One mounted filesystem selected before the first request.
@@ -72,10 +72,7 @@ impl Volume {
     /// Reads the caller's own record without administrative rights.
     /// # Errors
     /// A filesystem without this domain is unsupported.
-    pub fn query_own(
-        &self,
-        account: PrincipalQuery,
-    ) -> io::Result<(QuotaGrace, Option<ListedQuota>)> {
+    fn query_own(&self, account: QuotaPrincipal) -> io::Result<(QuotaGrace, Option<ListedQuota>)> {
         windows_host::query_own_quota(&self.target, account)
     }
 
@@ -129,7 +126,7 @@ impl Volume {
     /// Reads the caller's own record without administrative rights.
     /// # Errors
     /// Never reached without a mounted filesystem.
-    pub fn query_own(&self, _: PrincipalQuery) -> io::Result<(QuotaGrace, Option<ListedQuota>)> {
+    fn query_own(&self, _: QuotaPrincipal) -> io::Result<(QuotaGrace, Option<ListedQuota>)> {
         match *self {}
     }
 
@@ -196,12 +193,64 @@ impl Subject {
     }
 
     /// Selects the identity domain in which a Windows account is interpreted.
-    pub const fn windows_account(self) -> Option<PrincipalQuery> {
+    const fn windows_account(self) -> Option<PrincipalQuery> {
         match (self.account, self.kind) {
             (Principal::Windows(sid), QuotaKind::User) => Some(PrincipalQuery::User(sid)),
             (Principal::Windows(sid), QuotaKind::Group) => Some(PrincipalQuery::Group(sid)),
             _ => None,
         }
+    }
+
+    /// Selects only a token SID in the requested domain. Explicit numbers, including names
+    /// from passwd or group files, are compared with the mappings of this specific volume.
+    /// # Errors
+    /// A failed mapping lookup must not silently change the request into an administrative one.
+    fn own_principal(
+        self,
+        id: u32,
+        token: &[Sid],
+        mut resolve: impl FnMut(PrincipalQuery) -> io::Result<Option<u32>>,
+    ) -> io::Result<Option<QuotaPrincipal>> {
+        if let Principal::Windows(sid) = self.account {
+            return Ok(self
+                .windows_account()
+                .filter(|_| token.contains(&sid))
+                .map(|account| QuotaPrincipal {
+                    account,
+                    expected_id: Some(id),
+                }));
+        }
+        for &sid in token {
+            if let Some(account) = Self::windows(self.kind, sid).windows_account()
+                && resolve(account)? == Some(id)
+            {
+                return Ok(Some(QuotaPrincipal {
+                    account,
+                    expected_id: Some(id),
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Reads an account's quota, using unprivileged access only for one of the caller's
+    /// SIDs. The driver checks that SID and its requested number before reading the ledger.
+    /// # Errors
+    /// Reports missing privileges, a concurrent remapping or a filesystem query failure.
+    pub fn read(
+        self,
+        volume: &Volume,
+        token: &[Sid],
+    ) -> io::Result<Option<(u32, Option<ListedQuota>)>> {
+        let Some(id) = self.number(volume)? else {
+            return Ok(None);
+        };
+        let (_, record) = match self.own_principal(id, token, |sid| volume.number(sid))? {
+            Some(account) => volume.query_own(account)?,
+            None => volume.query(self.kind, id)?,
+        };
+        // Self queries also bind the number when no ledger row exists to identify it.
+        Ok(Some((id, record)))
     }
 
     /// Finds the subject's number on one filesystem, or nothing for an unmapped account.
@@ -349,6 +398,69 @@ pub fn now() -> Result<u64, String> {
 mod tests {
     use super::*;
     use ext4_core::{QuotaInodeLimits, QuotaSpaceLimits};
+
+    /// # Errors
+    /// Propagates fixture SID, numeric selector or simulated per-volume mapping failures.
+    /// # Panics
+    /// Only a token SID mapping to the requested ID in the requested domain may use self-query.
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "assertions distinguish matching and foreign user, group and project selectors"
+    )]
+    fn self_query_uses_this_volumes_token_mappings() -> Result<(), String> {
+        let sid = |domain, id| Sid::unix(domain, id).map_err(|error| format!("{error:?}"));
+        let user = sid(1, 3)?;
+        let group = sid(2, 4)?;
+        let other = sid(2, 5)?;
+        let accounts = Accounts::default();
+        let mapped = |subject: Subject, members: &[Sid], id: u32, on_volume: u32| {
+            subject
+                .own_principal(id, members, |query| {
+                    Ok(match query {
+                        PrincipalQuery::User(sid) if sid == user => Some(on_volume),
+                        PrincipalQuery::Group(sid) if sid == group => Some(on_volume),
+                        _ => None,
+                    })
+                })
+                .map_err(|error| error.to_string())
+        };
+        let uid = Subject::parse(QuotaKind::User, &accounts, "42")?;
+        let gid = Subject::parse(QuotaKind::Group, &accounts, "+42")?;
+        assert_eq!(
+            mapped(uid, &[user], 42, 42)?,
+            Some(QuotaPrincipal {
+                account: PrincipalQuery::User(user),
+                expected_id: Some(42),
+            })
+        );
+        assert_eq!(
+            mapped(gid, &[other, group], 42, 42)?,
+            Some(QuotaPrincipal {
+                account: PrincipalQuery::Group(group),
+                expected_id: Some(42),
+            })
+        );
+        assert_eq!(mapped(uid, &[user], 42, 99)?, None);
+        assert_eq!(
+            mapped(Subject::windows(QuotaKind::User, user), &[user], 42, 42)?,
+            Some(QuotaPrincipal {
+                account: PrincipalQuery::User(user),
+                expected_id: Some(42)
+            }),
+        );
+        assert_eq!(mapped(gid, &[other], 42, 42)?, None);
+        assert_eq!(
+            mapped(
+                Subject::parse(QuotaKind::Project, &accounts, "42")?,
+                &[user],
+                42,
+                42
+            )?,
+            None
+        );
+        Ok(())
+    }
 
     /// # Panics
     /// Expired, running and absent grace must stay distinguishable.

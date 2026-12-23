@@ -148,23 +148,13 @@ fn show(
     display: &Display,
     now: u64,
 ) -> Result<Option<bool>, String> {
-    let own = subject.windows_account().filter(|account| {
-        let (ext4_security::PrincipalQuery::User(sid) | ext4_security::PrincipalQuery::Group(sid)) =
-            account;
-        own.accounts(kind).contains(sid)
-    });
     let mut numbers: BTreeMap<u32, Vec<String>> = BTreeMap::new();
     let mut over = false;
     for volume in volumes {
         let failed = |error: io::Error| format!("'{}': {error}", volume.label());
-        let Some(id) = subject.number(volume).map_err(failed)? else {
-            continue;
-        };
-        let record = match own.map_or_else(
-            || volume.query(kind, id),
-            |account| volume.query_own(account),
-        ) {
-            Ok((_, record)) => record,
+        let (id, record) = match subject.read(volume, own.accounts(kind)) {
+            Ok(Some(row)) => row,
+            Ok(None) => continue,
             Err(error) if !explicit && error.kind() == io::ErrorKind::Unsupported => continue,
             Err(error) => return Err(failed(error)),
         };

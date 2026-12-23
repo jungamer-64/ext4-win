@@ -124,7 +124,7 @@ pub fn query_quota(
 /// The driver denies any other account. A filesystem without the domain is unsupported.
 pub fn query_own_quota(
     volume: &VolumeTarget,
-    account: PrincipalQuery,
+    account: ext4_security::QuotaPrincipal,
 ) -> io::Result<(QuotaGrace, Option<ListedQuota>)> {
     let input = account
         .encode()

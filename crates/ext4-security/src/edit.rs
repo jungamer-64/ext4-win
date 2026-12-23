@@ -33,15 +33,22 @@ impl PrincipalQuery {
     /// # Errors
     /// Returns an allocation failure.
     pub fn encode(self) -> Result<Vec<u8>, Error> {
+        let mut out = Vec::new();
+        reserve(&mut out, 69)?;
+        self.append_to(&mut out)?;
+        Ok(out)
+    }
+
+    /// Appends the domain and SID after the enclosing request reserves the packet.
+    /// # Errors
+    /// Reports a reservation too small for this SID.
+    fn append_to(self, out: &mut Vec<u8>) -> Result<(), Error> {
         let (tag, sid) = match self {
             Self::User(sid) => (0, sid),
             Self::Group(sid) => (1, sid),
         };
-        let mut out = Vec::new();
-        reserve(&mut out, 69)?;
-        append_reserved(&mut out, &[tag])?;
-        append_reserved(&mut out, sid.bytes())?;
-        Ok(out)
+        append_reserved(out, &[tag])?;
+        append_reserved(out, sid.bytes())
     }
 
     /// # Errors
@@ -61,6 +68,58 @@ impl PrincipalQuery {
             Self::User(sid) => map.uid(sid).map(Ext4Uid::as_u32),
             Self::Group(sid) => map.gid(sid).map(Ext4Gid::as_u32),
         }
+    }
+}
+
+/// A token SID for a self-quota query, optionally bound to the requested Linux number.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct QuotaPrincipal {
+    /// The SID that dispatch must authorize against the effective token.
+    pub account: PrincipalQuery,
+    /// Reject a changed mapping before reading even an absent quota record.
+    pub expected_id: Option<u32>,
+}
+
+impl QuotaPrincipal {
+    /// Encodes an unqualified SID or a numeric precondition followed by the same SID packet.
+    /// # Errors
+    /// Reports failure to allocate the request.
+    pub fn encode(self) -> Result<Vec<u8>, Error> {
+        let Some(id) = self.expected_id else {
+            return self.account.encode();
+        };
+        let mut out = Vec::new();
+        reserve(&mut out, 74)?;
+        append_reserved(&mut out, &[2])?;
+        append_reserved(&mut out, &id.to_le_bytes())?;
+        self.account.append_to(&mut out)?;
+        Ok(out)
+    }
+
+    /// # Errors
+    /// Rejects truncated numbers, unknown identity domains and malformed SIDs.
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        let (expected_id, account) = if let Some(rest) = bytes.strip_prefix(&[2]) {
+            let (id, account) = rest.split_at_checked(4).ok_or(Error::InvalidEncoding)?;
+            (Some(u32_at(id, 0)?), account)
+        } else {
+            (None, bytes)
+        };
+        Ok(Self {
+            account: PrincipalQuery::decode(account)?,
+            expected_id,
+        })
+    }
+
+    /// Resolves the authorized SID in the same snapshot used to select the quota record.
+    /// # Errors
+    /// A SID that is unmapped or no longer names the requested number cannot select a record.
+    pub fn resolve(self, map: &IdentityMap) -> Result<u32, Error> {
+        let id = self.account.resolve(map)?;
+        if self.expected_id.is_some_and(|expected| expected != id) {
+            return Err(Error::UnmappedIdentity);
+        }
+        Ok(id)
     }
 }
 
@@ -308,6 +367,42 @@ mod tests {
         assert!(PrincipalQuery::decode(&[2]).is_err());
         Ok(())
     }
+    /// # Errors
+    /// Synthetic user and group SID fixtures use the same wire encoding as ordinary token SIDs.
+    /// # Panics
+    /// A SID must still resolve to the selected number when the quota record is read.
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "checks the unqualified packet, numeric precondition and wrong-domain rejection"
+    )]
+    fn own_quota_binds_a_token_sid_to_its_number() -> Result<(), Error> {
+        let account = PrincipalQuery::User(Sid::unix(1, 73)?);
+        let map = IdentityMap::empty();
+        for expected_id in [None, Some(73), Some(74)] {
+            let query = QuotaPrincipal {
+                account,
+                expected_id,
+            };
+            let bytes = query.encode()?;
+            let decoded = QuotaPrincipal::decode(&bytes)?;
+            assert_eq!(decoded, query);
+            if expected_id.is_none() {
+                assert_eq!(bytes, account.encode()?);
+            }
+            assert_eq!(
+                decoded.resolve(&map),
+                if expected_id == Some(74) {
+                    Err(Error::UnmappedIdentity)
+                } else {
+                    Ok(73)
+                }
+            );
+        }
+        assert!(QuotaPrincipal::decode(&[2, 73, 0, 0, 0]).is_err());
+        Ok(())
+    }
+
     /// # Panics
     /// Stale owners must invalidate a mode calculation, including a setid transition.
     /// # Errors
