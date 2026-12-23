@@ -334,6 +334,18 @@ starting a scan. Each run resolves the UUID and starts a fresh scan as SYSTEM.
 Use `-Action Show` to inspect the task or `-Action Remove` to prevent future runs
 without interrupting a running scan. `-Action Export` emits the XML without registration.
 
+### Offline inspection
+
+`dumpe2fs.exe` and `debugfs.exe` read an image or a raw volume through a read-only
+handle and bypass the driver, so they also open media that a mount refuses. A raw
+volume requires elevation. Reports on a mounted volume can mix old and new metadata,
+and neither command replays the journal first.
+
+Both commands continue past a damaged structure where the remaining output stays
+meaningful, report it on standard error and exit with status 1. `debugfs.exe` also
+exits with status 1 when a request fails or is not implemented.
+`rdump` never replaces a local file and rejects names that Windows would redirect.
+
 ## Ext4 durability and interoperability
 
 Interoperability uses e2fsprogs as an independent oracle on newly formatted or
