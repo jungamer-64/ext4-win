@@ -40,22 +40,11 @@ pub(crate) fn frames<'map>(bytes: Vec<u8>, map: &'map str) -> io::Result<Vec<Fra
             symbols: Vec::new(),
         })
         .collect();
-    for line in map.lines() {
-        let mut fields = line.split_whitespace();
-        if !fields.next().is_some_and(|value| value.contains(':')) {
-            continue;
-        }
-        if let (Some(name), Some(address)) = (fields.next(), fields.next())
-            && address.len() == 16
-            && address.bytes().all(|byte| byte.is_ascii_hexdigit())
+    for (name, rva) in pe_unwind::map_symbols(map, image_base) {
+        if let Ok(index) = frames.binary_search_by_key(&rva, |frame| frame.begin)
+            && let Some(frame) = frames.get_mut(index)
         {
-            let absolute = u64::from_str_radix(address, 16).map_err(io::Error::other)?;
-            if let Some(rva) = absolute.checked_sub(image_base)
-                && let Ok(index) = frames.binary_search_by_key(&rva, |frame| frame.begin)
-                && let Some(frame) = frames.get_mut(index)
-            {
-                frame.symbols.push(name);
-            }
+            frame.symbols.push(name);
         }
     }
     rank_frames(&mut frames);

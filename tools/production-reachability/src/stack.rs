@@ -54,32 +54,14 @@ impl LinkedFrames {
     ///
     /// # Errors
     ///
-    /// Returns an artifact error when the image's runtime-function table cannot be decoded or a
-    /// map address is not hexadecimal.
+    /// Returns an artifact error when the image's runtime-function table cannot be decoded.
     pub(crate) fn parse(map: &str, image: Vec<u8>) -> GateResult<Self> {
         let table = pe_unwind::decode(&image).map_err(|error| {
             GateError::InvalidArtifact(format!("signed driver unwind records: {error}"))
         })?;
         drop(image);
         let mut symbols = BTreeMap::<String, Option<u64>>::new();
-        for line in map.lines() {
-            let mut fields = line.split_whitespace();
-            if !fields.next().is_some_and(|value| value.contains(':')) {
-                continue;
-            }
-            let (Some(name), Some(address)) = (fields.next(), fields.next()) else {
-                continue;
-            };
-            if address.len() != 16 || !address.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                continue;
-            }
-            let absolute = u64::from_str_radix(address, 16).map_err(|error| {
-                GateError::InvalidArtifact(format!("link-map address {address}: {error}"))
-            })?;
-            // Absolute linker symbols such as `__AbsoluteZero` are not image locations.
-            let Some(rva) = absolute.checked_sub(table.image_base) else {
-                continue;
-            };
+        for (name, rva) in pe_unwind::map_symbols(map, table.image_base) {
             symbols
                 .entry(name.to_owned())
                 .and_modify(|known| {
