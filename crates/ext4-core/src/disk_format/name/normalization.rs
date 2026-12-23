@@ -43,9 +43,9 @@ impl OrderedScalar {
 #[derive(Clone, Copy, Debug)]
 struct Table {
     /// Sorted scalar records with closed casefold and canonical-decomposition mappings.
-    records: &'static [[[u8; 4]; layout::RECORD_WORDS]],
+    records: &'static [layout::Row<{ layout::RECORD_WORDS }>],
     /// Sorted inclusive ranges of assigned scalars.
-    assigned: &'static [[[u8; 4]; layout::RANGE_WORDS]],
+    assigned: &'static [layout::Row<{ layout::RANGE_WORDS }>],
     /// UTF-8 mapping payload, addressed only by record offsets.
     payload: &'static [u8],
 }
@@ -76,7 +76,7 @@ impl Table {
     }
 
     /// Looks up the scalar without comparing the offset and class fields.
-    fn record(self, cp: u32) -> Option<&'static [[u8; 4]; layout::RECORD_WORDS]> {
+    fn record(self, cp: u32) -> Option<&'static layout::Row<{ layout::RECORD_WORDS }>> {
         let index = self
             .records
             .binary_search_by_key(&cp, |row| {
@@ -210,10 +210,10 @@ fn encode(prefix: &[u8], scalars: Vec<OrderedScalar>) -> Result<Vec<u8>> {
 /// Splits a checked record count from the following table sections.
 /// # Errors
 /// Rejects a count whose byte extent overflows or exceeds the generated table.
-fn section<const N: usize>(data: &[u8], count: [u8; 4]) -> Result<(&[[[u8; 4]; N]], &[u8])> {
+fn section<const N: usize>(data: &[u8], count: [u8; 4]) -> Result<(&[layout::Row<N>], &[u8])> {
     let length = usize::try_from(u32::from_le_bytes(count))
         .map_err(|_| Error::ArithmeticOverflow)?
-        .checked_mul(size_of::<[[u8; 4]; N]>())
+        .checked_mul(size_of::<layout::Row<N>>())
         .ok_or(Error::ArithmeticOverflow)?;
     let (rows, rest) = data.split_at_checked(length).ok_or(Error::InvalidName)?;
     Ok((rows.as_chunks::<4>().0.as_chunks::<N>().0, rest))

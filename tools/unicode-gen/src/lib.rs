@@ -207,7 +207,7 @@ fn generate_mappings(properties: &Properties) -> GenerationResult<GeneratedMappi
         if mapping.as_bytes() == scalar.encode_utf8(&mut identity).as_bytes() && combining == 0 {
             continue;
         }
-        let record: [[u8; 4]; layout::RECORD_WORDS] = [
+        let record: layout::Row<{ layout::RECORD_WORDS }> = [
             cp.to_le_bytes(),
             u32::try_from(payload.len())?.to_le_bytes(),
             u32::try_from(mapping.len())?.to_le_bytes(),
@@ -297,7 +297,7 @@ fn encode_table(assigned: &[(u32, u32)], mappings: GeneratedMappings) -> Generat
     *record_count = count.to_le_bytes();
     *assigned_count = u32::try_from(assigned.len())?.to_le_bytes();
     for &(start, end) in assigned {
-        let range: [[u8; 4]; layout::RANGE_WORDS] = [start.to_le_bytes(), end.to_le_bytes()];
+        let range: layout::Row<{ layout::RANGE_WORDS }> = [start.to_le_bytes(), end.to_le_bytes()];
         output.extend_from_slice(range.as_flattened());
     }
     output.extend_from_slice(&payload);
