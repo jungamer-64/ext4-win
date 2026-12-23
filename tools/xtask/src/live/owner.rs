@@ -1335,6 +1335,7 @@ fn exercise_io(
     if windows_host::posix_stat(&alpha, windows_host::LinkMode::Follow)?.mode & 0o7777 != 0o744 {
         return Err(io::Error::other("owner execute bit was not published").into());
     }
+    windows_host::verify_handle_reopen(&alpha)?;
     println!("live filesystem I/O: stat without read permission");
     windows_host::change_permissions(&alpha, windows_host::LinkMode::Follow, |_, _| 0)?;
     let unreadable = windows_host::posix_stat(&alpha, windows_host::LinkMode::Follow)?;

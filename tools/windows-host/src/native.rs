@@ -2920,7 +2920,7 @@ pub use directory::{
     query_directory_case_sensitivity, set_directory_case_sensitivity, set_directory_casefold,
 };
 mod file_controls;
-pub use file_controls::verify_mutable_file_controls;
+pub use file_controls::{verify_handle_reopen, verify_mutable_file_controls};
 mod short_names;
 pub use short_names::verify_short_name_lifecycle;
 

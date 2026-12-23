@@ -2,7 +2,7 @@
 
 use super::{
     FileHandle, NamespaceAccess, completed, field, file_information_query, identity,
-    remove_namespace_link, rename_with_handle,
+    remove_namespace_link, rename_with_handle, stat,
 };
 use core::ptr;
 use std::{io, path::Path};
@@ -15,12 +15,12 @@ use windows_sys::{
     },
     Win32::{
         Foundation::{
-            NTSTATUS, STATUS_ACCESS_DENIED, STATUS_BUFFER_OVERFLOW, STATUS_INVALID_PARAMETER,
-            STATUS_SUCCESS, UNICODE_STRING,
+            INVALID_HANDLE_VALUE, NTSTATUS, STATUS_ACCESS_DENIED, STATUS_BUFFER_OVERFLOW,
+            STATUS_INVALID_PARAMETER, STATUS_SUCCESS, UNICODE_STRING,
         },
         Storage::FileSystem::{
-            FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_READ_EA, FILE_WRITE_ATTRIBUTES,
-            SYNCHRONIZE,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_READ_EA, FILE_SHARE_READ,
+            FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, ReOpenFile, SYNCHRONIZE,
         },
         System::IO::IO_STATUS_BLOCK,
     },
@@ -203,6 +203,37 @@ pub(super) fn verify_access(directory: &Path, name: &str) -> io::Result<()> {
         Ok(())
     })();
     completed(result, parent.close())
+}
+
+/// Reopens a retained handle, which `ReOpenFile` requests as an empty name relative to it.
+/// # Errors
+/// Reports a refused reopen, another inode behind the new handle or a failed release.
+pub fn verify_handle_reopen(path: &Path) -> io::Result<()> {
+    let file = FileHandle::open(path, FILE_READ_ATTRIBUTES, 0)?;
+    let result = (|| {
+        let raw = file.raw()?;
+        let raw = unsafe {
+            // SAFETY: The source handle stays open for this synchronous call, and a successful
+            // reply is a new handle that nothing else owns.
+            ReOpenFile(
+                raw,
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                0,
+            )
+        };
+        if raw == INVALID_HANDLE_VALUE || raw.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let reopened = FileHandle { raw: Some(raw) };
+        let same = stat::query(&reopened)
+            .and_then(|observed| Ok(observed.inode == stat::query(&file)?.inode));
+        if !completed(same, reopened.close())? {
+            return Err(io::Error::other("reopened handle selected another inode"));
+        }
+        Ok(())
+    })();
+    completed(result, file.close())
 }
 
 /// Observes the classification on a fresh handle.
