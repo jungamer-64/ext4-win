@@ -309,14 +309,14 @@ impl MetadataMutation<'_, '_> {
         Ok(())
     }
 
-    /// Allocates the first free allocation cluster visible in group bitmaps.
+    /// Allocates the first free allocation cluster visible in group bitmaps, reading only groups
+    /// that committed ownership does not already fill.
     /// # Errors
     ///
     /// Returns an error when no full free cluster is available, bitmap state conflicts with staged
     /// references, or cluster/group accounting cannot be updated.
     pub(super) fn allocate_cluster(&mut self) -> Result<BlockAddress> {
-        let groups = self.volume.superblock.block_group_count();
-        let start = if let Some(cursor) = self.allocation_cursor {
+        let mut from = if let Some(cursor) = self.allocation_cursor {
             let group = cursor.claimed.group();
             let next = cursor
                 .claimed
@@ -326,15 +326,12 @@ impl MetadataMutation<'_, '_> {
             if let Some(block) = self.claim_first_available(group, cursor.bitmap_index, next)? {
                 return Ok(block);
             }
-            group
-                .as_u32()
-                .checked_add(1)
-                .ok_or(Error::ArithmeticOverflow)?
+            self.group_cluster_end(group)?
         } else {
-            0
+            ClusterAddress::new(0)
         };
-        for group in start..groups.as_u32() {
-            let group = BlockGroupId::from_u32(group);
+        while let Some(position) = self.next_unowned_position(from)? {
+            let group = position.group();
             let descriptor = BlockGroupDescriptor::read_from(
                 &mut self.volume.device,
                 &self.volume.superblock,
@@ -342,7 +339,7 @@ impl MetadataMutation<'_, '_> {
             )?;
             let prior_bitmap_updates = self.block_bitmap_updates.len();
             let bitmap_index = self.ensure_block_bitmap_update(group, &descriptor)?;
-            if let Some(block) = self.claim_first_available(group, bitmap_index, 0)? {
+            if let Some(block) = self.claim_first_available(group, bitmap_index, position.bit())? {
                 return Ok(block);
             }
             if bitmap_index == prior_bitmap_updates
@@ -356,8 +353,35 @@ impl MetadataMutation<'_, '_> {
                 }
                 self.block_bitmap_updates.truncate(prior_bitmap_updates);
             }
+            from = self.group_cluster_end(group)?;
         }
         Err(Error::NoSpace)
+    }
+
+    /// Finds the next cluster that committed ownership leaves available, without any I/O.
+    /// Groups between `from` and the result are fully owned, and an owned cluster stays
+    /// unavailable until its retirement commits. The bitmap still decides whether the
+    /// returned cluster and those after it are free.
+    /// # Errors
+    /// Returns missing ownership authority or malformed geometry.
+    fn next_unowned_position(&self, from: ClusterAddress) -> Result<Option<ClusterBitmapPosition>> {
+        let cluster = self.volume.committed_clusters()?.first_unowned(from);
+        if cluster.get() >= self.volume.superblock.cluster_count().as_u64() {
+            return Ok(None);
+        }
+        ClusterBitmapPosition::from_cluster(&self.volume.superblock, cluster).map(Some)
+    }
+
+    /// Returns the exclusive cluster boundary of one group.
+    /// # Errors
+    /// Rejects a nonexistent group or an unrepresentable boundary.
+    fn group_cluster_end(&self, group: BlockGroupId) -> Result<ClusterAddress> {
+        ClusterBitmapPosition::new(group, 0)
+            .cluster(&self.volume.superblock)?
+            .get()
+            .checked_add(u64::from(self.volume.superblock.clusters_in_group(group)?))
+            .map(ClusterAddress::new)
+            .ok_or(Error::ArithmeticOverflow)
     }
 
     /// Continue within a staged group. Even a clear bit can be excluded by committed
@@ -425,8 +449,10 @@ impl MetadataMutation<'_, '_> {
         let mut first = ClusterAddress::new(0);
         // Only static descriptor locations are shared. A suspended scan drops this snapshot.
         let mut layouts = None;
-        for group in 0..self.volume.superblock.block_group_count().as_u32() {
-            let group = BlockGroupId::from_u32(group);
+        let mut from = ClusterAddress::new(0);
+        while let Some(position) = self.next_unowned_position(from)? {
+            let group = position.group();
+            from = self.group_cluster_end(group)?;
             let descriptor = BlockGroupDescriptor::read_from(
                 &mut self.volume.device,
                 &self.volume.superblock,
@@ -464,9 +490,10 @@ impl MetadataMutation<'_, '_> {
                 };
                 owned_bitmap.as_slice()
             };
-            for bit in
-                free_bitmap_bits(bitmap, 0..self.volume.superblock.clusters_in_group(group)?)?
-            {
+            for bit in free_bitmap_bits(
+                bitmap,
+                position.bit()..self.volume.superblock.clusters_in_group(group)?,
+            )? {
                 let position = ClusterBitmapPosition::new(group, bit);
                 let cluster = position.cluster(&self.volume.superblock)?;
                 if self.cluster_available(cluster, position, bitmap)? {
@@ -1167,6 +1194,51 @@ mod tests {
             )
         })?;
         assert_eq!(result, Err(Error::ClusterReferenceConflict));
+        Ok(())
+    }
+
+    /// Fully owned groups need no reads; bitmap-only occupancy still excludes a cluster.
+    ///
+    /// # Errors
+    /// Propagates fixture, storage replay and allocation failures.
+    ///
+    /// # Panics
+    /// Fails if a filled group is read or a used, owned or disconnected cluster is selected.
+    #[test]
+    fn allocation_reads_only_groups_with_an_unowned_cluster() -> Result<()> {
+        // Clusters 8300..8310 have no owner, but their bitmap bits are used.
+        let filled = two_group_epoch(0, &[(0, 8300, 1)])?;
+        let (result, reads) = drive_two_groups(&filled, &[8310, 8311, 8313, 8314], |mutation| {
+            let pair = mutation.find_free_cluster_run(crate::ClusterCount::new(2)?)?;
+            assert_eq!(pair, ClusterAddress::new(8310));
+            for cluster in [8310, 8311, 8313, 8314] {
+                assert_eq!(mutation.allocate_cluster()?.get(), cluster + 1);
+            }
+            assert!(mutation.unchanged_block_bitmap_dependencies.is_empty());
+            assert_eq!(mutation.allocate_cluster(), Err(Error::NoSpace));
+            Ok(())
+        })?;
+        result?;
+        assert_eq!(reads, [2048, GROUP_ONE_BITMAP]);
+
+        // An owned gap separates cluster 8188 from the pair joined across the group boundary.
+        let bridged = two_group_epoch(0, &[(0, 8188, 1), (8189, 8191, 2)])?;
+        let (result, reads) = drive_two_groups(&bridged, &[8188, 8191, 8192], |mutation| {
+            let pair = mutation.find_free_cluster_run(crate::ClusterCount::new(2)?)?;
+            assert_eq!(pair, ClusterAddress::new(8191));
+            for cluster in [8188, 8191, 8192] {
+                assert_eq!(mutation.allocate_cluster()?.get(), cluster + 1);
+            }
+            Ok(())
+        })?;
+        result?;
+        assert_eq!(reads, [2048, 3072, GROUP_ONE_BITMAP]);
+
+        let full = two_group_epoch(0, &[(0, 16384, 1)])?;
+        let (result, reads) =
+            drive_two_groups(&full, &[], |mutation| mutation.allocate_cluster().map(drop))?;
+        assert_eq!(result, Err(Error::NoSpace));
+        assert!(reads.is_empty());
         Ok(())
     }
 

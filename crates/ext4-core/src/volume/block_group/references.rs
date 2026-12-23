@@ -95,6 +95,20 @@ impl ClusterReferenceIndex {
         }
     }
 
+    /// Finds the first cluster at or above `cluster` without a committed owner.
+    /// The index has no upper bound, so the result can lie past the filesystem.
+    pub(in crate::volume) fn first_unowned(&self, cluster: ClusterAddress) -> ClusterAddress {
+        let following = self.runs.partition_point(|run| run.end <= cluster);
+        let mut unowned = cluster;
+        for run in self.runs.iter().skip(following) {
+            if run.start > unowned {
+                break;
+            }
+            unowned = run.end;
+        }
+        unowned
+    }
+
     /// Checks one uniform change against every count in `start..end`.
     /// # Errors
     /// Rejects a resulting count below zero or outside the signed count range.
