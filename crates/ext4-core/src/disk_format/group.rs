@@ -12,7 +12,7 @@ use crate::disk::endian::{DiskOffset, le_u16, le_u32, put_le_u16};
 use crate::disk::storage::OperationDevice;
 use crate::disk_format::superblock::{
     BlockGroupDescriptorChecksum, BlockGroupDescriptorLayout, BlockGroupDescriptorSize,
-    BlockGroupId, FreeClusterDelta, Superblock,
+    BlockGroupId, FilesystemUuid, FreeClusterDelta, Superblock,
 };
 use crate::error::{Error, Result};
 use crate::memory;
@@ -657,7 +657,7 @@ pub(crate) fn write_block_group_descriptor_checksum(
         return Ok(());
     }
     let checksum = block_group_descriptor_checksum(superblock, group, bytes)?;
-    put_le_u16(bytes, disk_offset(BG_CHECKSUM_OFFSET), checksum)
+    put_le_u16(bytes, disk_offset(DescriptorChecksumSeed::OFFSET), checksum)
 }
 
 /// Verifies the block group descriptor checksum selected by the superblock.
@@ -673,7 +673,7 @@ fn verify_block_group_descriptor_checksum(
     if superblock.descriptor_checksum() == BlockGroupDescriptorChecksum::None {
         return Ok(());
     }
-    let expected = le_u16(bytes, disk_offset(BG_CHECKSUM_OFFSET))?;
+    let expected = le_u16(bytes, disk_offset(DescriptorChecksumSeed::OFFSET))?;
     if block_group_descriptor_checksum(superblock, group, bytes)? == expected {
         Ok(())
     } else {
@@ -692,6 +692,42 @@ fn unused_inode_tail(superblock: &Superblock, bitmap: &[u8]) -> Result<u32> {
     trailing_unused_inode_count(bitmap, superblock.inodes_per_group().as_u32())
 }
 
+/// Seed selected from the filesystem features before checking one complete group descriptor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DescriptorChecksumSeed {
+    /// Legacy descriptors omit the checksum field from CRC16.
+    Gdt(FilesystemUuid),
+    /// Metadata checksums cover two zero bytes in place of the stored value.
+    Metadata(u32),
+}
+
+impl DescriptorChecksumSeed {
+    /// Start of the little-endian checksum in both descriptor widths.
+    pub const OFFSET: usize = 30;
+
+    /// Covers exactly one descriptor, including any extended fields.
+    /// # Errors
+    /// Rejects a descriptor truncated before the end of its checksum field.
+    pub fn compute(self, group: BlockGroupId, descriptor: &[u8]) -> Result<u16> {
+        let (head, rest) = descriptor
+            .split_at_checked(Self::OFFSET)
+            .ok_or(Error::TruncatedStructure)?;
+        let tail = rest.get(2..).ok_or(Error::TruncatedStructure)?;
+        let number = group.as_u32().to_le_bytes();
+        Ok(match self {
+            Self::Gdt(uuid) => {
+                let parts: [&[u8]; 4] = [&uuid.bytes(), &number, head, tail];
+                parts.into_iter().fold(u16::MAX, crc16)
+            }
+            Self::Metadata(seed) => {
+                let parts: [&[u8]; 4] = [&number, head, &[0; 2], tail];
+                let [low, high, ..] = parts.into_iter().fold(seed, crc32c).to_le_bytes();
+                u16::from_le_bytes([low, high])
+            }
+        })
+    }
+}
+
 /// Computes the descriptor checksum using the validated checksum mode.
 /// # Errors
 ///
@@ -704,8 +740,13 @@ fn block_group_descriptor_checksum(
 ) -> Result<u16> {
     match superblock.descriptor_checksum() {
         BlockGroupDescriptorChecksum::None => Ok(0),
-        BlockGroupDescriptorChecksum::GdtCrc16 => gdt_checksum(superblock, group, bytes),
-        BlockGroupDescriptorChecksum::MetadataCrc32c => metadata_checksum(superblock, group, bytes),
+        BlockGroupDescriptorChecksum::GdtCrc16 => {
+            DescriptorChecksumSeed::Gdt(superblock.uuid()).compute(group, bytes)
+        }
+        BlockGroupDescriptorChecksum::MetadataCrc32c => {
+            DescriptorChecksumSeed::Metadata(superblock.checksum_seed().as_u32())
+                .compute(group, bytes)
+        }
     }
 }
 
@@ -896,6 +937,18 @@ mod tests {
     use crate::disk_format::superblock::{BlockGroupId, Superblock};
     use crate::error::{Error, Result};
     use crate::{CompletedStorageTransfer, StorageCompletion, StorageRequest, StorageTarget};
+
+    #[test]
+    fn descriptor_crc_covers_extensions_and_skips_the_stored_value() {
+        let group = BlockGroupId::from_u32(5);
+        let gdt = super::DescriptorChecksumSeed::Gdt(crate::FilesystemUuid::from_bytes([3; 16]));
+        let metadata = super::DescriptorChecksumSeed::Metadata(0x1234_5678);
+        assert_eq!(gdt.compute(group, &[9; 32]), Ok(0xcfb8));
+        assert_eq!(gdt.compute(group, &[9; 64]), Ok(0x50f0));
+        assert_eq!(metadata.compute(group, &[9; 32]), Ok(0x990c));
+        assert_eq!(metadata.compute(group, &[9; 64]), Ok(0xdf99));
+        assert_eq!(gdt.compute(group, &[9; 31]), Err(Error::TruncatedStructure));
+    }
 
     /// Two 8 MiB groups of 1 KiB blocks, each with 128 inodes, whose descriptors start at byte 2048.
     /// # Errors

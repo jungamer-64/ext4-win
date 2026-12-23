@@ -29,6 +29,7 @@ pub use disk::storage::{
     StorageRequest, StorageRequestIdentity, StorageTarget,
 };
 pub use disk_format::acl::{AclGroup, AclKind, AclPermissions, AclUser, Ext4Access, PosixAcl};
+pub use disk_format::group::DescriptorChecksumSeed;
 pub use disk_format::inode::{
     Ext4Gid, Ext4LinkCount, Ext4Owner, Ext4Permissions, Ext4Security, Ext4Times, Ext4Timestamp,
     Ext4Uid, FileAllocationSize, FileOffset, FileSize, InodeGeneration, InodeId,
@@ -42,7 +43,7 @@ pub use disk_format::quota::{
     QuotaSpaceLimits, QuotaSubject, UserQuotaEvent,
 };
 pub use disk_format::superblock::{
-    ClusterAddress, ClusterCount, ClusterSize, CompatibleFeatures, Ext4VolumeLabel,
+    BlockGroupId, ClusterAddress, ClusterCount, ClusterSize, CompatibleFeatures, Ext4VolumeLabel,
     ExtVolumeSignature, FilesystemFeature, FilesystemFeatures, FilesystemUuid, FreeClusterCount,
     IncompatibleFeatures, JournalUuid, ReadOnlyCompatibleFeatures,
 };

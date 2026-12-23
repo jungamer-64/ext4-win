@@ -1,5 +1,6 @@
 //! Group descriptors and allocation bitmaps.
 use super::{Media, damaged, join, le16, le32, superblock::Superblock};
+use ext4_core::{BlockGroupId, DescriptorChecksumSeed, FilesystemUuid};
 use std::io;
 
 /// The inode bitmap and table were never written.
@@ -95,7 +96,7 @@ impl Group {
             block_bitmap_checksum: count(0x18, 0x38)?,
             inode_bitmap_checksum: count(0x1a, 0x3a)?,
             unused_inodes: count(0x1c, 0x32)?,
-            checksum: le16(bytes, CHECKSUM)?,
+            checksum: le16(bytes, DescriptorChecksumSeed::OFFSET)?,
             expected_checksum: expected_checksum(superblock, number, bytes)?,
         })
     }
@@ -200,6 +201,16 @@ fn expected_checksum(
     let truncated = || damaged("truncated group descriptor");
     let size = usize::try_from(superblock.descriptor_size).map_err(|_| truncated())?;
     let descriptor = bytes.get(..size).ok_or_else(truncated)?;
+    let seed = if let Some(seed) = superblock.checksum_seed()? {
+        DescriptorChecksumSeed::Metadata(seed)
+    } else if superblock.descriptor_checksums()? {
+        DescriptorChecksumSeed::Gdt(FilesystemUuid::from_bytes(superblock.bytes::<16>(0x68)?))
+    } else {
+        return Ok(None);
+    };
+    seed.compute(BlockGroupId::from_u32(number), descriptor)
+        .map(Some)
+        .map_err(|_| truncated())
 }
 
 /// Blocks of each group's inode table.
