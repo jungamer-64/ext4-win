@@ -1,5 +1,4 @@
-//! Windows ext4 volume administration, permissions and directory comparison controls.
-mod chmod;
+//! Windows mount policy, identity mapping, volume diagnostics and case sensitivity.
 use std::process::ExitCode;
 
 /// Explicit read-only access starts with replay. Only an omitted access mode
@@ -41,32 +40,14 @@ fn replace_policy_fields(
 }
 
 /// User-visible grammar; replacements contain the entire desired table.
-const USAGE: &str = "ext4ctl volumes\next4ctl chmod show <path>\next4ctl chmod <octal|symbolic> <path>  (e.g. 755, u+x, a+X, u=rw,go=r)\next4ctl features <volume-path>\next4ctl whoami\next4ctl identity show <volume-path|ext4-uuid>\next4ctl identity replace <volume-path|ext4-uuid> [--user <account|SID> <UID>]... [--group <account|SID> <GID>]...\next4ctl identity clear <volume-path|ext4-uuid>\next4ctl policy show <volume-path|ext4-uuid>\next4ctl policy set <volume-path|ext4-uuid> [--access read-write|read-only] [--recovery replay|noload|memory] [--recovery-memory <bytes>]\next4ctl casefold show <directory>\next4ctl casefold set <directory> on|off\next4ctl case-sensitive show <directory>\next4ctl case-sensitive set <directory> on|off";
+const USAGE: &str = "ext4ctl volumes\next4ctl features <volume-path>\next4ctl whoami\next4ctl identity show <volume-path|ext4-uuid>\next4ctl identity replace <volume-path|ext4-uuid> [--user <account|SID> <UID>]... [--group <account|SID> <GID>]...\next4ctl identity clear <volume-path|ext4-uuid>\next4ctl policy show <volume-path|ext4-uuid>\next4ctl policy set <volume-path|ext4-uuid> [--access read-write|read-only] [--recovery replay|noload|memory] [--recovery-memory <bytes>]\next4ctl case-sensitive show <directory>\next4ctl case-sensitive set <directory> on|off";
 /// Fully parsed action before any replacement can be submitted.
 #[derive(Debug, Eq, PartialEq)]
 enum Command {
-    /// Display the three POSIX permission classes without requesting WRITE_DAC.
-    Mode(String),
-    /// Apply a parsed change to one opened file or directory.
-    Chmod {
-        /// Windows path resolved once for inspection and update.
-        path: String,
-        /// Octal replacement or ordered symbolic edits.
-        change: chmod::Change,
-    },
     /// Mounted ext4 volumes and UUIDs.
     Volumes,
     /// Observe the mounted format declarations without enabling or changing any feature.
     Features(String),
-    /// Observe one opened directory's committed comparison state.
-    CasefoldShow(String),
-    /// Journal an empty directory's comparison transition.
-    CasefoldSet {
-        /// Directory path selected by the native handle.
-        path: String,
-        /// Complete requested comparison state.
-        state: ext4_core::DirectoryCasefold,
-    },
     /// Observe one opened directory's Windows case sensitivity.
     CaseSensitiveShow(String),
     /// Change an empty directory's Windows case sensitivity.
@@ -110,39 +91,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, String> {
     let action = args.next().ok_or_else(|| USAGE.to_owned())?;
     let command = match action.as_str() {
         "volumes" => Command::Volumes,
-        "chmod" => {
-            let mode = args.next().ok_or_else(|| USAGE.to_owned())?;
-            let path = args
-                .next()
-                .filter(|p| !p.is_empty())
-                .ok_or_else(|| USAGE.to_owned())?;
-            if mode == "show" {
-                Command::Mode(path)
-            } else {
-                Command::Chmod {
-                    path,
-                    change: mode.parse()?,
-                }
-            }
-        }
         "whoami" => Command::Whoami,
         "features" => Command::Features(args.next().ok_or_else(|| USAGE.to_owned())?),
-        "casefold" => {
-            let action = args.next().ok_or_else(|| USAGE.to_owned())?;
-            let path = args.next().ok_or_else(|| USAGE.to_owned())?;
-            match action.as_str() {
-                "show" => Command::CasefoldShow(path),
-                "set" => {
-                    let state = match args.next().as_deref() {
-                        Some("on") => ext4_core::DirectoryCasefold::Enabled,
-                        Some("off") => ext4_core::DirectoryCasefold::Disabled,
-                        _ => return Err(USAGE.to_owned()),
-                    };
-                    Command::CasefoldSet { path, state }
-                }
-                _ => return Err(USAGE.to_owned()),
-            }
-        }
         "case-sensitive" => {
             let action = args.next().ok_or_else(|| USAGE.to_owned())?;
             let path = args.next().ok_or_else(|| USAGE.to_owned())?;
@@ -336,16 +286,6 @@ fn show_features(state: ext4_control::FeaturesState) {
     }
 }
 
-/// Prints an observed or acknowledged ext4 comparison state.
-#[cfg(windows)]
-fn show_casefold(state: ext4_core::DirectoryCasefold) {
-    let text = match state {
-        ext4_core::DirectoryCasefold::Disabled => "off",
-        ext4_core::DirectoryCasefold::Enabled => "on",
-    };
-    println!("casefold {text}");
-}
-
 /// Prints an observed or acknowledged Windows case-sensitivity state.
 #[cfg(windows)]
 fn show_case_sensitivity(state: windows_host::DirectoryCaseSensitivity) {
@@ -444,19 +384,6 @@ fn policy_reply(
 #[cfg(windows)]
 fn execute(command: Command) -> Result<(), String> {
     match command {
-        Command::Mode(path) => {
-            let bits = windows_host::file_mode(std::path::Path::new(&path))
-                .map_err(|error| format!("{path}: {error}"))?;
-            println!("{bits:03o} {path}");
-        }
-        Command::Chmod { path, change } => {
-            let bits =
-                windows_host::change_file_mode(std::path::Path::new(&path), |bits, directory| {
-                    change.apply(bits, directory)
-                })
-                .map_err(|error| format!("{path}: {error}"))?;
-            println!("{bits:03o} {path}");
-        }
         Command::Features(volume) => match windows_host::query_volume_features(&volume) {
             Ok(state) => show_features(state),
             Err(error) => {
@@ -473,14 +400,6 @@ fn execute(command: Command) -> Result<(), String> {
                 println!("{} {name}", uuid_text(uuid));
             }
         }
-        Command::CasefoldShow(path) => show_casefold(directory_reply(
-            windows_host::query_directory_casefold(std::path::Path::new(&path)),
-            show_casefold,
-        )?),
-        Command::CasefoldSet { path, state } => show_casefold(directory_reply(
-            windows_host::set_directory_casefold(std::path::Path::new(&path), state),
-            show_casefold,
-        )?),
         Command::CaseSensitiveShow(path) => show_case_sensitivity(directory_reply(
             windows_host::query_directory_case_sensitivity(std::path::Path::new(&path)),
             show_case_sensitivity,
