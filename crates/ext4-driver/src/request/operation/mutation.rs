@@ -39,6 +39,8 @@ pub(crate) enum MutationRequestKind {
     SetInformation,
     /// Extended-attribute mutation.
     SetEa,
+    /// Native ext4 user attribute edit, independent of Windows EA serialization.
+    SetUserXattr,
     /// Privileged quota limit update for one native batch.
     SetQuota,
     /// Security-descriptor mutation.
@@ -106,6 +108,8 @@ enum PreparedMutationRequest {
     },
     /// Extended attributes use retained handle authority.
     SetEa,
+    /// Native ext4 user attribute edit, independent of Windows EA serialization.
+    SetUserXattr,
     /// Each SID has already been converted through the same mounted identity snapshot.
     SetQuota(crate::memory::DriverVec<(ext4_core::QuotaSubject, ext4_core::QuotaSpaceLimits)>),
     /// Reparse creation uses captured privilege and retained write authority.
@@ -244,6 +248,7 @@ impl PreparedMutationRequest {
                     crate::request::fsctl::prepare_directory_casefold(owned.request(), access)?;
                 Ok(Self::DirectoryCasefold { directory, state })
             }
+            MutationRequestKind::SetUserXattr => Ok(Self::SetUserXattr),
             MutationRequestKind::SetEa => Ok(Self::SetEa),
             MutationRequestKind::SetQuota => {
                 crate::request::quota::prepare_set(owned, access).map(Self::SetQuota)
@@ -271,6 +276,7 @@ impl PreparedMutationRequest {
             Self::Create { .. } => MutationRequestKind::Create,
             Self::Security { source, .. } => MutationRequestKind::SetSecurity(*source),
             Self::SetInformation(_) => MutationRequestKind::SetInformation,
+            Self::SetUserXattr => MutationRequestKind::SetUserXattr,
             Self::SetEa => MutationRequestKind::SetEa,
             Self::SetQuota(_) => MutationRequestKind::SetQuota,
             Self::DirectoryCasefold { .. } => MutationRequestKind::SetDirectoryCasefold,
@@ -937,7 +943,8 @@ impl MutationRequestOperation {
                     )
                 })?
             }
-            PreparedMutationRequest::SetEa
+            PreparedMutationRequest::SetUserXattr
+            | PreparedMutationRequest::SetEa
             | PreparedMutationRequest::DirectoryCasefold { .. }
             | PreparedMutationRequest::SetReparsePoint
             | PreparedMutationRequest::DeleteReparsePoint => true,

@@ -180,6 +180,14 @@ pub(crate) enum FsControlCode {
     QueryInodeAttributes,
     /// Conditional mode or ownership change with component-specific rights.
     SetPosixSecurity,
+    /// List public user names or fetch a single value.
+    QueryUserXattr,
+    /// Apply a public user attribute edit.
+    SetUserXattr,
+    /// Read ACLs with the exact projected security state.
+    QueryPosixAcl,
+    /// Apply a conditional ACL edit.
+    SetPosixAcl,
     /// Change comparison state on an empty opened directory.
     SetDirectoryCasefold,
     /// Requests a legacy level-1 grant, which conflicts with an active stream mutation.
@@ -278,6 +286,10 @@ impl FsControlCode {
             ext4_security::QUERY_VOLUME_IDENTITY_FSCTL => Ok(Self::QueryVolumeIdentity),
             ext4_control::TRIM_VOLUME_FSCTL => Ok(Self::TrimVolume),
             ext4_control::QUERY_FEATURES_FSCTL => Ok(Self::QueryFeatures),
+            ext4_control::attributes::QUERY_USER_XATTR_FSCTL => Ok(Self::QueryUserXattr),
+            ext4_control::attributes::SET_USER_XATTR_FSCTL => Ok(Self::SetUserXattr),
+            ext4_control::attributes::QUERY_POSIX_ACL_FSCTL => Ok(Self::QueryPosixAcl),
+            ext4_control::attributes::SET_POSIX_ACL_FSCTL => Ok(Self::SetPosixAcl),
             ext4_security::SET_POSIX_SECURITY_FSCTL => Ok(Self::SetPosixSecurity),
             ext4_control::QUERY_INODE_ATTRIBUTES_FSCTL => Ok(Self::QueryInodeAttributes),
             ext4_control::SET_DIRECTORY_CASEFOLD_FSCTL => Ok(Self::SetDirectoryCasefold),
@@ -346,6 +358,10 @@ impl FsControlCode {
             Self::QueryVolumeIdentity
             | Self::QueryFeatures
             | Self::TrimVolume
+            | Self::QueryUserXattr
+            | Self::SetUserXattr
+            | Self::QueryPosixAcl
+            | Self::SetPosixAcl
             | Self::SetPosixSecurity
             | Self::QueryInodeAttributes
             | Self::SetDirectoryCasefold

@@ -27,6 +27,10 @@ pub(crate) enum ReadRequestKind {
     GetReparsePoint,
     /// Committed inode attribute query.
     QueryInodeAttributes,
+    /// Public user attribute value or name list.
+    QueryUserXattr,
+    /// Access and default ACL observation.
+    QueryPosixAcl,
     /// Buffered file data usage query.
     QueryFileRegions,
 }
@@ -350,6 +354,12 @@ impl ReadRequestOperation {
                 let mut request = owned.request();
                 crate::request::file_system_control::authorize_path_handle(&mut request, access)?;
                 crate::request::retrieval::regions(request)
+            }
+            PreparedReadRequest::Other(ReadRequestKind::QueryUserXattr) => {
+                crate::request::attributes::query_user(owned.request(), read, access)
+            }
+            PreparedReadRequest::Other(ReadRequestKind::QueryPosixAcl) => {
+                crate::request::attributes::query_acl(owned.request(), read, access)
             }
             PreparedReadRequest::Other(ReadRequestKind::QueryInodeAttributes) => {
                 let mut request = owned.request();

@@ -206,6 +206,7 @@ impl MutationRequestOperation {
             | PreparedMutationRequest::Security { .. }
             | PreparedMutationRequest::SetInformation(_)
             | PreparedMutationRequest::SetEa
+            | PreparedMutationRequest::SetUserXattr
             | PreparedMutationRequest::Frozen {
                 operation: FrozenOperation::Zero { .. } | FrozenOperation::Sparse(_),
                 ..
@@ -334,6 +335,14 @@ impl MutationRequestOperation {
                 for &(subject, limits) in entries.as_slice() {
                     mutation.set_quota_space_limits(subject, limits)?;
                 }
+                Ok(DriverResolveDisposition::Mutation(
+                    PendingDriverPublication::new(PendingDriverEffect::Normal(
+                        IrpCompletion::EMPTY,
+                    )),
+                ))
+            }
+            PreparedMutationRequest::SetUserXattr => {
+                crate::request::attributes::set_user(owned.request(), mutation, operations)?;
                 Ok(DriverResolveDisposition::Mutation(
                     PendingDriverPublication::new(PendingDriverEffect::Normal(
                         IrpCompletion::EMPTY,

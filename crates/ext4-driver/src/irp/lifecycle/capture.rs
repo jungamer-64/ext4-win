@@ -1138,6 +1138,10 @@ pub(crate) enum PreparedFsControl {
     QueryVolumeIdentity,
     QueryFeatures,
     QueryInodeAttributes,
+    QueryUserXattr,
+    SetUserXattr,
+    QueryPosixAcl,
+    SetPosixAcl,
     SetPosixSecurity,
     /// Buffered logical data usage.
     QueryFileRegions,
@@ -1398,6 +1402,10 @@ impl PreparedRequest {
             }
             FsControlCode::QueryVolumeIdentity => PreparedFsControl::QueryVolumeIdentity,
             FsControlCode::QueryFeatures => PreparedFsControl::QueryFeatures,
+            FsControlCode::QueryUserXattr => PreparedFsControl::QueryUserXattr,
+            FsControlCode::SetUserXattr => PreparedFsControl::SetUserXattr,
+            FsControlCode::QueryPosixAcl => PreparedFsControl::QueryPosixAcl,
+            FsControlCode::SetPosixAcl => PreparedFsControl::SetPosixAcl,
             FsControlCode::SetPosixSecurity => {
                 if !control.output_buffer_length().is_empty() {
                     return Err(IrpCompletion::from_error(DriverError::InvalidBufferSize));

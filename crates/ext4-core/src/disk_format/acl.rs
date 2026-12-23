@@ -314,7 +314,7 @@ impl Ext4Access {
 
 /// The two ACL xattr roles with distinct inode-kind and inheritance contracts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum AclKind {
+pub enum AclKind {
     /// Current inode access.
     Access,
     /// Child-creation policy, valid only on directories.
@@ -357,7 +357,7 @@ impl AclKind {
     /// Returns the logical xattr name.
     /// # Errors
     /// Returns name allocation failure.
-    pub(crate) fn name(self) -> Result<XattrName> {
+    pub fn name(self) -> Result<XattrName> {
         XattrName::new(
             XattrNamespace::System,
             match self {

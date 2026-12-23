@@ -32,6 +32,7 @@ pub(super) fn prepare(
         PreparedMutationRequest::DataWrite { .. }
         | PreparedMutationRequest::SetInformation(_)
         | PreparedMutationRequest::SetEa
+        | PreparedMutationRequest::SetUserXattr
         | PreparedMutationRequest::Security { .. }
         | PreparedMutationRequest::Frozen { .. }
         | PreparedMutationRequest::SetReparsePoint
@@ -98,7 +99,10 @@ pub(super) fn prepare(
                 return Ok(changes);
             }
         }
-        if matches!(request, PreparedMutationRequest::SetEa) {
+        if matches!(
+            request,
+            PreparedMutationRequest::SetEa | PreparedMutationRequest::SetUserXattr
+        ) {
             filter |= wdk_sys::FILE_NOTIFY_CHANGE_EA;
         }
         if matches!(request, PreparedMutationRequest::Security { .. }) {
@@ -188,7 +192,9 @@ fn compares_xattrs<'owner>(
     operation: impl FnOnce() -> DriverResult<SetFileOperation<'owner>>,
 ) -> bool {
     match request {
-        PreparedMutationRequest::SetEa | PreparedMutationRequest::Security { .. } => true,
+        PreparedMutationRequest::SetEa
+        | PreparedMutationRequest::SetUserXattr
+        | PreparedMutationRequest::Security { .. } => true,
         // A failed early decode must not surface an error before the metadata reads
         // or when the xattrs are equal. Keep the original deferred check in that case.
         PreparedMutationRequest::SetInformation(_) => matches!(

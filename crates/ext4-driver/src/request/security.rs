@@ -106,6 +106,8 @@ pub(crate) enum SecuritySource {
     Descriptor,
     /// Buffered inode control with requestor privilege checked before dispatch.
     Posix,
+    /// Conditional access or default ACL replacement.
+    Acl,
 }
 
 /// Stages a representable POSIX security change, or reports unchanged fields without staging.
@@ -120,6 +122,10 @@ pub(crate) fn set(
     volume: &crate::state::MountedVolumeAccess<'_>,
 ) -> DriverResult<SetSecurityOutcome> {
     let (node, current, security) = match source {
+        SecuritySource::Acl => {
+            super::attributes::set_acl(request, mutation, volume)?;
+            return Ok(SetSecurityOutcome::Staged);
+        }
         SecuritySource::Descriptor => {
             let request = SetSecurityRequest::decode(request)?;
             let current = mutation.load_access(request.node)?;

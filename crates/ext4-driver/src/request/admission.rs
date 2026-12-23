@@ -413,6 +413,18 @@ fn classify(request: &PreparedRequest) -> DriverResult<MountedRequest> {
             PreparedFsControl::QueryFileRegions => {
                 MountedRequest::Read(ReadRequestKind::QueryFileRegions)
             }
+            PreparedFsControl::QueryUserXattr => {
+                MountedRequest::Read(ReadRequestKind::QueryUserXattr)
+            }
+            PreparedFsControl::QueryPosixAcl => {
+                MountedRequest::Read(ReadRequestKind::QueryPosixAcl)
+            }
+            PreparedFsControl::SetUserXattr => {
+                MountedRequest::Mutation(MutationRequestKind::SetUserXattr)
+            }
+            PreparedFsControl::SetPosixAcl => MountedRequest::Mutation(
+                MutationRequestKind::SetSecurity(crate::request::security::SecuritySource::Acl),
+            ),
             PreparedFsControl::QueryInodeAttributes => {
                 MountedRequest::Read(ReadRequestKind::QueryInodeAttributes)
             }

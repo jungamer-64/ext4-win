@@ -972,7 +972,7 @@ impl HandleReleaseMark {
 #[derive(Debug)]
 /// Common per-handle state shared by every opened node kind.
 pub(super) struct OpenedHandleState {
-    /// Only the two component grants can authorize POSIX security controls.
+    /// Retained security and EA component grants for inode controls.
     metadata_grants: MetadataGrants,
     /// Namespace interpretation selected when this handle was opened.
     node_mode: OpenedNodeMode,
@@ -1004,13 +1004,31 @@ pub(super) struct OpenedHandleState {
     timestamps: HandleTimestampState,
 }
 
+/// Each operation requires its own grant on the opened object.
+pub(crate) enum AttributeAccess {
+    /// List and read public attributes.
+    ReadUser,
+    /// Apply a single public user edit.
+    WriteUser,
+    /// Read access and default security policy.
+    ReadAcl,
+    /// Replace an observed policy.
+    WriteAcl,
+}
+
 /// Captured component grants, independent of ordinary file and attribute writes.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct MetadataGrants(u32);
 impl MetadataGrants {
     /// Retain no unrelated access bits in this capability.
     pub(super) const fn from_mask(mask: u32) -> Self {
-        Self(mask & (wdk_sys::WRITE_DAC | wdk_sys::WRITE_OWNER))
+        Self(
+            mask & (wdk_sys::WRITE_DAC
+                | wdk_sys::WRITE_OWNER
+                | wdk_sys::READ_CONTROL
+                | wdk_sys::FILE_READ_EA
+                | wdk_sys::FILE_WRITE_EA),
+        )
     }
 
     /// # Errors
@@ -1518,6 +1536,23 @@ impl<'owner> OpenedObject<'owner> {
     /// Returns `FILE_WRITE_ATTRIBUTES` authority retained when this handle was created.
     pub(crate) fn file_attributes_write_access(&self) -> FileAttributesWriteAccess {
         self.handle().file_attributes_write_access()
+    }
+
+    /// Requires the specific ACL or EA grant without elevating ordinary attribute opens.
+    /// # Errors
+    /// Fails when the selected namespace or direction was not authorized at open.
+    pub(crate) fn require_attribute_access(&self, access: AttributeAccess) -> DriverResult<()> {
+        use AttributeAccess as Access;
+        let required = match access {
+            Access::ReadUser => wdk_sys::FILE_READ_EA,
+            Access::WriteUser => wdk_sys::FILE_WRITE_EA,
+            Access::ReadAcl => wdk_sys::READ_CONTROL,
+            Access::WriteAcl => wdk_sys::WRITE_DAC | wdk_sys::READ_CONTROL,
+        };
+        if self.handle().state.metadata_grants.0 & required != required {
+            return Err(DriverError::AccessDenied);
+        }
+        Ok(())
     }
 
     /// Requires the grant captured on this particular open, even for a privileged requestor.
