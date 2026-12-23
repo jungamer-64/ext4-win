@@ -27,6 +27,7 @@ pub(crate) fn reverse_checked<T>(values: &mut [T]) -> Result<()> {
 ///
 /// The ordering is intentionally unstable. Callers must provide a complete
 /// deterministic comparison key when equal-key order matters to serialization.
+/// An already ordered slice costs one comparison per adjacent pair and keeps its order.
 ///
 /// # Errors
 ///
@@ -36,6 +37,9 @@ pub fn heap_sort_by<T>(
     values: &mut [T],
     mut compare: impl FnMut(&T, &T) -> Ordering,
 ) -> Result<()> {
+    if values.is_sorted_by(|left, right| compare(left, right) != Ordering::Greater) {
+        return Ok(());
+    }
     let mut root = values
         .len()
         .checked_div(2)

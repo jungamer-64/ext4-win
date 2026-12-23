@@ -739,7 +739,7 @@ impl MutationResolvePass<'_, '_, '_> {
     }
 
     /// Releases extents beyond a block-rounded byte bound, preserving initialization state.
-    /// A normalized tree that already fits keeps its run storage.
+    /// A tree that already fits keeps its run storage.
     /// # Errors
     /// Propagates range arithmetic and release accounting errors, including bitmap reads.
     /// Building and normalizing the replacement run list can also fail.
@@ -756,7 +756,6 @@ impl MutationResolvePass<'_, '_, '_> {
             .extents()
             .last()
             .is_none_or(|last| last.end_logical() <= keep_blocks)
-            && tree.is_normalized()
         {
             return Ok(());
         }
@@ -895,7 +894,6 @@ impl MutationResolvePass<'_, '_, '_> {
                                 <= ExtentInitialization::Uninitialized.maximum_length()
                     })
             })
-            && tree.is_normalized()
         {
             return Ok(());
         }
