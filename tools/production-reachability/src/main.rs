@@ -797,6 +797,16 @@ impl LinkMap {
             })?;
         let image_base = parse_hex_u64(image_base.trim(), "link-map image base")?;
 
+        let linked: Vec<_> = pe_unwind::map_symbols(map, image_base)
+            .map(|(name, _)| name)
+            .collect();
+        for (role, symbol) in REQUIRED_LINKED_SYMBOLS {
+            if !linked.iter().any(|name| name.contains(symbol)) {
+                return Err(GateError::InvalidArtifact(format!(
+                    "link map omits {role} symbol containing {symbol}"
+                )));
+            }
+        }
         let driver_entry = linked_symbol_address(map, DRIVER_ENTRY, "DriverEntry")?;
         let artifact_identity =
             linked_symbol_address(map, artifact_identity::SYMBOL, "artifact identity")?;
@@ -859,9 +869,28 @@ impl LinkMap {
 ///
 /// # Errors
 ///
-/// Returns an artifact error when the public-symbol row is absent or its address is malformed.
+/// Returns an artifact error when the public-symbol row is absent, malformed, or ambiguous.
 fn linked_symbol_address(map: &str, symbol: &str, role: &'static str) -> GateResult<u64> {
-    required_address(pe_unwind::map_rows(map), symbol, role)
+    let mut binding = None;
+    for (name, address) in pe_unwind::map_rows(map) {
+        if name != symbol {
+            continue;
+        }
+        let address = address.ok_or_else(|| {
+            GateError::InvalidArtifact(format!("malformed {role} address for {symbol}"))
+        })?;
+        if binding
+            .replace(address)
+            .is_some_and(|previous| previous != address)
+        {
+            return Err(GateError::InvalidArtifact(format!(
+                "conflicting {role} addresses for {symbol}"
+            )));
+        }
+    }
+    binding.ok_or_else(|| {
+        GateError::InvalidArtifact(format!("link map omits the {role} public symbol {symbol}"))
+    })
 }
 
 impl PeImage {
@@ -2903,94 +2932,94 @@ entry:
              Preferred load address is {image_base:016x}\n\
              0001:00001000 DriverEntry {driver_entry:016x} f ext4win.o\n\
              0002:00000000 EXT4WIN_PRODUCTION_ARTIFACT_ID {artifact_identity:016x} f ext4win.o\n\
-             irp_cancelled\n\
-             operation_timer_dpc\n\
-             actor_timer_dpc\n\
-             lower_request_completed\n\
-             publish_durable\n\
-             IoSetCompletionRoutineEx\n\
-             IofCallDriver\n\
-             wdk_sys_IoSetCancelRoutine\n\
-             wdk_sys_IoCompleteRequest\n\
-             wdk_sys_IoGetNextIrpStackLocation\n\
-             ext4win_stream_create\n\
-             ext4win_stream_bind_node_owner\n\
-             ext4win_stream_bind_volume_owner\n\
-             ext4win_stream_decode_owner\n\
-             ext4win_stream_section_objects\n\
-             ext4win_stream_get_sizes\n\
-             ext4win_stream_commit_publication\n\
-             ext4win_stream_set_namespace_query_fallback\n\
-             ext4win_stream_destroy\n\
-             ext4win_paging_begin\n\
-             ext4win_paging_complete_transfer\n\
-             ext4win_stream_mark_paging_file\n\
-             ext4win_paging_is_special\n\
-             ext4win_paging_query_prefix\n\
-             ext4win_paging_retire_owner\n\
-             ext4win_stream_paging_file_dispatch\n\
-             ext4win_stream_cache_map_initialize\n\
-             ext4win_cc_copy_read\n\
-             ext4win_cc_copy_write\n\
-             ext4win_prepare_mdl_completion\n\
-             wdk_sys_cc_complete_mdl_write\n\
-             ext4win_cc_flush\n\
-             ext4win_cc_purge_sections\n\
-             ext4win_stream_cache_uninitialize\n\
-             ext4win_stream_oplock_fsctrl\n\
-             FsRtlOplockFsctrlEx\n\
-             ext4win_stream_check_oplock\n\
-             ext4win_stream_backout_atomic_oplock\n\
-             FsRtlCheckOplockEx\n\
-             ext4win_fast_io_dispatch\n\
-             ext4win_fast_io_read\n\
-             ext4win_fast_io_write\n\
-             ext4win_fast_io_query_basic_info\n\
-             ext4win_fast_io_query_standard_info\n\
-             ext4win_fast_io_query_network_open_info\n\
-             ext4win_trace_register\n\
-             ext4win_trace_write\n\
-             ext4win_trace_unregister\n\
-             IoCheckEaBufferValidity\n\
-             FsRtlUpdateDiskCounters\n\
-             PsUpdateDiskCounters\n\
-             ext4win_observe_disk_origin\n\
-             ext4win_account_process_io\n\
-             PsIsDiskCountersEnabled\n\
-             CcSetAdditionalCacheAttributesEx\n\
-             FsRtlNotifyVolumeEvent\n\
-             FsRtlInitializeTunnelCache\n\
-             IoVerifyVolume\n\
-             FsRtlAddToTunnelCache\n\
-             FsRtlFindInTunnelCache\n\
-             FsRtlDeleteTunnelCache\n\
-             FsRtlDeleteKeyFromTunnelCache\n\
-             FsRtlValidateReparsePointBuffer\n\
-             RtlCreateAcl\n\
-             RtlAddAce\n\
-             RtlCreateSecurityDescriptor\n\
-             RtlAbsoluteToSelfRelativeSD\n\
-             EtwRegister\n\
-             EtwEventEnabled\n\
-             EtwWrite\n\
-             EtwUnregister\n\
-             ext4win_query_volume_partition\n\
-             ext4win_read_volume_prefix\n\
-             publish_volume_interface\n\
-             assign_volume_drive_letter\n\
-             ext4win_mount_next_drive_letter\n\
-             ext4win_mount_create_drive_link\n\
-             IoRegisterDeviceInterface\n\
-             IoSetDeviceInterfaceState\n\
-             ext4win_discovery_channel_create\n\
-             ext4win_discovery_channel_close\n\
-             ext4win_discovery_channel_idle\n\
-             ext4win_discovery_channel_destroy\n\
-             raw_volume\n\
-             FsRtlGetSectorSizeInformation\n\
-             ObfReferenceObject\n\
-             passive_work_item\n\
-             EXT4WIN_PRODUCTION_ARTIFACT_ID\n"
+             0001:00001000 irp_cancelled {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 operation_timer_dpc {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 actor_timer_dpc {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 lower_request_completed {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 publish_durable {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 IoSetCompletionRoutineEx {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 IofCallDriver {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 wdk_sys_IoSetCancelRoutine {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 wdk_sys_IoCompleteRequest {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 wdk_sys_IoGetNextIrpStackLocation {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 ext4win_stream_create {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 ext4win_stream_bind_node_owner {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 ext4win_stream_bind_volume_owner {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 ext4win_stream_decode_owner {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 ext4win_stream_section_objects {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 ext4win_stream_get_sizes {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 ext4win_stream_commit_publication {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 ext4win_stream_set_namespace_query_fallback {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 ext4win_stream_destroy {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 ext4win_paging_begin {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 ext4win_paging_complete_transfer {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 ext4win_stream_mark_paging_file {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 ext4win_paging_is_special {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 ext4win_paging_query_prefix {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 ext4win_paging_retire_owner {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 ext4win_stream_paging_file_dispatch {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 ext4win_stream_cache_map_initialize {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 ext4win_cc_copy_read {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 ext4win_cc_copy_write {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 ext4win_prepare_mdl_completion {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 wdk_sys_cc_complete_mdl_write {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 ext4win_cc_flush {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 ext4win_cc_purge_sections {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 ext4win_stream_cache_uninitialize {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 ext4win_stream_oplock_fsctrl {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 FsRtlOplockFsctrlEx {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 ext4win_stream_check_oplock {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 ext4win_stream_backout_atomic_oplock {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 FsRtlCheckOplockEx {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 ext4win_fast_io_dispatch {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 ext4win_fast_io_read {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 ext4win_fast_io_write {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 ext4win_fast_io_query_basic_info {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 ext4win_fast_io_query_standard_info {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 ext4win_fast_io_query_network_open_info {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 ext4win_trace_register {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 ext4win_trace_write {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 ext4win_trace_unregister {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 IoCheckEaBufferValidity {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 FsRtlUpdateDiskCounters {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 PsUpdateDiskCounters {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 ext4win_observe_disk_origin {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 ext4win_account_process_io {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 PsIsDiskCountersEnabled {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 CcSetAdditionalCacheAttributesEx {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 FsRtlNotifyVolumeEvent {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 FsRtlInitializeTunnelCache {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 IoVerifyVolume {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 FsRtlAddToTunnelCache {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 FsRtlFindInTunnelCache {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 FsRtlDeleteTunnelCache {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 FsRtlDeleteKeyFromTunnelCache {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 FsRtlValidateReparsePointBuffer {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 RtlCreateAcl {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 RtlAddAce {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 RtlCreateSecurityDescriptor {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 RtlAbsoluteToSelfRelativeSD {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 EtwRegister {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 EtwEventEnabled {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 EtwWrite {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 EtwUnregister {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 ext4win_query_volume_partition {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 ext4win_read_volume_prefix {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 publish_volume_interface {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 assign_volume_drive_letter {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 ext4win_mount_next_drive_letter {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 ext4win_mount_create_drive_link {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 IoRegisterDeviceInterface {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 IoSetDeviceInterfaceState {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 ext4win_discovery_channel_create {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 ext4win_discovery_channel_close {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 ext4win_discovery_channel_idle {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 ext4win_discovery_channel_destroy {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 raw_volume {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 FsRtlGetSectorSizeInformation {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 ObfReferenceObject {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 passive_work_item {driver_entry:016x} f ext4win.o\n\
+"
         )
     }
 
@@ -3074,6 +3103,22 @@ entry:
         require(
             sole_artifact_identity(&ambiguous, "fixture").is_err(),
             "ambiguous artifact identities were accepted",
+        )
+    }
+
+    /// Header text and conflicting addresses cannot establish production bindings.
+    #[test]
+    fn map_requires_linked_evidence() -> Result<(), GateError> {
+        let map = link_map_fixture(1, 0x0001_8000_0000, 0x0001_8000_1000, 0x0001_8000_2000);
+        let comment = map.replace("0001:00001000 irp_cancelled", "comment irp_cancelled");
+        require(
+            LinkMap::parse(&comment).is_err(),
+            "accepted text outside the symbol table",
+        )?;
+        let conflict = format!("{map}0001:00002000 DriverEntry 0000000180002000");
+        require(
+            LinkMap::parse(&conflict).is_err(),
+            "accepted ambiguous DriverEntry",
         )
     }
 

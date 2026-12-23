@@ -10,6 +10,33 @@ extern crate alloc;
 use alloc::{collections::BTreeSet, vec::Vec};
 use core::fmt;
 
+/// Reads AMD64 MSVC MAP rows, retaining a named row with a malformed address so an
+/// exact binding cannot silently fall through to another row for the same name.
+pub fn map_rows(map: &str) -> impl Iterator<Item = (&str, Option<u64>)> {
+    map.lines().filter_map(|line| {
+        let mut fields = line.split_whitespace();
+        let (section, offset) = fields.next()?.split_once(':')?;
+        if ![section, offset]
+            .into_iter()
+            .all(|field| !field.is_empty() && field.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        {
+            return None;
+        }
+        let name = fields.next()?;
+        let address = fields
+            .next()
+            .filter(|field| field.len() == 16 && field.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .and_then(|field| u64::from_str_radix(field, 16).ok());
+        Some((name, address))
+    })
+}
+
+/// Yields every alias with an image-relative address. Absolute constants below the
+/// preferred base have no image location. Frame membership belongs to the caller.
+pub fn map_symbols(map: &str, image_base: u64) -> impl Iterator<Item = (&str, u64)> {
+    map_rows(map).filter_map(move |(name, address)| Some((name, address?.checked_sub(image_base)?)))
+}
+
 /// Rejection of an image whose runtime-function table or unwind records cannot be decoded.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct UnwindError(&'static str);
@@ -371,6 +398,18 @@ pub fn decode(bytes: &[u8]) -> Result<FrameTable, UnwindError> {
 mod tests {
     use super::*;
     use alloc::{vec, vec::Vec};
+
+    /// Aliases remain visible even when another row has no usable image address.
+    #[test]
+    fn map_preserves_aliases_and_skips_absolute_constants() {
+        let map = "0001:0010 first 0000000140000010 f obj
+0001:0010 alias 0000000140000010
+0000:0000 constant 0000000000000000
+0001:0020 truncated 000000014000
+0001:0030 invalid 00000001400000xx
+file:obj bogus 0000000140000020";
+        assert!(map_symbols(map, 0x0001_4000_0000).eq([("first", 16), ("alias", 16)]));
+    }
 
     /// Writes synthetic PE fields with explicit fixture bounds.
     /// # Errors
