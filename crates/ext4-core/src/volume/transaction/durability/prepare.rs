@@ -45,6 +45,7 @@ impl ReservedMutation {
             && !self
                 .resolved
                 .cluster_deltas
+                .runs()
                 .iter()
                 .any(|change| change.delta < 0)
     }

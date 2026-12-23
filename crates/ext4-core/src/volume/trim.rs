@@ -267,6 +267,15 @@ impl TrimClaim {
             .get(index)
             .is_some_and(|range| range.clusters.first <= cluster)
     }
+    /// Finds a reservation overlapping the nonempty interval `start..end`.
+    fn intersects(&self, start: ClusterAddress, end: ClusterAddress) -> bool {
+        let index = self
+            .ranges
+            .partition_point(|range| range.clusters.end <= start);
+        self.ranges
+            .get(index)
+            .is_some_and(|range| range.clusters.first < end)
+    }
 }
 impl TrimReservations {
     /// Starts with no lower owner and no allocated reservation records.
@@ -288,11 +297,12 @@ impl TrimReservations {
                 .map_err(crate::memory::shared_failure)?,
         ))
     }
-    /// Current exclusion, revalidated immediately before effect-bearing mutation preparation.
-    pub(super) fn contains(&self, cluster: ClusterAddress) -> bool {
+    /// Tests current exclusions in `start..end`, revalidated immediately before effect-bearing
+    /// mutation preparation.
+    pub(super) fn intersects(&self, start: ClusterAddress, end: ClusterAddress) -> bool {
         self.active
             .as_ref()
-            .is_some_and(|claim| claim.get().contains(cluster))
+            .is_some_and(|claim| claim.get().intersects(start, end))
     }
 }
 

@@ -168,7 +168,8 @@ impl MutationResolvePass<'_, '_, '_> {
                 // Retain the ordinary path unless exactly the new payload blocks were staged.
                 let blocks = pass.mutation.file_writes.len();
                 let initializers = (fresh
-                    && blocks == pass.mutation.cluster_deltas.len()
+                    && end.checked_sub(first)
+                        == Some(pass.mutation.cluster_deltas.touched_clusters()?)
                     && end.checked_sub(first).and_then(|n| usize::try_from(n).ok())
                         == Some(blocks))
                 .then_some(FreshOrderedTail { blocks, size });

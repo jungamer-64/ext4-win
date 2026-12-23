@@ -86,7 +86,9 @@ impl GroupMetadataLayout {
     }
 }
 
+mod deltas;
 mod references;
+pub(super) use deltas::ClusterReferenceDeltas;
 pub(super) use references::ClusterReferenceIndex;
 
 /// Reads all static group layouts without treating bitmap contents as authoritative.
@@ -285,13 +287,92 @@ fn parse_resize_pointer_block(bytes: &[u8]) -> Result<Vec<BlockAddress>> {
     Ok(blocks)
 }
 
+/// Clusters in which one physical block range owns the same number of blocks.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-/// Staged reference-count delta for one allocation cluster.
-pub(super) struct ClusterReferenceDelta {
-    /// Allocation cluster receiving the delta.
-    pub(super) cluster: ClusterAddress,
-    /// Signed reference delta.
-    pub(super) delta: i32,
+pub(super) struct ClusterCoverage {
+    /// First covered cluster.
+    pub(super) start: ClusterAddress,
+    /// First cluster beyond the coverage.
+    pub(super) end: ClusterAddress,
+    /// Positive number of range blocks inside each covered cluster.
+    pub(super) blocks: u32,
+}
+
+/// Splits a physical block range by per-cluster block count, in ascending order. At most the
+/// first and last cluster are partial, so whole clusters always form one interval.
+/// # Errors
+/// Rejects an empty range, blocks outside the filesystem and address or count overflow.
+pub(super) fn cluster_coverage(
+    superblock: &Superblock,
+    blocks: core::ops::Range<BlockAddress>,
+) -> Result<impl Iterator<Item = ClusterCoverage> + use<>> {
+    if blocks.start >= blocks.end {
+        return Err(Error::InvalidClusterGeometry);
+    }
+    let last_block = BlockAddress::new(
+        blocks
+            .end
+            .get()
+            .checked_sub(1)
+            .ok_or(Error::ArithmeticOverflow)?,
+    );
+    let first = superblock.cluster_of_block(blocks.start)?;
+    let last = superblock.cluster_of_block(last_block)?;
+    let next = |cluster: ClusterAddress| {
+        cluster
+            .get()
+            .checked_add(1)
+            .map(ClusterAddress::new)
+            .ok_or(Error::ArithmeticOverflow)
+    };
+    let width = |from: u64, to: u64| {
+        to.checked_sub(from)
+            .and_then(|width| u32::try_from(width).ok())
+            .ok_or(Error::ArithmeticOverflow)
+    };
+    let end = next(last)?;
+    if first == last {
+        let whole = ClusterCoverage {
+            start: first,
+            end,
+            blocks: width(blocks.start.get(), blocks.end.get())?,
+        };
+        return Ok([Some(whole), None, None].into_iter().flatten());
+    }
+    let full = superblock.blocks_per_cluster().as_u32();
+    let after_first = next(first)?;
+    let head = ClusterCoverage {
+        start: first,
+        end: after_first,
+        blocks: width(
+            blocks.start.get(),
+            superblock.first_block_of_cluster(after_first)?.get(),
+        )?,
+    };
+    let tail = ClusterCoverage {
+        start: last,
+        end,
+        blocks: width(
+            superblock.first_block_of_cluster(last)?.get(),
+            blocks.end.get(),
+        )?,
+    };
+    let interior = ClusterCoverage {
+        start: if head.blocks == full {
+            first
+        } else {
+            after_first
+        },
+        end: if tail.blocks == full { end } else { last },
+        blocks: full,
+    };
+    Ok([
+        (head.blocks != full).then_some(head),
+        (interior.start < interior.end).then_some(interior),
+        (tail.blocks != full).then_some(tail),
+    ]
+    .into_iter()
+    .flatten())
 }
 
 /// Position of one allocation cluster bit inside a block-group bitmap.

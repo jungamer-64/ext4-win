@@ -43,7 +43,7 @@ use crate::protection::fscrypt::FscryptMasterKey;
 use crate::volume::block_group::set_inode_bitmap_bit;
 use crate::volume::block_group::{
     BitmapBitState, ClusterBitmapPosition, ClusterReferenceIndex, InodeBitmapPosition,
-    inode_bitmap_bit_state, materialize_uninitialized_block_bitmap,
+    cluster_coverage, inode_bitmap_bit_state, materialize_uninitialized_block_bitmap,
     materialize_uninitialized_inode_bitmap,
 };
 use crate::volume::inode_record::RawInodeRecord;
@@ -964,7 +964,9 @@ fn finish_ranges(
                 .ok_or(Error::ArithmeticOverflow)?,
         );
         bitmaps.require_allocated_clusters(superblock, first_cluster, end_cluster)?;
-        append_range_counts(&mut index, superblock, range, first_cluster, last_cluster)?;
+        for coverage in cluster_coverage(superblock, range.start..range.end)? {
+            index.append_owned_range(coverage.start, coverage.end, coverage.blocks)?;
+        }
         if range.ownership == BlockOwnership::SharedXattr {
             if let Some(xattr) = xattrs.last_mut()
                 && xattr.block == range.start
@@ -985,57 +987,6 @@ fn finish_ranges(
         clusters: index,
         xattrs,
     })
-}
-
-/// A physical range contributes at most two partial clusters and one uniform interior.
-/// # Errors
-/// Returns invalid geometry, count/address overflow or index allocation failures.
-fn append_range_counts(
-    index: &mut ClusterReferenceIndex,
-    superblock: &Superblock,
-    range: AllocationRange,
-    first: ClusterAddress,
-    last: ClusterAddress,
-) -> Result<()> {
-    let after_first = ClusterAddress::new(
-        first
-            .get()
-            .checked_add(1)
-            .ok_or(Error::ArithmeticOverflow)?,
-    );
-    if first == last {
-        let blocks = range
-            .end
-            .get()
-            .checked_sub(range.start.get())
-            .ok_or(Error::ArithmeticOverflow)?;
-        return index.append_owned_range(
-            first,
-            after_first,
-            u32::try_from(blocks).map_err(|_| Error::ArithmeticOverflow)?,
-        );
-    }
-    let first_end = superblock.first_block_of_cluster(after_first)?.get();
-    let first_count = u32::try_from(
-        first_end
-            .checked_sub(range.start.get())
-            .ok_or(Error::ArithmeticOverflow)?,
-    )
-    .map_err(|_| Error::ArithmeticOverflow)?;
-    index.append_owned_range(first, after_first, first_count)?;
-    if after_first < last {
-        index.append_owned_range(after_first, last, superblock.blocks_per_cluster().as_u32())?;
-    }
-    let last_count = u32::try_from(
-        range
-            .end
-            .get()
-            .checked_sub(superblock.first_block_of_cluster(last)?.get())
-            .ok_or(Error::ArithmeticOverflow)?,
-    )
-    .map_err(|_| Error::ArithmeticOverflow)?;
-    let end = ClusterAddress::new(last.get().checked_add(1).ok_or(Error::ArithmeticOverflow)?);
-    index.append_owned_range(last, end, last_count)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

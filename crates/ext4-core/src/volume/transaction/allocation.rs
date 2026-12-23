@@ -37,10 +37,10 @@ use crate::protection::fscrypt::FscryptKeySet;
 #[cfg(test)]
 use crate::volume::block_group::ClusterReferenceIndex;
 use crate::volume::block_group::{
-    BitmapBitState, ClusterBitmapPosition, ClusterReferenceDelta, InodeBitmapPosition,
-    cluster_bitmap_bit_state, free_bitmap_bits, inode_bitmap_bit_state,
-    materialize_uninitialized_block_bitmap, materialize_uninitialized_inode_bitmap,
-    read_group_metadata_layouts, set_cluster_bitmap_bit, set_inode_bitmap_bit,
+    BitmapBitState, ClusterBitmapPosition, InodeBitmapPosition, cluster_bitmap_bit_state,
+    free_bitmap_bits, inode_bitmap_bit_state, materialize_uninitialized_block_bitmap,
+    materialize_uninitialized_inode_bitmap, read_group_metadata_layouts, set_cluster_bitmap_bit,
+    set_inode_bitmap_bit,
 };
 use crate::volume::inode_record::{AllocatedInodeRecord, RawInodeRecord};
 #[cfg(test)]
@@ -1134,7 +1134,7 @@ mod tests {
                     assert_eq!(epoch.superblock.first_block_of_cluster(next)?.get(), 8232);
                     assert_eq!(mutation.block_bitmap_updates, prior_bitmap);
                     assert_eq!(mutation.primary.clusters.as_i64(), -2);
-                    assert_eq!(mutation.cluster_deltas.len(), 2);
+                    assert_eq!(mutation.cluster_deltas.touched_clusters()?, 2);
                     assert_eq!(mutation.file_writes.len(), 2);
                     assert_eq!(mutation.allocate_cluster_at(next)?.get(), 8232);
                     let next = mutation.find_free_cluster_run(width)?;

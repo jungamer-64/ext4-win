@@ -35,7 +35,7 @@ use crate::memory;
 use crate::memory::FallibleVec;
 use crate::protection::crypto::CryptographicOperation;
 use crate::protection::fscrypt::{FscryptContextV2, FscryptFileNonce};
-use crate::volume::block_group::{ClusterReferenceDelta, ClusterReferenceIndex};
+use crate::volume::block_group::{ClusterReferenceDeltas, ClusterReferenceIndex};
 use crate::volume::inode_record::LiveInodeRecord;
 use crate::volume::node::{
     DirectoryNodeId, FileNodeId, HardLinkNodeId, NodeId, NodeMetadataSnapshot, NodeMetadataUpdate,
@@ -453,7 +453,7 @@ struct MetadataMutation<'storage, 'epoch> {
     /// Issued only after durable visibility of the matching namespace and tracker edit.
     retained_node: Option<Box<RetainedPublication>>,
     /// Staged cluster-reference changes to apply after journal commit.
-    cluster_deltas: Vec<ClusterReferenceDelta>,
+    cluster_deltas: ClusterReferenceDeltas,
     /// Inode-owned ranges whose final retirement requires journaled zero images.
     zero_retirement_ranges: Vec<InodeAllocationClusterRange>,
     /// Completion cannot acknowledge physical zeroes before their home checkpoint.
@@ -514,7 +514,7 @@ pub struct ResolvedMutation {
     /// Complete metadata and journaled data images supplied to JBD2 serialization.
     journal_blocks: Vec<JournalBlock>,
     /// Cluster-reference changes merged into the latest disjoint committed epoch at commit grant.
-    cluster_deltas: Vec<ClusterReferenceDelta>,
+    cluster_deltas: ClusterReferenceDeltas,
 }
 
 impl ResolvedMutation {
@@ -523,8 +523,9 @@ impl ResolvedMutation {
         coordinator.revalidate(&self.observed)
             && self
                 .cluster_deltas
+                .runs()
                 .iter()
-                .all(|delta| delta.delta <= 0 || !coordinator.trims.contains(delta.cluster))
+                .all(|run| run.delta <= 0 || !coordinator.trims.intersects(run.start, run.end))
             && self.key_version.is_none_or(|version| {
                 coordinator.resource_version(MutationResource::KEY_SET) == version
             })
@@ -1128,7 +1129,7 @@ impl<'storage, 'epoch> MetadataMutation<'storage, 'epoch> {
             group_deltas: Vec::new(),
             file_writes: Vec::new(),
             retained_node: None,
-            cluster_deltas: Vec::new(),
+            cluster_deltas: ClusterReferenceDeltas::new(),
             zero_retirement_ranges: Vec::new(),
             completion_durability: MutationCompletionDurability::JournalCommit,
             released_storage: false,

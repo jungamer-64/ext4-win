@@ -42,7 +42,7 @@ use crate::protection::fscrypt::FscryptKeySet;
 use crate::volume::block_group::ClusterReferenceIndex;
 use crate::volume::block_group::{
     BitmapBitState, ClusterBitmapPosition, InodeBitmapPosition, cluster_bitmap_bit_state,
-    inode_bitmap_bit_state, set_cluster_bitmap_bit, set_inode_bitmap_bit,
+    cluster_coverage, inode_bitmap_bit_state, set_cluster_bitmap_bit, set_inode_bitmap_bit,
 };
 use crate::volume::inode_record::{
     LiveInodeRecord, RawInodeRecord, RecoverableOrphanInode, StagedInodeRecord,
@@ -280,14 +280,16 @@ pub(in crate::volume) fn resolve_delta_postconditions(
             replace_range(tree, range, replacement)?;
         }
     }
-    let data_clusters = mutation.cluster_deltas.len();
-    for index in 0..data_clusters {
-        let cluster = mutation
+    // Reconciliation changes bitmaps and group counters only, so these intervals stay in place.
+    for index in 0..mutation.cluster_deltas.runs().len() {
+        let run = *mutation
             .cluster_deltas
+            .runs()
             .get(index)
-            .ok_or(Error::ClusterReferenceConflict)?
-            .cluster;
-        mutation.reconcile_replay_cluster(cluster)?;
+            .ok_or(Error::ClusterReferenceConflict)?;
+        for cluster in run.start.get()..run.end.get() {
+            mutation.reconcile_replay_cluster(ClusterAddress::new(cluster))?;
+        }
     }
     let mut census = Vec::new();
     for record in program.records() {
@@ -940,35 +942,22 @@ impl MetadataMutation<'_, '_> {
     /// # Errors
     /// Rejects invalid physical bounds, reference underflow, overflow or allocation failure.
     fn replay_reference_delta(&mut self, extent: Extent, sign: i32) -> Result<()> {
-        let mut first = extent.physical_start().get();
+        let first = extent.physical_start();
         let end = first
+            .get()
             .checked_add(extent.len().as_u64())
             .ok_or(Error::InvalidExtentTree)?;
         if end > self.volume.superblock.block_count().as_u64() {
             return Err(Error::InvalidExtentTree);
         }
-        while first < end {
-            let cluster = self
-                .volume
-                .superblock
-                .cluster_of_block(BlockAddress::new(first))?;
-            let cluster_end = self
-                .volume
-                .superblock
-                .first_block_of_cluster(cluster)?
-                .get()
-                .checked_add(u64::from(
-                    self.volume.superblock.blocks_in_cluster(cluster)?,
-                ))
-                .ok_or(Error::ArithmeticOverflow)?;
-            let last = end.min(cluster_end);
-            let count = i32::try_from(last.checked_sub(first).ok_or(Error::InvalidExtentTree)?)
-                .map_err(|_| Error::ArithmeticOverflow)?;
-            self.record_cluster_reference_delta(
-                cluster,
-                count.checked_mul(sign).ok_or(Error::ArithmeticOverflow)?,
+        for coverage in cluster_coverage(&self.volume.superblock, first..BlockAddress::new(end))? {
+            let blocks = i32::try_from(coverage.blocks).map_err(|_| Error::ArithmeticOverflow)?;
+            self.cluster_deltas.record(
+                self.volume.committed_clusters()?,
+                coverage.start,
+                coverage.end,
+                blocks.checked_mul(sign).ok_or(Error::ArithmeticOverflow)?,
             )?;
-            first = last;
         }
         Ok(())
     }

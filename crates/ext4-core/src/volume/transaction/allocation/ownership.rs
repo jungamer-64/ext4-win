@@ -13,27 +13,14 @@ impl MetadataMutation<'_, '_> {
         cluster: ClusterAddress,
         delta: i32,
     ) -> Result<()> {
-        let updated = self
-            .staged_cluster_reference_count(cluster)?
-            .checked_add(delta)
-            .ok_or(Error::ArithmeticOverflow)?;
-        if updated < 0 {
-            return Err(Error::ClusterReferenceConflict);
-        }
-        if let Some(entry) = self
-            .cluster_deltas
-            .iter_mut()
-            .find(|entry| entry.cluster == cluster)
-        {
-            entry.delta = entry
-                .delta
-                .checked_add(delta)
-                .ok_or(Error::ArithmeticOverflow)?;
-        } else {
-            self.cluster_deltas
-                .try_push(ClusterReferenceDelta { cluster, delta })?;
-        }
-        Ok(())
+        let end = ClusterAddress::new(
+            cluster
+                .get()
+                .checked_add(1)
+                .ok_or(Error::ArithmeticOverflow)?,
+        );
+        self.cluster_deltas
+            .record(self.volume.committed_clusters()?, cluster, end, delta)
     }
 
     /// Returns mounted plus staged references for one cluster.
@@ -45,18 +32,12 @@ impl MetadataMutation<'_, '_> {
         &self,
         cluster: ClusterAddress,
     ) -> Result<i32> {
-        let mut count = i32::try_from(self.volume.committed_clusters()?.count(cluster))
-            .map_err(|_| Error::ArithmeticOverflow)?;
-        for delta in self
-            .cluster_deltas
-            .iter()
-            .filter(|delta| delta.cluster == cluster)
-        {
-            count = count
-                .checked_add(delta.delta)
-                .ok_or(Error::ArithmeticOverflow)?;
-        }
-        Ok(count)
+        let committed = self.volume.committed_clusters()?.count(cluster);
+        let staged = self.cluster_deltas.delta(cluster);
+        i32::try_from(committed)
+            .map_err(|_| Error::ArithmeticOverflow)?
+            .checked_add(staged)
+            .ok_or(Error::ArithmeticOverflow)
     }
 
     /// Releases a block-owned cluster reference and frees the cluster if no references remain.

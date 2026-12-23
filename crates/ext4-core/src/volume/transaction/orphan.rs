@@ -153,7 +153,8 @@ pub(in crate::volume) fn prepare_orphan_batch(
     // Reclaiming the inode alone changes its bitmap and counters, not cluster ownership.
     // Check after attribute and quota work, which can also change cluster references.
     let (clusters, mut next_superblock) = if mutation.cluster_deltas.is_empty() {
-        mutation.volume.committed_clusters()?.validate_deltas(&[])?;
+        // The published index stays authoritative, but a volume without one cannot be reclaimed.
+        mutation.volume.committed_clusters()?;
         (
             OrphanClusterCompletion::Unchanged,
             mutation.committed_superblock()?,
