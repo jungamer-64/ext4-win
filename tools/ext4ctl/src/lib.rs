@@ -1,5 +1,6 @@
 //! Process boundaries shared by the independent ext4 file commands.
 pub mod ownership;
+pub mod xattr;
 use std::{io, path::Path, process::ExitCode};
 
 /// Validates all argument encodings before the first file can change.
