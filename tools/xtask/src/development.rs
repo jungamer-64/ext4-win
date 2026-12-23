@@ -17,6 +17,8 @@ use std::{
 /// Input limits belong to the same source compiled into the fuzz harness.
 #[path = "../../../fuzz/limits.rs"]
 mod fuzz_limits;
+#[path = "../../../fuzz/journal_seed.rs"]
+mod journal_seed;
 
 /// Fetches locked source inputs and runs formatting, checking, tests, Clippy, and rustdoc over
 /// every default workspace member without compiling the WDK crate. Source-notice verification
@@ -496,10 +498,8 @@ fn prepare_fuzz_corpus(root: &Path, target: &str, destination: &Path) -> TaskRes
                 .and_then(|length| length.checked_add(4))
                 .ok_or_else(|| io::Error::other("fuzz seed length overflow"))?;
             require_fuzz_seed_length(length)?;
-            let mut seed = fs::File::create_new(destination.join("external-journal-image"))?;
-            seed.write_all(&u32::try_from(filesystem.len())?.to_le_bytes())?;
-            seed.write_all(&filesystem)?;
-            seed.write_all(&journal)?;
+            let seed = fs::File::create_new(destination.join("external-journal-image"))?;
+            journal_seed::write_pair(seed, &filesystem, &journal)?;
         }
         _ => {
             return Err(

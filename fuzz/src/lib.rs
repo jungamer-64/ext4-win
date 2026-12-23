@@ -43,6 +43,27 @@ pub enum MountOutcome {
     StepBudgetExhausted,
 }
 
+#[cfg(test)]
+#[path = "../journal_seed.rs"]
+mod journal_seed;
+
+/// Invalid splits are discarded before either device image is copied.
+fn journal_pair(input: &[u8]) -> Option<(&[u8], &[u8])> {
+    if input.len() > MAX_INPUT_BYTES {
+        return None;
+    }
+    let (header, payload) = input.split_first_chunk::<4>()?;
+    let length = usize::try_from(u32::from_le_bytes(*header)).ok()?;
+    payload.split_at_checked(length)
+}
+
+/// Exercises the on-disk pair encoded in one external-journal corpus entry.
+pub fn assert_journal_recovery(input: &[u8]) {
+    if let Some((filesystem, journal)) = journal_pair(input) {
+        assert_deterministic_mount(filesystem, Some(journal));
+    }
+}
+
 /// Runs both media-access modes twice and checks deterministic, bounded recovery.
 pub fn assert_deterministic_mount(filesystem: &[u8], external_journal: Option<&[u8]>) {
     if filesystem.len() > MAX_INPUT_BYTES
@@ -367,17 +388,24 @@ mod tests {
     }
 
     #[test]
+    fn journal_split_rejects_truncated_header_and_payload() {
+        assert!(journal_pair(&[1, 0, 0]).is_none());
+        assert!(journal_pair(&[2, 0, 0, 0, 3]).is_none());
+    }
+
+    #[test]
     fn independent_seed_reaches_external_recovery() -> Result<(), Box<dyn std::error::Error>> {
         let fixtures =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../tools/xtask/fixtures/journal");
         let filesystem = fs::read(fixtures.join("external-4k-v3-64.filesystem.img"))?;
         let journal = fs::read(fixtures.join("external-4k-v3-64.journal.img"))?;
-        assert!(filesystem.len() + journal.len() + 4 <= MAX_INPUT_BYTES);
+        let mut seed = Vec::new();
+        journal_seed::write_pair(&mut seed, &filesystem, &journal)?;
+        let (disk, log) = journal_pair(&seed).ok_or("generated journal seed was discarded")?;
+        assert_eq!(disk, filesystem);
+        assert_eq!(log, journal);
         for access in MOUNT_ACCESS_MODES {
-            assert_eq!(
-                run_mount(&filesystem, Some(&journal), access),
-                MountOutcome::Mounted
-            );
+            assert_eq!(run_mount(disk, Some(log), access), MountOutcome::Mounted);
             assert_eq!(
                 run_mount(&filesystem, None, access),
                 MountOutcome::ExternalJournalUnavailable
