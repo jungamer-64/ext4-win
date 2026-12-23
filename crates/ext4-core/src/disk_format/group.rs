@@ -4,6 +4,7 @@
 //! per-group allocation state. This module keeps raw descriptor layout details
 //! here so volume transactions can work with typed block addresses and counts.
 
+use alloc::borrow::Cow;
 use alloc::vec::Vec;
 
 use crate::disk::block::{BlockAddress, BlockSize, ByteOffset};
@@ -125,16 +126,14 @@ impl BlockGroupDescriptor {
     /// Uninitialized bitmaps must instead be derived from filesystem geometry.
     /// # Errors
     /// Returns I/O, allocation, invalid initialization, or checksum failures.
-    pub(crate) fn read_bitmap(
+    pub(crate) fn read_bitmap<'read>(
         &self,
-        reader: &mut OperationDevice<'_>,
+        reader: &'read mut OperationDevice<'_>,
         superblock: &Superblock,
         kind: AllocationBitmapKind,
-    ) -> Result<Vec<u8>> {
-        self.read_bitmap_with(superblock, kind, |block, length| {
-            let mut bytes = memory::repeated_vec(0_u8, length)?;
-            reader.read_metadata_exact_at(superblock.block_size().offset_of(block)?, &mut bytes)?;
-            Ok(bytes)
+    ) -> Result<Cow<'read, [u8]>> {
+        self.read_bitmap_with(superblock, kind, |block, _| {
+            reader.read_metadata_block(block, superblock.block_size())
         })
     }
 
