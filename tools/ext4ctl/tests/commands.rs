@@ -55,6 +55,16 @@ fn file_commands_validate_before_submission() -> std::io::Result<()> {
             ["-Q", "absent"],
             "unknown option",
         ),
+        (
+            env!("CARGO_BIN_EXE_chown"),
+            ["+1001:", "absent"],
+            "login group requires --passwd",
+        ),
+        (
+            env!("CARGO_BIN_EXE_chgrp"),
+            ["1:2", "absent"],
+            "expected a group",
+        ),
     ] {
         let help = Command::new(program).arg("--help").output()?;
         assert!(help.status.success());

@@ -1,4 +1,5 @@
 //! Process boundaries shared by the independent ext4 file commands.
+pub mod ownership;
 use std::{io, path::Path, process::ExitCode};
 
 /// Validates all argument encodings before the first file can change.
@@ -101,6 +102,8 @@ pub enum Selection {
     Named,
     /// Apply to a whole hierarchy, skipping links discovered within it.
     Tree,
+    /// Visit links by their own identity without descending into their targets.
+    PhysicalTree,
     /// List directory contents, optionally descending through real directories.
     Contents {
         /// Include dot-prefixed names.

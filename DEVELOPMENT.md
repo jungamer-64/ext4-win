@@ -465,3 +465,11 @@ On a bugcheck or guest hang, collect debugger output and, while the debugger
 can read guest memory, a [small kernel dump](https://learn.microsoft.com/en-us/windows-hardware/drivers/debuggercmds/-dump--create-dump-file-)
 with `.dump /m` into the session's host directory. These files remain on the
 host even if the guest runner stops communicating.
+
+Use `chown.exe OWNER[:GROUP] FILE...` or `chgrp.exe GROUP FILE...` with
+`WRITE_OWNER`. A numeric ID is local to ext4. Windows names resolve to SIDs
+that the mounted driver interprets using the target volume's active mapping.
+Use `--passwd FILE` and `--group FILE` to select Linux name databases for
+each component. An unknown name in a selected file fails without falling
+back to Windows. A trailing colon selects the primary GID from `--passwd`.
+None of these lookups changes the caller's access token.
