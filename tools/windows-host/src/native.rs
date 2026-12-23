@@ -2932,6 +2932,9 @@ pub use reparse::verify_reparse_point_lifecycle;
 
 mod trim;
 pub use trim::{TrimError, TrimSubmission, trim_volume};
+/// Local calendar conversion.
+mod clock;
+pub use clock::{LocalTime, local_time};
 /// Mounted filesystem selection shared by volume administration.
 mod volume;
 pub use volume::VolumeTarget;

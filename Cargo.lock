@@ -346,6 +346,7 @@ dependencies = [
 name = "ext4ctl"
 version = "0.1.0"
 dependencies = [
+ "ext4-checksum",
  "ext4-control",
  "ext4-core",
  "ext4-security",

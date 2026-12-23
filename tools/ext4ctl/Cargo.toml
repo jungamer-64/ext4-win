@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 ext4-control = { path = "../../crates/ext4-control" }
 ext4-security = { path = "../../crates/ext4-security" }
+ext4-checksum = { path = "../../crates/ext4-checksum" }
 ext4-core = { path = "../../crates/ext4-core" }
 windows-host = { path = "../windows-host" }
 
