@@ -48,6 +48,7 @@ pub use disk_format::superblock::{
 };
 pub use disk_format::xattr::{XattrName, XattrNamespace, XattrSet, XattrValue};
 pub use error::{Error, Result};
+pub use order::heap_sort_by;
 pub use protection::crypto::CryptographicOperation;
 pub use protection::fscrypt::{
     FscryptFileNonce, FscryptKeyIdentifier, FscryptKeyPresence, FscryptKeySet, FscryptMasterKey,

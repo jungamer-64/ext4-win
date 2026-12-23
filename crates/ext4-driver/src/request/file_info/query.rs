@@ -239,8 +239,9 @@ pub(super) fn query_file_information(
                 if !matches!(live, ext4_core::ChildLookup::Found(child) if *child.node() == node) {
                     return Err(DriverError::ObjectNameNotFound);
                 }
-                let alias = crate::short_name::visible_alias(read, parent, &name, node)?
-                    .ok_or(DriverError::ObjectNameNotFound)?;
+                let alias =
+                    crate::short_name::visible_alias(read, parent, &name, node, volume.names())?
+                        .ok_or(DriverError::ObjectNameNotFound)?;
                 let mut storage = [0_u16; 12];
                 let units = directory::short_name_units(alias, &mut storage)?;
                 return request.with_active(|active| {

@@ -418,7 +418,7 @@ impl MutationRequestOperation {
                 let directory = mutation.directory(*directory)?;
                 mutation.set_directory_casefold(directory, *state)?;
                 Ok(DriverResolveDisposition::Mutation(
-                    PendingDriverPublication::new(PendingDriverEffect::Normal(
+                    PendingDriverPublication::new(PendingDriverEffect::Reinterpreted(
                         IrpCompletion::EMPTY,
                     )),
                 ))
@@ -443,7 +443,7 @@ impl MutationRequestOperation {
                 )?;
                 let completion = crate::request::reparse::set_reparse_point(request, mutation)?;
                 Ok(DriverResolveDisposition::Mutation(
-                    PendingDriverPublication::new(PendingDriverEffect::Normal(completion)),
+                    PendingDriverPublication::new(PendingDriverEffect::Reinterpreted(completion)),
                 ))
             }
             PreparedMutationRequest::DeleteReparsePoint => {
@@ -454,7 +454,7 @@ impl MutationRequestOperation {
                 )?;
                 let completion = crate::request::reparse::delete_reparse_point(request, mutation)?;
                 Ok(DriverResolveDisposition::Mutation(
-                    PendingDriverPublication::new(PendingDriverEffect::Normal(completion)),
+                    PendingDriverPublication::new(PendingDriverEffect::Reinterpreted(completion)),
                 ))
             }
             PreparedMutationRequest::Frozen {

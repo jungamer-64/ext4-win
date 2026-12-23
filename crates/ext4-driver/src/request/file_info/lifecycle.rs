@@ -67,12 +67,19 @@ pub(crate) struct PreparedCleanupPublication {
     fcb: NonNull<FileControlBlock>,
     /// Each claimed link has one post-commit outcome.
     links: DriverVec<CleanupLinkPublication>,
+    /// Name removals of the same links, consumed by the epoch swap before the outcomes.
+    names: DriverVec<LinkChange>,
     /// Only the final remaining inode link can wait for active file-id handles.
     deferred: Option<NonNull<FileDeleteTarget>>,
     /// An allocation release in the same commit clears the stream's reservation obligation.
     allocation_released: bool,
 }
 impl PreparedCleanupPublication {
+    /// Names that this cleanup's commit removes.
+    pub(crate) fn link_changes(&self) -> &[LinkChange] {
+        self.names.as_slice()
+    }
+
     /// Publishes the atomic namespace result and every prepared notification without allocation.
     pub(crate) fn publish(self, operations: &mut MountedVolumeAccess<'_>) -> IrpCompletion {
         if self.allocation_released {
@@ -392,12 +399,13 @@ pub(crate) fn stage_cleanup_deletion(
     }
     let allocation_released = stage_stream_allocation_release(plan.fcb, mutation)?;
     let identity = operations.identity_snapshot()?;
-    let mut links = DriverVec::try_with_capacity(
-        plan.additional
-            .len()
-            .checked_add(1)
-            .ok_or(DriverError::InsufficientResources)?,
-    )?;
+    let capacity = plan
+        .additional
+        .len()
+        .checked_add(1)
+        .ok_or(DriverError::InsufficientResources)?;
+    let mut links = DriverVec::try_with_capacity(capacity)?;
+    let mut names = DriverVec::try_with_capacity(capacity)?;
     let mut deferred = None;
     for target_pointer in plan.targets() {
         let target = unsafe {
@@ -434,7 +442,19 @@ pub(crate) fn stage_cleanup_deletion(
             plan.node,
             DirectoryChangeAction::Removed,
         )?
-        .with_tunnel(mutation, target.parent(), target.name(), plan.node)?;
+        .with_tunnel(
+            mutation,
+            target.parent(),
+            target.name(),
+            plan.node,
+            operations.names(),
+        )?;
+        names.try_push(crate::short_name::removed_link(
+            mutation,
+            target.parent(),
+            target.name(),
+            plan.node,
+        )?)?;
         if has_stored_linkset {
             crate::short_name::forget(mutation, target.parent(), target.name(), plan.node)?;
         }
@@ -461,6 +481,7 @@ pub(crate) fn stage_cleanup_deletion(
     Ok(Some(PreparedCleanupPublication {
         fcb: plan.fcb,
         links,
+        names,
         deferred,
         allocation_released,
     }))
@@ -491,7 +512,20 @@ fn stage_retained_link_cleanup(
         plan.node,
         DirectoryChangeAction::Removed,
     )?
-    .with_tunnel(mutation, target.parent(), target.name(), plan.node)?;
+    .with_tunnel(
+        mutation,
+        target.parent(),
+        target.name(),
+        plan.node,
+        operations.names(),
+    )?;
+    let mut names = DriverVec::try_with_capacity(1)?;
+    names.try_push(crate::short_name::removed_link(
+        mutation,
+        target.parent(),
+        target.name(),
+        plan.node,
+    )?)?;
     let mut links = DriverVec::try_with_capacity(1)?;
     links
         .push_reserved_owned(CleanupLinkPublication {
@@ -521,6 +555,7 @@ fn stage_retained_link_cleanup(
     Ok(PreparedCleanupPublication {
         fcb: plan.fcb,
         links,
+        names,
         deferred: None,
         allocation_released: false,
     })

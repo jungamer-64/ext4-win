@@ -14,7 +14,7 @@ use crate::{
         name_expression::NameCase,
         status::{DriverError, DriverResult},
     },
-    namespace::WindowsName,
+    namespace::{LinkChange, WindowsName},
     request::{ea::CreateEa, paging_file, security::CreateSecurityDescriptor},
     state::{
         ChildCreationTarget, DirectoryChange, DirectoryChangeAction, FileControlBlock,
@@ -187,11 +187,7 @@ impl<'a> AuthorizedChildCreation<'a> {
             },
         )?;
         let stored = crate::short_name::store(mutation, parent, &name, node, alias)?;
-        let addition = if parent_metadata.is_encrypted() {
-            None
-        } else {
-            crate::namespace::Addition::staged(parent, &name, stored)
-        };
+        let link = LinkChange::added(parent, &name, stored);
         if let NodeId::Directory(directory) = node {
             let folder = crate::metadata::KnownFolder::load(mutation, NodeId::Directory(parent))?;
             if folder.raw() != 0 {
@@ -234,7 +230,7 @@ impl<'a> AuthorizedChildCreation<'a> {
             policy,
             location: OpenedLocation::DirectoryEntry { parent, name },
             pending_deletion,
-            addition,
+            link,
             notification,
         })
     }
@@ -343,7 +339,7 @@ pub(crate) struct PendingCreatePublication {
     /// Optional delete-on-close publication.
     pending_deletion: Option<PendingFileDeletion>,
     /// Names actually staged in this creation, pending durable publication.
-    pub(crate) addition: Option<crate::namespace::Addition>,
+    link: LinkChange,
     /// Preallocated directory notification payload.
     notification: DirectoryChange,
 }
@@ -370,7 +366,7 @@ impl PendingCreatePublication {
             policy,
             location,
             pending_deletion,
-            addition,
+            link,
             notification,
         } = self;
         let admission = creation.open_file_control_block(
@@ -410,7 +406,7 @@ impl PendingCreatePublication {
                 policy.oplock_policy(),
                 admission.open_count(),
             ),
-            addition,
+            link,
             notification: Some(notification),
         })
     }
@@ -428,7 +424,7 @@ pub(crate) struct PreparedCreatePublication {
     /// Atomic create reservation state retained through commit durability.
     oplock: NewCreateOplockState,
     /// Names actually staged in this creation, pending durable publication.
-    pub(crate) addition: Option<crate::namespace::Addition>,
+    pub(crate) link: LinkChange,
     /// Preallocated directory notification payload.
     notification: Option<DirectoryChange>,
 }

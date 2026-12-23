@@ -204,12 +204,16 @@ pub(crate) enum SetFilePublication {
     ReserveAllocation,
     /// Handle-local automatic timestamp policy paired with committed basic metadata.
     Timestamps(HandleTimestampPolicy),
+    /// The opened link before and after its alias change.
+    ShortName([LinkChange; 2]),
     /// Ordered namespace notifications for a committed hard-link mutation.
     HardLink {
         /// Old stream and name, pinned until the namespace update publishes.
         displaced: Option<crate::state::PreparedFileReplacement>,
         /// Existing destination identity retained through a case-preserving replacement.
         location: Option<PreparedLinkRename>,
+        /// Names replaced and added by this link.
+        names: DriverVec<LinkChange>,
         /// Ordered namespace notifications allocated before commit.
         notifications: alloc::boxed::Box<HardLinkDirectoryChanges>,
     },
@@ -219,6 +223,8 @@ pub(crate) enum SetFilePublication {
         displaced: Option<crate::state::PreparedFileReplacement>,
         /// Exact shared-link update prepared before the first write.
         location: PreparedLinkRename,
+        /// Names removed, replaced and added by this move.
+        names: DriverVec<LinkChange>,
         /// Fully allocated notification sequence.
         notifications: alloc::boxed::Box<RenameDirectoryNameChanges>,
     },
@@ -332,6 +338,15 @@ impl PendingDispositionDeletion {
 }
 
 impl SetFilePublication {
+    /// Names and aliases that this commit removes or adds.
+    pub(crate) fn link_changes(&self) -> &[LinkChange] {
+        match self {
+            Self::None | Self::ReserveAllocation | Self::Timestamps(_) => &[],
+            Self::ShortName(names) => names,
+            Self::HardLink { names, .. } | Self::Rename { names, .. } => names.as_slice(),
+        }
+    }
+
     /// Publishes prepared driver state while borrowing the still-owned originating request.
     /// Timestamp state carries only the policy; its CCB is borrowed from this request at publication.
     pub(crate) fn publish(
@@ -340,13 +355,14 @@ impl SetFilePublication {
         operations: &MountedVolumeAccess<'_>,
     ) {
         match self {
-            Self::None => {}
+            Self::None | Self::ShortName(_) => {}
             Self::ReserveAllocation => publish_allocation_reservation(&mut request),
             Self::Timestamps(policy) => publish_timestamp_policy(&mut request, policy),
             Self::HardLink {
                 location,
                 notifications,
                 displaced,
+                names: _,
             } => {
                 if let Some(old) = displaced {
                     old.publish();
@@ -360,6 +376,7 @@ impl SetFilePublication {
                 location,
                 notifications,
                 displaced,
+                names: _,
             } => {
                 if let Some(old) = displaced {
                     old.publish();
@@ -824,8 +841,8 @@ fn apply_set_file_plan(
             node,
             alias,
         } => {
-            crate::short_name::assign(mutation, parent, &name, node, alias)?;
-            SetFileResolution::Mutation(SetFilePublication::None)
+            let names = crate::short_name::assign(mutation, parent, &name, node, alias)?;
+            SetFileResolution::Mutation(SetFilePublication::ShortName(names))
         }
         OrdinarySetFilePlan::KnownFolder { directory, folder } => {
             folder.store(mutation, directory)?;
@@ -1659,6 +1676,29 @@ enum PreparedNamespaceDestination {
 }
 
 impl PreparedNamespaceDestination {
+    /// Describes the committed entry that this destination takes over.
+    /// # Errors
+    /// Returns failures reading the parent or the replaced inode's xattrs.
+    fn removed_link(
+        &self,
+        read: &mut impl CommittedReadPass,
+        parent: DirectoryNodeId,
+        source: NodeId,
+    ) -> DriverResult<Option<LinkChange>> {
+        let Self::Replace {
+            existing_name,
+            replaced,
+        } = self
+        else {
+            return Ok(None);
+        };
+        let node = match replaced {
+            ReplacedInode::Source => source,
+            ReplacedInode::Other(node, _) => NodeId::from(*node),
+        };
+        crate::short_name::removed_link(read, parent, existing_name, node).map(Some)
+    }
+
     /// Parent-directory effect required by this exact destination state.
     const fn oplock_effect(&self) -> NamespaceParentOplockEffect {
         match self {
@@ -1943,6 +1983,13 @@ impl PreparedHardLinkMutation {
             None,
             operations.names(),
         )?;
+        let mut names = DriverVec::try_with_capacity(2)?;
+        if let Some(replaced) =
+            self.destination
+                .removed_link(mutation, self.target_parent, self.source_node)?
+        {
+            names.try_push(replaced)?;
+        }
         let source = mutation.hard_link_source(self.source)?;
         let target_parent = mutation.directory(self.target_parent)?;
         if let Some(overlay) = self.archive_overlay {
@@ -1953,15 +2000,21 @@ impl PreparedHardLinkMutation {
             self.destination
                 .bind(mutation, operations, self.target_parent)?;
         mutation.create_hard_link(source, target_parent, &self.target_name, destination)?;
-        crate::short_name::store(
+        let stored = crate::short_name::store(
             mutation,
             self.target_parent,
             &self.target_name,
             self.source_node,
             alias,
         )?;
+        names.try_push(LinkChange::added(
+            self.target_parent,
+            &self.target_name,
+            stored,
+        ))?;
         Ok(SetFilePublication::HardLink {
             location: self.location,
+            names,
             notifications: crate::memory::boxed_try_with(|| Ok(self.changes))?,
             displaced,
         })
@@ -2085,7 +2138,13 @@ fn prepare_hard_link_destination(
     let changes = if &existing_name == target_name {
         HardLinkDirectoryChanges {
             first: DirectoryChange::hard_link_replaced(read, mapping, target_parent, target_name)?
-                .with_tunnel(read, target_parent, &existing_name, target_node)?,
+                .with_tunnel(
+                    read,
+                    target_parent,
+                    &existing_name,
+                    target_node,
+                    operations.names(),
+                )?,
             second: None,
         }
     } else {
@@ -2098,7 +2157,13 @@ fn prepare_hard_link_destination(
                 target_node,
                 DirectoryChangeAction::Removed,
             )?
-            .with_tunnel(read, target_parent, &existing_name, target_node)?,
+            .with_tunnel(
+                read,
+                target_parent,
+                &existing_name,
+                target_node,
+                operations.names(),
+            )?,
             second: Some(DirectoryChange::new(
                 read,
                 mapping,
@@ -2417,6 +2482,7 @@ impl PreparedRenameMutation {
                                 target_parent,
                                 &existing_name,
                                 source_node,
+                                operations.names(),
                             )?,
                         )
                     } else {
@@ -2477,7 +2543,13 @@ impl PreparedRenameMutation {
                     target_node,
                     DirectoryChangeAction::Removed,
                 )?
-                .with_tunnel(read, target_parent, &existing_name, target_node)?;
+                .with_tunnel(
+                    read,
+                    target_parent,
+                    &existing_name,
+                    target_node,
+                    operations.names(),
+                )?;
                 (
                     RenameNamespaceAction::Move(PreparedNamespaceDestination::Replace {
                         existing_name,
@@ -2501,7 +2573,13 @@ impl PreparedRenameMutation {
                     DirectoryChangeAction::RenamedOldName
                 },
             )?
-            .with_tunnel(read, source_parent, &source_name, source_node)?,
+            .with_tunnel(
+                read,
+                source_parent,
+                &source_name,
+                source_node,
+                operations.names(),
+            )?,
             new_source_name: match &destination {
                 RenameNamespaceAction::Coalesce { existing_name }
                     if existing_name == &target_name =>
@@ -2597,6 +2675,29 @@ impl PreparedRenameMutation {
             tunneled.as_ref().and_then(|cached| cached.alias),
             operations.names(),
         )?;
+        let mut names = DriverVec::try_with_capacity(3)?;
+        names.try_push(crate::short_name::removed_link(
+            mutation,
+            source_parent,
+            &source_name,
+            source_node,
+        )?)?;
+        let taken_over = match &destination {
+            RenameNamespaceAction::Move(destination) => {
+                destination.removed_link(mutation, target_parent, source_node)?
+            }
+            RenameNamespaceAction::Coalesce { existing_name } => {
+                Some(crate::short_name::removed_link(
+                    mutation,
+                    target_parent,
+                    existing_name,
+                    source_node,
+                )?)
+            }
+        };
+        if let Some(link) = taken_over {
+            names.try_push(link)?;
+        }
         crate::short_name::forget(mutation, source_parent, &source_name, source_node)?;
         let source_parent = mutation.directory(source_parent)?;
         let target_parent = mutation.directory(target_parent)?;
@@ -2638,7 +2739,9 @@ impl PreparedRenameMutation {
                 }
             }
         };
-        crate::short_name::store(mutation, target_parent_id, &target_name, source_node, alias)?;
+        let stored =
+            crate::short_name::store(mutation, target_parent_id, &target_name, source_node, alias)?;
+        names.try_push(LinkChange::added(target_parent_id, &target_name, stored))?;
         if let Some(tunneled) = tunneled {
             let times = mutation.staged_node_metadata(source_node)?.times();
             let selected = mutation.node(source_node)?;
@@ -2654,6 +2757,7 @@ impl PreparedRenameMutation {
         }
         Ok(SetFilePublication::Rename {
             displaced,
+            names,
             location: request_location_publication(request, file_object, location)?,
             notifications: crate::memory::boxed_try_with(|| Ok(notifications))?,
         })

@@ -64,6 +64,7 @@ impl TunnelRemoval {
         parent: ext4_core::DirectoryNodeId,
         name: &ext4_core::Ext4Name,
         node: ext4_core::NodeId,
+        names: &crate::namespace::NameIndex,
     ) -> DriverResult<Option<Self>> {
         if matches!(node, ext4_core::NodeId::Directory(_)) {
             return Ok(None);
@@ -76,7 +77,7 @@ impl TunnelRemoval {
         Ok(Some(Self::Name {
             directory: directory_key(parent_metadata),
             name: WindowsName::from_ext4(name)?,
-            alias: crate::short_name::visible_alias(read, parent, name, node)?,
+            alias: crate::short_name::visible_alias(read, parent, name, node, names)?,
             created: super::time::windows_timestamp(times.created().unwrap_or(times.changed())),
         }))
     }

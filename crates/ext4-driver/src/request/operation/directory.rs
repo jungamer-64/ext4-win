@@ -51,6 +51,8 @@ struct DirectoryRequestOperation {
     devices: MountedStorageRoute,
     /// Encryption objects persist across all read suspensions.
     crypto: CngOperation,
+    /// Shadowing names shared by every record of this request.
+    visible: crate::short_name::VisibleDosNames,
     /// Identifies which consumer owns the next event.
     phase: DirectoryPhase,
 }
@@ -101,6 +103,7 @@ pub(crate) fn query_directory(
             owned,
             crypto,
             devices,
+            visible: crate::short_name::VisibleDosNames::new(),
             phase,
         }
     }) {
@@ -121,6 +124,7 @@ impl DirectoryRequestOperation {
     /// Returns a captured directory-query or handle validation failure before traversal resumes.
     fn restart(&mut self, access: &mut MountedVolumeAccess<'_>) -> DriverResult<()> {
         self.phase = start_phase(&mut self.owned, access)?;
+        self.visible = crate::short_name::VisibleDosNames::new();
         Ok(())
     }
     /// Drops unpublished packing progress and completes the owned request with its error.
@@ -334,6 +338,7 @@ impl MountedVolumeOperation for DirectoryRequestOperation {
                                     record.entry().name(),
                                     &xattrs,
                                     access.names(),
+                                    &mut self.visible,
                                 );
                                 if let Err(DriverError::Core(error)) = alias {
                                     return Err(error);

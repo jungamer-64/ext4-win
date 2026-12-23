@@ -13,15 +13,68 @@ use ext4_core::{
     DirectoryScanCursor, Ext4Name, NodeId,
 };
 
-/// Only a committed creation can extend a complete sibling set without another walk.
+/// One link as sibling comparison sees it, without retaining a kernel string.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Addition {
-    /// Directory whose unencrypted link is inserted.
-    parent: DirectoryNodeId,
-    /// Folded name membership without retaining a kernel string.
+pub(crate) struct Link {
+    /// Folded visible spelling.
     name: NameKey,
-    /// Alias that fit the final xattr layout.
+    /// Alias stored for this exact link.
     alias: Option<ShortName>,
+}
+
+impl Link {
+    /// Returns nothing for a spelling Windows cannot represent.
+    pub(crate) fn project(name: &Ext4Name, alias: Option<ShortName>) -> Option<Self> {
+        Some(Self {
+            name: NameKey::from_link(name)?,
+            alias,
+        })
+    }
+}
+
+/// Direction of one link change.
+#[derive(Clone, Copy, Debug)]
+enum LinkEdge {
+    /// The link now exists.
+    Added,
+    /// The link no longer names this node, whose own projections depend on its place.
+    Removed(NodeId),
+}
+
+/// One staged link change, without permission to publish it. A move is a removal followed by
+/// an addition.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LinkChange {
+    /// Directory containing the link.
+    parent: DirectoryNodeId,
+    /// Absent when the link cannot be counted, which leaves the parent unknown.
+    link: Option<Link>,
+    /// Whether the link appears or disappears.
+    edge: LinkEdge,
+}
+
+impl LinkChange {
+    /// Describes a new link with the alias that fit the final xattr layout.
+    pub(crate) fn added(
+        parent: DirectoryNodeId,
+        name: &Ext4Name,
+        alias: Option<ShortName>,
+    ) -> Self {
+        Self {
+            parent,
+            link: Link::project(name, alias),
+            edge: LinkEdge::Added,
+        }
+    }
+
+    /// Describes the committed link that this change removes.
+    pub(crate) const fn removed(parent: DirectoryNodeId, link: Option<Link>, node: NodeId) -> Self {
+        Self {
+            parent,
+            link,
+            edge: LinkEdge::Removed(node),
+        }
+    }
 }
 
 /// Short components require exact membership. A fingerprint hit for a longer name
@@ -66,6 +119,13 @@ pub(crate) fn lookup_child(
     {
         return Ok(exact);
     }
+    let generation = crate::short_name::unencrypted_alias_parent(read, parent)?;
+    // An unfinished walk means the visible names already failed to answer an earlier pass.
+    if let Some(generation) = generation
+        && names.walking(parent)
+    {
+        names.complete(read, parent, generation)?;
+    }
     if names.excludes(parent, lookup.name()) {
         return Ok(ChildLookup::NotFound);
     }
@@ -82,29 +142,18 @@ pub(crate) fn lookup_child(
     if let Some(found) = found {
         return Ok(read.lookup_child(parent, found.name())?);
     }
-    let generation = crate::short_name::unencrypted_alias_parent(read, parent)?;
     let Some(generation) = generation else {
         return Ok(ChildLookup::NotFound);
     };
-    let mut walk = names.begin(parent);
+    names.complete(read, parent, generation)?;
+    if names.excludes(parent, lookup.name()) {
+        return Ok(ChildLookup::NotFound);
+    }
     let mut reader = DirectoryReader::new(parent, DirectoryScanCursor::start());
     let mut key = None;
     while let Some(scanned) = read.next_directory_entry(&mut reader)? {
-        let entry = scanned.entry();
-        let alias = if let DirectoryEntryTarget::Node(node) = entry.target() {
-            crate::short_name::prepared_sibling_alias(
-                &mut key,
-                parent,
-                generation,
-                entry.name(),
-                |key| Ok(read.read_xattr(node, key)?),
-            )?
-        } else {
-            None
-        };
-        if let Some(walk) = &mut walk {
-            walk.record(entry.name(), alias);
-        }
+        let alias =
+            crate::short_name::entry_alias(read, &mut key, parent, generation, scanned.entry())?;
         if let Some(alias) = alias
             && lookup.matches_short_name(alias)?
         {
@@ -113,9 +162,6 @@ pub(crate) fn lookup_child(
             }
             found = Some(scanned.into_entry());
         }
-    }
-    if let Some(walk) = walk {
-        walk.finish();
     }
     match found {
         Some(entry) => Ok(read.lookup_child(parent, entry.name())?),

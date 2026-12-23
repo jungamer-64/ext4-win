@@ -305,6 +305,7 @@ impl DirectoryChange {
         parent: DirectoryNodeId,
         name: &Ext4Name,
         node: NodeId,
+        names: &crate::namespace::NameIndex,
     ) -> DriverResult<Self> {
         let removal = if let NodeId::Directory(directory) = node {
             if self.action == DirectoryChangeAction::Removed {
@@ -315,7 +316,7 @@ impl DirectoryChange {
                 None
             }
         } else {
-            crate::kernel::name_tunnel::TunnelRemoval::prepare(read, parent, name, node)?
+            crate::kernel::name_tunnel::TunnelRemoval::prepare(read, parent, name, node, names)?
         };
         self.tunnel = match removal {
             Some(removal) => Some(memory::boxed_try_with(|| Ok(removal))?),

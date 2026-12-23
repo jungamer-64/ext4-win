@@ -18,6 +18,7 @@
 )]
 
 use super::*;
+use crate::namespace::{LinkChange, NameChange};
 use crate::state::volume_runtime::host_mount_fixture::{Device, binding};
 use alloc::boxed::Box;
 use ext4_core::{
@@ -219,6 +220,7 @@ fn publish(
     durable: DurableMutation,
     slots: EpochPublicationSlots,
     mut streams: PreparedStreamPublication,
+    names: NameChange<'_>,
 ) -> DriverResult<PendingCheckpoint> {
     let (durable_slot, checkpoint_slot) = slots.into_parts();
     let visibility = access
@@ -231,7 +233,7 @@ fn publish(
             durable_slot,
             checkpoint_slot,
             &mut streams,
-            crate::namespace::NameChange::Invalidate,
+            names,
         )?
         .into_parts();
     assert_eq!(projection, StreamProjectionOutcome::Complete);
@@ -246,6 +248,19 @@ fn ordinary<R>(
         &MountedVolumeAccess<'_>,
     ) -> ext4_core::Result<R>,
 ) -> DriverResult<R> {
+    commit_edit(access, disk, edit, |_| NameChange::Invalidate)
+}
+
+/// Commits one ordinary edit and publishes the name effect selected from its output.
+fn commit_edit<R>(
+    access: &mut MountedVolumeAccess<'_>,
+    disk: &mut Device,
+    edit: impl FnMut(
+        &mut MutationResolvePass<'_, '_, '_>,
+        &MountedVolumeAccess<'_>,
+    ) -> ext4_core::Result<R>,
+    names: impl for<'output> FnOnce(&'output R) -> NameChange<'output>,
+) -> DriverResult<R> {
     let (ticket, _activity) = access.admit_mutation()?;
     let (resolved, output) = resolve(access, disk, ticket, edit)?;
     let slots = access.reserve_epoch_publication()?;
@@ -259,7 +274,7 @@ fn ordinary<R>(
         disk,
         access.prepare_mutation_commit(reserved, claim, &streams)?,
     )?;
-    let pending = publish(access, ticket, durable, slots, streams)?;
+    let pending = publish(access, ticket, durable, slots, streams, names(&output))?;
     assert!(!access.flush_ready()?);
     checkpoint(access, disk, pending)?;
     // This provisional activity still owns the session, but has no more media effects.
@@ -577,7 +592,14 @@ fn exact_actor_handoff(
         .ok_or(DriverError::InternalInvariantViolation)?;
     assert_eq!(error, Error::StaleReadContext);
     assert!(access.is_current_epoch(&former));
-    let pending = publish(access, ticket, durable, slots, streams)?;
+    let pending = publish(
+        access,
+        ticket,
+        durable,
+        slots,
+        streams,
+        NameChange::Invalidate,
+    )?;
     assert_eq!(access.acquire_epoch()?.epoch().sequence(), pending.epoch());
     assert!(matches!(
         read(access, disk, |pass, _actor| pass
@@ -658,7 +680,14 @@ fn retain_second_owner(
         .ledger
         .retain_regular_stream(opened.fcb, NodeId::File(file))?;
     let durable = commit(disk, prepared)?;
-    let pending = publish(access, ticket, durable, slots, streams)?;
+    let pending = publish(
+        access,
+        ticket,
+        durable,
+        slots,
+        streams,
+        NameChange::Invalidate,
+    )?;
     checkpoint(access, disk, pending)?;
     drop(opened);
     Ok(deferred)
@@ -847,7 +876,14 @@ fn retained_direct_overwrite_uses_the_windows_archive_profile() -> DriverResult<
                 archive_retention_attribute,
             )?;
             let durable = commit(&mut disk, prepared)?;
-            let checkpoint_work = publish(access, ticket, durable, slots, streams)?;
+            let checkpoint_work = publish(
+                access,
+                ticket,
+                durable,
+                slots,
+                streams,
+                NameChange::Invalidate,
+            )?;
             checkpoint(access, &mut disk, checkpoint_work)?;
             drop(activity);
             let replacement = create(access, &mut disk, &name, &replacement_data)?;
@@ -1197,7 +1233,14 @@ fn claim_retained_host_unlink(
     // The production executor makes the same no-rollback transition as lower effects begin.
     cleanup.preserve_pending_after_uncertain_effect();
     let durable = commit(disk, ready)?;
-    let pending = publish(access, ticket, durable, slots, streams)?;
+    let pending = publish(
+        access,
+        ticket,
+        durable,
+        slots,
+        streams,
+        NameChange::Invalidate,
+    )?;
     let _completion = notification.publish(access);
     assert!(matches!(
         read(access, disk, |pass, _actor| pass
@@ -1659,7 +1702,14 @@ fn unmapped_growth_commits_with_one_reservation_and_publishes_after_durability()
                 access.prepare_mutation_commit(reserved, claim, &streams)?,
             )?;
             assert_eq!(opened.stream().stream_sizes()?.file_size(), 3);
-            let pending = publish(access, ticket, durable, slots, streams)?;
+            let pending = publish(
+                access,
+                ticket,
+                durable,
+                slots,
+                streams,
+                NameChange::Invalidate,
+            )?;
             assert_eq!(opened.stream().stream_sizes()?.file_size(), 6);
             checkpoint(access, &mut disk, pending)?;
             read(access, &mut disk, |pass, _actor| {
@@ -1845,6 +1895,294 @@ fn mounted_lookup_tracks_hard_links_moves_replacement_and_recreation() -> Driver
                     lookup_spelling(access, &mut disk, parent, b"SOURCE", reuse)?,
                     Some(NodeId::File(file))
                 );
+            }
+            Ok(())
+        })
+    })
+}
+
+/// Creates a file as the driver does, with its generated alias and enough xattr payload to
+/// need an external block.
+fn create_aliased(
+    access: &mut MountedVolumeAccess<'_>,
+    disk: &mut Device,
+    parent: DirectoryNodeId,
+    name: &Ext4Name,
+) -> DriverResult<FileNodeId> {
+    commit_edit(
+        access,
+        disk,
+        |pass, actor| {
+            let alias = crate::short_name::prepare(pass, parent, name, None, actor.names())
+                .map_err(core_from_driver)?;
+            let directory = pass.directory(parent)?;
+            let metadata = NewFileMetadata::new(
+                Ext4Owner::new(Ext4Uid::from_u32(1000), Ext4Gid::from_u32(1000)),
+                Ext4Permissions::new(0o644)?,
+            );
+            let file = pass.create_file(directory, name, metadata)?.id();
+            let node = NodeId::File(file);
+            let selected = pass.node(node)?;
+            pass.set_xattr(
+                selected,
+                ext4_core::XattrName::new(ext4_core::XattrNamespace::User, b"payload")?,
+                ext4_core::XattrValue::new(&[0x5a; 400])?,
+            )?;
+            let stored = crate::short_name::store(pass, parent, name, node, alias)
+                .map_err(core_from_driver)?;
+            Ok((file, LinkChange::added(parent, name, stored)))
+        },
+        |(_, link)| NameChange::Links(core::slice::from_ref(link)),
+    )
+    .map(|(file, _)| file)
+}
+
+/// Requires the persistent index to answer exactly like walks that never consult it.
+fn require_indexed_answers(
+    access: &mut MountedVolumeAccess<'_>,
+    disk: &mut Device,
+    parent: DirectoryNodeId,
+    spellings: &[&[u8]],
+) -> DriverResult<()> {
+    for spelling in spellings {
+        assert_eq!(
+            lookup_spelling(access, disk, parent, spelling, true),
+            lookup_spelling(access, disk, parent, spelling, false),
+            "{}",
+            alloc::string::String::from_utf8_lossy(spelling)
+        );
+    }
+    Ok(())
+}
+
+/// Every namespace commit updates the index in place, and the result matches a fresh walk.
+#[test]
+fn committed_link_changes_keep_the_name_index_complete() -> DriverResult<()> {
+    use ext4_core::{HardLinkNodeId, NamespaceDestination};
+    let mut disk = Device::retained_fixture()?;
+    let mut native = wdk_sys::DEVICE_OBJECT {
+        SectorSize: 512,
+        Flags: wdk_sys::DO_DIRECT_IO,
+        ..Default::default()
+    };
+    let mounted = binding(&mut disk, &mut native)?;
+    let parent = DirectoryNodeId::ROOT;
+    let spellings: &[&[u8]] = &[
+        b"LIBFOO-ONE.RMETA",
+        b"LIBFOO-TWO.RMETA",
+        b"LIBFOO-THREE.RMETA",
+        b"RENAMED-LONG-NAME.RMETA",
+        b"libfoo~1.rme",
+        b"libfoo~2.rme",
+        b"libfoo~3.rme",
+        b"rename~1.rme",
+        b"custom~7.rme",
+        b"absent",
+    ];
+    crate::irp::reactor::with_mounted_host_actor(mounted, |actor| {
+        actor.with_access(|access| {
+            let one = Ext4Name::new(b"libfoo-one.rmeta")?;
+            let two = Ext4Name::new(b"libfoo-two.rmeta")?;
+            let three = Ext4Name::new(b"libfoo-three.rmeta")?;
+            let renamed = Ext4Name::new(b"renamed-long-name.rmeta")?;
+            let first = create_aliased(access, &mut disk, parent, &one)?;
+            let second = create_aliased(access, &mut disk, parent, &two)?;
+            let third = create_aliased(access, &mut disk, parent, &three)?;
+            assert!(access.names().siblings(parent).is_some());
+            require_indexed_answers(access, &mut disk, parent, spellings)?;
+
+            // A move over an existing link frees both old aliases for later names.
+            commit_edit(
+                access,
+                &mut disk,
+                |pass, actor| {
+                    let (from, to) = (NodeId::File(first), NodeId::File(second));
+                    let mut edit = || {
+                        let alias =
+                            crate::short_name::prepare(pass, parent, &two, None, actor.names())?;
+                        let source = crate::short_name::removed_link(pass, parent, &one, from)?;
+                        let victim = crate::short_name::removed_link(pass, parent, &two, to)?;
+                        crate::short_name::forget(pass, parent, &one, from)?;
+                        let root = pass.directory(parent)?;
+                        let destination = NamespaceDestination::Replace {
+                            existing_name: &two,
+                        };
+                        pass.rename_child(root, &one, root, &two, destination)?;
+                        let stored = crate::short_name::store(pass, parent, &two, from, alias)?;
+                        assert_eq!(
+                            stored.map(|alias| alias.bytes() == b"LIBFOO~2.RME"),
+                            Some(true),
+                            "the replaced link does not block its own alias"
+                        );
+                        Ok([source, victim, LinkChange::added(parent, &two, stored)])
+                    };
+                    edit().map_err(core_from_driver)
+                },
+                |links| NameChange::Links(links),
+            )?;
+            assert!(access.names().siblings(parent).is_some());
+            require_indexed_answers(access, &mut disk, parent, spellings)?;
+            assert_eq!(
+                lookup_spelling(access, &mut disk, parent, b"libfoo~1.rme", true)?,
+                None
+            );
+
+            // A second link to one inode has an alias of its own.
+            commit_edit(
+                access,
+                &mut disk,
+                |pass, actor| {
+                    let node = NodeId::File(third);
+                    let mut edit = || {
+                        let alias = crate::short_name::prepare(
+                            pass,
+                            parent,
+                            &renamed,
+                            None,
+                            actor.names(),
+                        )?;
+                        let source = pass.hard_link_source(HardLinkNodeId::File(third))?;
+                        let root = pass.directory(parent)?;
+                        pass.create_hard_link(
+                            source,
+                            root,
+                            &renamed,
+                            NamespaceDestination::Vacant,
+                        )?;
+                        let stored = crate::short_name::store(pass, parent, &renamed, node, alias)?;
+                        Ok(LinkChange::added(parent, &renamed, stored))
+                    };
+                    edit().map_err(core_from_driver)
+                },
+                |link| NameChange::Links(core::slice::from_ref(link)),
+            )?;
+            require_indexed_answers(access, &mut disk, parent, spellings)?;
+            let custom = crate::short_name::ShortName::from_utf16(
+                &"CUSTOM~7.RME"
+                    .encode_utf16()
+                    .collect::<alloc::vec::Vec<_>>(),
+            )?;
+            commit_edit(
+                access,
+                &mut disk,
+                |pass, _| {
+                    let node = NodeId::File(third);
+                    crate::short_name::assign(pass, parent, &renamed, node, Some(custom))
+                        .map_err(core_from_driver)
+                },
+                |links| NameChange::Links(links),
+            )?;
+            require_indexed_answers(access, &mut disk, parent, spellings)?;
+            for (name, file) in [(&three, third), (&renamed, third), (&two, first)] {
+                commit_edit(
+                    access,
+                    &mut disk,
+                    |pass, _| {
+                        let node = NodeId::File(file);
+                        let mut edit = || {
+                            let link = crate::short_name::removed_link(pass, parent, name, node)?;
+                            crate::short_name::forget(pass, parent, name, node)?;
+                            let root = pass.directory(parent)?;
+                            pass.unlink_file(root, name)?;
+                            Ok(link)
+                        };
+                        edit().map_err(core_from_driver)
+                    },
+                    |link| NameChange::Links(core::slice::from_ref(link)),
+                )?;
+                require_indexed_answers(access, &mut disk, parent, spellings)?;
+            }
+            assert!(access.names().siblings(parent).is_some());
+            assert_eq!(
+                lookup_spelling(access, &mut disk, parent, b"custom~7.rme", true)?,
+                None
+            );
+            Ok(())
+        })
+    })
+}
+
+/// A cold directory needs many lower reads. Each resumed pass must continue the walk, and a
+/// listing must reach the same alias visibility with one shared set of names.
+#[test]
+fn interrupted_walks_resume_with_complete_counts() -> DriverResult<()> {
+    let mut disk = Device::retained_fixture()?;
+    let parent = DirectoryNodeId::ROOT;
+    let count = 48_u32;
+    let name = |id: u32| Ext4Name::new(alloc::format!("libcargo-{id:04}.rmeta").as_bytes());
+    let shadow = Ext4Name::new(b"libcar~7.rme")?;
+    let mut native = wdk_sys::DEVICE_OBJECT {
+        SectorSize: 512,
+        Flags: wdk_sys::DO_DIRECT_IO,
+        ..Default::default()
+    };
+    let mounted = binding(&mut disk, &mut native)?;
+    crate::irp::reactor::with_mounted_host_actor(mounted, |actor| {
+        actor.with_access(|access| {
+            for id in 0..count {
+                create_aliased(access, &mut disk, parent, &name(id)?)?;
+            }
+            // Another ext4 implementation can add a name that hides a stored alias.
+            create(access, &mut disk, &shadow, b"literal").map(drop)
+        })
+    })?;
+    let mut native = wdk_sys::DEVICE_OBJECT {
+        SectorSize: 512,
+        Flags: wdk_sys::DO_DIRECT_IO,
+        ..Default::default()
+    };
+    let mounted = binding(&mut disk, &mut native)?;
+    crate::irp::reactor::with_mounted_host_actor(mounted, |actor| {
+        actor.with_access(|access| {
+            let mut passes = 0_u32;
+            read(access, &mut disk, |pass, actor| {
+                passes = passes.saturating_add(1);
+                let generation = crate::short_name::unencrypted_alias_parent(pass, parent)
+                    .map_err(core_from_driver)?
+                    .ok_or(Error::InvalidInode)?;
+                actor
+                    .names()
+                    .complete(pass, parent, generation)
+                    .map_err(core_from_driver)
+            })?;
+            assert!(
+                passes > count / 2,
+                "the fixture must interrupt the walk between entries"
+            );
+            assert!(access.names().siblings(parent).is_some());
+            for id in 0..count {
+                let long = name(id)?;
+                let alias = alloc::format!("libcar~{}.rme", id.saturating_add(1));
+                for spelling in [long.bytes(), alias.as_bytes()] {
+                    require_indexed_answers(access, &mut disk, parent, &[spelling])?;
+                }
+            }
+            let mut visible = crate::short_name::VisibleDosNames::new();
+            let cold = crate::namespace::NameIndex::default();
+            for id in 0..count {
+                let long = name(id)?;
+                let (listed, expected) = read(access, &mut disk, |pass, _| {
+                    let ChildLookup::Found(child) = pass.lookup_child(parent, &long)? else {
+                        return Err(Error::InvalidDirectoryEntry);
+                    };
+                    let node = *child.node();
+                    let xattrs = pass.read_xattrs(node)?;
+                    let listed = crate::short_name::visible_alias_from_xattrs(
+                        pass,
+                        parent,
+                        &long,
+                        &xattrs,
+                        &cold,
+                        &mut visible,
+                    )
+                    .map_err(core_from_driver)?;
+                    let expected =
+                        crate::short_name::visible_alias(pass, parent, &long, node, &cold)
+                            .map_err(core_from_driver)?;
+                    Ok((listed, expected))
+                })?;
+                assert_eq!(listed, expected);
+                assert_eq!(listed.is_none(), id == 6, "only the literal hides an alias");
             }
             Ok(())
         })

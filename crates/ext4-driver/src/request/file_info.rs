@@ -6,7 +6,7 @@ use core::{num::NonZeroUsize, ptr::NonNull};
 use crate::metadata::{
     WindowsAttributes, WindowsNodeMetadata, WindowsOverlay, WindowsReparsePoint,
 };
-use crate::namespace::WindowsName;
+use crate::namespace::{LinkChange, WindowsName};
 use ext4_core::{
     ChildLookup, CommittedReadPass, DirectoryNodeId, Ext4LinkCount, Ext4Name, Ext4Permissions,
     Ext4Security, Ext4Times, Ext4Timestamp, FileAllocationSize, FileNodeId, FileOffset, FileSize,

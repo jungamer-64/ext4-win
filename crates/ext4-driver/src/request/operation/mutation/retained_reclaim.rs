@@ -488,7 +488,8 @@ impl PreparedPublication for RetainedReclaimOperation {
                     durable_slot,
                     checkpoint_slot,
                     &mut streams,
-                    crate::namespace::NameChange::Invalidate,
+                    // The commit that removed the last link already published its names.
+                    crate::namespace::NameChange::Links(&[]),
                 ) else {
                     return PublicationOutcome::Rejected(Self::fail_after_effect(access));
                 };

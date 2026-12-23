@@ -2668,7 +2668,7 @@ impl MountedVolumeAccess<'_> {
         durable_slot: EpochPublicationSlot,
         checkpoint_slot: EpochPublicationSlot,
         streams: &mut PreparedStreamPublication,
-        names: crate::namespace::NameChange,
+        names: crate::namespace::NameChange<'_>,
     ) -> DriverResult<DurablePublicationOutcome> {
         let checkpoint = if let Some(recipient) = streams.take_retained_recipient() {
             let exact = match mutation.bind_retained_receiver(recipient.origin()) {

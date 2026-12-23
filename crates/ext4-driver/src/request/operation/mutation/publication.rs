@@ -21,6 +21,8 @@ pub(super) enum PendingDriverEffect {
     Cleanup(Box<crate::request::file_info::PreparedCleanupPublication>),
     /// Prevalidated VPB label publication.
     VolumeLabel(crate::request::volume_info::PreparedVolumeLabelPublication),
+    /// The node's kind or its children's comparison changed under unchanged names.
+    Reinterpreted(IrpCompletion),
     /// Mutation has no additional driver state to publish.
     Normal(IrpCompletion),
 }
@@ -60,6 +62,7 @@ impl PreparedDriverPublication {
             | PreparedDriverEffect::SetFile(_)
             | PreparedDriverEffect::Cleanup(_)
             | PreparedDriverEffect::VolumeLabel(_)
+            | PreparedDriverEffect::Reinterpreted(_)
             | PreparedDriverEffect::Normal(_) => None,
         }
     }
@@ -88,6 +91,7 @@ impl PreparedDriverPublication {
             | PreparedDriverEffect::SetFile(_)
             | PreparedDriverEffect::Cleanup(_)
             | PreparedDriverEffect::VolumeLabel(_)
+            | PreparedDriverEffect::Reinterpreted(_)
             | PreparedDriverEffect::Normal(_) => Ok(()),
         }
     }
@@ -112,6 +116,8 @@ pub(super) enum PreparedDriverEffect {
     Cleanup(Box<crate::request::file_info::PreparedCleanupPublication>),
     /// Volume-label publication.
     VolumeLabel(crate::request::volume_info::PreparedVolumeLabelPublication),
+    /// The node's kind or its children's comparison changed under unchanged names.
+    Reinterpreted(IrpCompletion),
     /// No driver-side mutation publication.
     Normal(IrpCompletion),
 }
@@ -132,7 +138,8 @@ impl PendingDriverPublication {
     /// resource change. Acknowledging one here would strand its claim.
     pub(super) fn finish_unchanged(self) -> DriverResult<IrpCompletion> {
         match self.effect {
-            PendingDriverEffect::Normal(completion) => Ok(completion),
+            PendingDriverEffect::Reinterpreted(completion)
+            | PendingDriverEffect::Normal(completion) => Ok(completion),
             PendingDriverEffect::SetFile(_) | PendingDriverEffect::VolumeLabel(_) => {
                 Ok(IrpCompletion::EMPTY)
             }
@@ -168,6 +175,9 @@ impl PendingDriverPublication {
             PendingDriverEffect::VolumeLabel(publication) => {
                 PreparedDriverEffect::VolumeLabel(publication)
             }
+            PendingDriverEffect::Reinterpreted(completion) => {
+                PreparedDriverEffect::Reinterpreted(completion)
+            }
             PendingDriverEffect::Normal(completion) => PreparedDriverEffect::Normal(completion),
         };
         Ok(PreparedDriverPublication {
@@ -178,6 +188,24 @@ impl PendingDriverPublication {
 }
 
 impl PreparedDriverEffect {
+    /// Selects what this commit does to the mount's name projections. Requests outside the
+    /// namespace paths can edit neither directory entries nor the private alias attribute.
+    fn name_change(&self) -> crate::namespace::NameChange<'_> {
+        use crate::namespace::NameChange;
+        match self {
+            Self::Create(created) => NameChange::Links(core::slice::from_ref(&created.link)),
+            Self::SetFile(publication) => NameChange::Links(publication.link_changes()),
+            Self::Cleanup(publication) => NameChange::Links(publication.link_changes()),
+            Self::ExistingCreate
+            | Self::Write(_)
+            | Self::ReleaseAllocation
+            | Self::VolumeLabel(_)
+            | Self::PagingStep(_)
+            | Self::Normal(_) => NameChange::Links(&[]),
+            Self::Reinterpreted(_) => NameChange::Invalidate,
+        }
+    }
+
     /// Applies only moves and prevalidated pointer/state updates after commit durability.
     pub(super) fn publish(
         self,
@@ -210,7 +238,9 @@ impl PreparedDriverEffect {
                 publication.publish();
                 TopLevelCompletion::Normal(IrpCompletion::EMPTY)
             }
-            Self::Normal(completion) => TopLevelCompletion::Normal(completion),
+            Self::Reinterpreted(completion) | Self::Normal(completion) => {
+                TopLevelCompletion::Normal(completion)
+            }
         }
     }
 }
@@ -274,24 +304,7 @@ impl PreparedPublication for MutationRequestOperation {
                     durable_slot,
                     checkpoint_slot,
                     &mut streams,
-                    match &driver_publication.effect {
-                        PreparedDriverEffect::Create(created) => created.addition.map_or(
-                            crate::namespace::NameChange::Invalidate,
-                            crate::namespace::NameChange::Insert,
-                        ),
-                        PreparedDriverEffect::Write(_)
-                        | PreparedDriverEffect::ReleaseAllocation
-                        | PreparedDriverEffect::VolumeLabel(_)
-                        | PreparedDriverEffect::PagingStep(_) => {
-                            crate::namespace::NameChange::Unchanged
-                        }
-                        PreparedDriverEffect::SetFile(_)
-                        | PreparedDriverEffect::ExistingCreate
-                        | PreparedDriverEffect::Cleanup(_)
-                        | PreparedDriverEffect::Normal(_) => {
-                            crate::namespace::NameChange::Invalidate
-                        }
-                    },
+                    driver_publication.effect.name_change(),
                 ) {
                     Ok(publication) => publication,
                     Err(error) => {

@@ -9,11 +9,14 @@
 use crate::kernel::name_expression::{NameCase, upcase};
 use crate::kernel::status::{DriverError, DriverResult};
 use crate::memory::DriverVec;
-use crate::namespace::{WindowsName, insensitive_visible_ext4_matcher};
+use crate::namespace::{
+    Link, LinkChange, NameIndex, WindowsName, insensitive_visible_ext4_matcher, literal_dos,
+};
 use crate::request::DriverMutationPass;
 use ext4_core::{
-    CommittedReadPass, DirectoryNodeId, DirectoryReader, DirectoryScanCursor, Ext4Name, NodeId,
-    XattrName, XattrNamespace, XattrSet, XattrValue,
+    ChildLookup, CommittedReadPass, DirectoryEntry, DirectoryEntryTarget, DirectoryNodeId,
+    DirectoryReader, DirectoryScanCursor, Ext4Name, NodeId, XattrName, XattrNamespace, XattrSet,
+    XattrValue,
 };
 
 /// Bounded projection budget per inode, independent from the ext4 hard-link limit.
@@ -26,7 +29,7 @@ const RECORD_PREFIX: usize = 11;
 const SHORT_NAMES_LOCAL: &[u8] = b"ext4win.shortnames";
 
 /// An admitted ASCII DOS component, with no allocation or platform encoding ambiguity.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct ShortName {
     /// Initialized bytes, excluding zero padding.
     bytes: [u8; 12],
@@ -399,6 +402,24 @@ fn stored_alias(
     Ok(found)
 }
 
+/// Describes the committed link that a staged removal, rename or replacement takes away.
+/// Malformed alias metadata leaves the link uncounted; it does not block the removal.
+/// # Errors
+/// Returns failures reading the parent or the inode's xattrs.
+pub(crate) fn removed_link(
+    read: &mut impl CommittedReadPass,
+    parent: DirectoryNodeId,
+    name: &Ext4Name,
+    node: NodeId,
+) -> DriverResult<LinkChange> {
+    let link = match read_alias(read, parent, name, node) {
+        Ok(alias) => Link::project(name, alias),
+        Err(DriverError::InvalidWindowsMetadata) => None,
+        Err(error) => return Err(error),
+    };
+    Ok(LinkChange::removed(parent, link, node))
+}
+
 /// Suppresses aliases shadowed by a real name introduced through the ext4 namespace.
 /// # Errors
 /// Returns alias metadata, namespace traversal or Windows encoding failures.
@@ -407,9 +428,68 @@ pub(crate) fn visible_alias(
     parent: DirectoryNodeId,
     name: &Ext4Name,
     node: NodeId,
+    names: &NameIndex,
 ) -> DriverResult<Option<ShortName>> {
     let alias = read_alias(read, parent, name, node)?;
+    if let Some(alias) = alias
+        && names.unshadowed(parent, alias)
+    {
+        return Ok(Some(alias));
+    }
     visible_alias_candidate(read, parent, name, alias, upcase)
+}
+
+/// Visible DOS-shaped names of one directory, collected once for a whole listing.
+///
+/// The owning listing already depends on the directory's version. It must discard this set
+/// whenever it restarts from a newly observed directory.
+#[derive(Debug)]
+pub(crate) struct VisibleDosNames {
+    /// Position after the last collected entry.
+    cursor: DirectoryScanCursor,
+    /// Sorted once the walk is complete, with one element for every spelling.
+    names: DriverVec<ShortName>,
+    /// Whether the walk reached the directory end.
+    complete: bool,
+}
+
+impl VisibleDosNames {
+    /// Starts an empty set. The first alias that needs it pays for the walk.
+    pub(crate) fn new() -> Self {
+        Self {
+            cursor: DirectoryScanCursor::start(),
+            names: DriverVec::new(),
+            complete: false,
+        }
+    }
+
+    /// Reports whether a link other than `name` spells this alias.
+    /// # Errors
+    /// Returns directory reads or allocation failure. A suspended walk keeps its progress.
+    fn shadows(
+        &mut self,
+        read: &mut impl CommittedReadPass,
+        parent: DirectoryNodeId,
+        name: &Ext4Name,
+        alias: ShortName,
+    ) -> DriverResult<bool> {
+        if !self.complete {
+            let mut reader = DirectoryReader::new(parent, self.cursor);
+            while let Some(scanned) = read.next_directory_entry(&mut reader)? {
+                if let Some(literal) = literal_dos(scanned.entry().name()) {
+                    self.names.try_push(literal)?;
+                }
+                self.cursor = *scanned.next_cursor();
+            }
+            ext4_core::heap_sort_by(self.names.as_mut_slice(), Ord::cmp)?;
+            self.complete = true;
+        }
+        let names = self.names.as_slice();
+        let spelled = names
+            .partition_point(|other| *other <= alias)
+            .saturating_sub(names.partition_point(|other| *other < alias));
+        Ok(spelled > usize::from(literal_dos(name) == Some(alias)))
+    }
 }
 
 /// Resolves visibility using the directory walk's retained parent and child observations.
@@ -420,17 +500,18 @@ pub(crate) fn visible_alias_from_xattrs(
     parent: DirectoryNodeId,
     name: &Ext4Name,
     xattrs: &XattrSet,
-    names: &crate::namespace::NameIndex,
+    names: &NameIndex,
+    literals: &mut VisibleDosNames,
 ) -> DriverResult<Option<ShortName>> {
     let alias = alias_in_xattrs(xattrs, parent, name, || {
         unencrypted_alias_parent(read, parent)
     })?;
-    if let Some(alias) = alias
-        && names.unshadowed(parent, alias)
-    {
-        return Ok(Some(alias));
-    }
-    visible_alias_candidate(read, parent, name, alias, upcase)
+    let Some(alias) = alias else {
+        return Ok(None);
+    };
+    let visible =
+        names.unshadowed(parent, alias) || !literals.shadows(read, parent, name, alias)?;
+    Ok(visible.then_some(alias))
 }
 
 /// Checks a projected alias against all other visible long names under the same parent.
@@ -504,7 +585,7 @@ fn available<R: CommittedReadPass>(
     parent: DirectoryNodeId,
     name: &Ext4Name,
     alias: ShortName,
-    mut sibling_alias: impl FnMut(&mut R, &Ext4Name, NodeId) -> DriverResult<Option<ShortName>>,
+    mut sibling_alias: impl FnMut(&mut R, &DirectoryEntry) -> DriverResult<Option<ShortName>>,
 ) -> DriverResult<bool> {
     let windows = alias.windows_name()?;
     let lookup = NameCase::Insensitive.lookup(&windows);
@@ -517,9 +598,7 @@ fn available<R: CommittedReadPass>(
         if lookup.matches_visible_ext4(sibling)? {
             return Ok(false);
         }
-        if let ext4_core::DirectoryEntryTarget::Node(node) = entry.entry().target()
-            && sibling_alias(read, entry.entry().name(), node)? == Some(alias)
-        {
+        if sibling_alias(read, entry.entry())? == Some(alias) {
             return Ok(false);
         }
     }
@@ -527,7 +606,8 @@ fn available<R: CommittedReadPass>(
 }
 
 /// Sets the requested alias, or removes it for `None`, after checking the opened link
-/// still identifies this node and the parent is not encrypted.
+/// still identifies this node and the parent is not encrypted. Returns the link before and
+/// after the change for publication.
 /// # Errors
 /// Rejects stale links, encrypted parents, collisions and insufficient xattr capacity.
 pub(crate) fn assign(
@@ -536,7 +616,7 @@ pub(crate) fn assign(
     name: &Ext4Name,
     node: NodeId,
     alias: Option<ShortName>,
-) -> DriverResult<()> {
+) -> DriverResult<[LinkChange; 2]> {
     if !matches!(mutation.lookup_child(parent, name)?, ext4_core::ChildLookup::Found(child) if *child.node() == node)
     {
         return Err(DriverError::ObjectNameNotFound);
@@ -545,20 +625,20 @@ pub(crate) fn assign(
     if metadata.is_encrypted() {
         return Err(DriverError::NotSupported);
     }
+    let previous = removed_link(mutation, parent, name, node)?;
     let Some(alias) = alias else {
-        return forget(mutation, parent, name, node);
+        forget(mutation, parent, name, node)?;
+        return Ok([previous, LinkChange::added(parent, name, None)]);
     };
     let generation = metadata.generation().as_u32();
     let mut key = None;
-    if !available(mutation, parent, name, alias, |read, name, node| {
-        prepared_sibling_alias(&mut key, parent, generation, name, |key| {
-            Ok(read.read_xattr(node, key)?)
-        })
+    if !available(mutation, parent, name, alias, |read, entry| {
+        entry_alias(read, &mut key, parent, generation, entry)
     })? {
         return Err(DriverError::ObjectNameCollision);
     }
     drop(key);
-    store(
+    let stored = store(
         mutation,
         parent,
         name,
@@ -568,8 +648,8 @@ pub(crate) fn assign(
             storage: AliasStorage::Required,
             alias,
         }),
-    )
-    .map(drop)
+    )?;
+    Ok([previous, LinkChange::added(parent, name, stored)])
 }
 
 /// Tries the preferred alias before generated candidates. Returns `None` for an
@@ -595,10 +675,16 @@ pub(crate) fn prepare(
         Err(error) => return Err(error),
     }
     let generation = metadata.generation().as_u32();
-    let alias = if let Some(siblings) = names.occupancy(parent, name) {
-        siblings.select(preferred)?
+    names.complete(read, parent, generation)?;
+    let alias = if let Some(siblings) = names.siblings(parent) {
+        let replaced = if siblings.may_contain(name) {
+            exact_link(read, parent, name)?
+        } else {
+            None
+        };
+        siblings.select(name, preferred, replaced)?
     } else {
-        scan_candidates(read, parent, generation, name, preferred, names)?
+        scan_candidates(read, parent, generation, name, preferred)?
     };
     Ok(alias.map(|alias| PreparedAlias {
         generation,
@@ -607,13 +693,29 @@ pub(crate) fn prepare(
     }))
 }
 
+/// Finds the link that a creation under this exact spelling would replace.
+/// # Errors
+/// Returns directory lookup or alias metadata failures.
+fn exact_link(
+    read: &mut impl CommittedReadPass,
+    parent: DirectoryNodeId,
+    name: &Ext4Name,
+) -> DriverResult<Option<Link>> {
+    match read.lookup_child(parent, name)? {
+        ChildLookup::Found(child) if child.name() == name => {
+            let alias = read_alias(read, parent, name, *child.node())?;
+            Ok(Link::project(name, alias))
+        }
+        ChildLookup::Found(_) | ChildLookup::Special(_) | ChildLookup::NotFound => Ok(None),
+    }
+}
+
 /// The DOS base must leave room for one stem byte and a tilde.
 const MAX_SUFFIX: u32 = 999_999;
 
-/// A table only gains entries. For matching first candidates, later stems are the
-/// same prefixes shortened to fit the decimal digits, with the same extension.
-/// The first gap is rechecked even after a successful proposal: the xattr may not
-/// fit, or the entire mutation may have been abandoned.
+/// For matching first candidates, later stems are the same prefixes shortened to fit the
+/// decimal digits, with the same extension. The first gap is rechecked even after a
+/// successful proposal: the xattr may not fit, or the entire mutation may have been abandoned.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct SuffixSearch {
     /// First candidate identifies the family. Every smaller suffix is occupied.
@@ -621,6 +723,15 @@ pub(crate) struct SuffixSearch {
 }
 
 impl SuffixSearch {
+    /// Restarts no later than a freed alias. Another family's alias only costs extra probes.
+    pub(crate) fn release(&mut self, alias: ShortName) {
+        if let Some((_, gap)) = &mut self.first_gap
+            && let Some(suffix) = decimal_suffix(alias)
+        {
+            *gap = suffix.min(*gap);
+        }
+    }
+
     /// Advances only over collisions with committed aliases or literal spellings.
     /// # Errors
     /// Propagates a failure to encode a DOS candidate.
@@ -653,6 +764,18 @@ impl SuffixSearch {
     }
 }
 
+/// Reads the decimal digits after the last tilde of the DOS base.
+fn decimal_suffix(alias: ShortName) -> Option<u32> {
+    let base = alias.bytes().split(|byte| *byte == b'.').next()?;
+    let tilde = base.iter().rposition(|byte| *byte == b'~')?;
+    let digits = base.get(tilde.saturating_add(1)..)?;
+    core::str::from_utf8(digits)
+        .ok()?
+        .parse()
+        .ok()
+        .filter(|suffix| *suffix <= MAX_SUFFIX)
+}
+
 /// A fixed-size bitmap bounds the kernel stack even when the sibling set exceeds the mount budget.
 struct SuffixPage {
     /// First candidate in this walk, inclusive.
@@ -666,19 +789,7 @@ impl SuffixPage {
     /// # Errors
     /// Propagates a failure to construct the candidate for the observed suffix.
     fn observe(&mut self, name: &Ext4Name, alias: ShortName) -> DriverResult<()> {
-        let mut parts = alias.bytes().split(|b| *b == b'.');
-        let Some(base) = parts.next() else {
-            return Ok(());
-        };
-        let Some(tilde) = base.iter().rposition(|b| *b == b'~') else {
-            return Ok(());
-        };
-        let Some(suffix) = base
-            .get(tilde.saturating_add(1)..)
-            .and_then(|bytes| core::str::from_utf8(bytes).ok())
-            .and_then(|text| text.parse::<u32>().ok())
-            .filter(|n| *n <= MAX_SUFFIX)
-        else {
+        let Some(suffix) = decimal_suffix(alias) else {
             return Ok(());
         };
         let Some(bit) = suffix.checked_sub(self.first) else {
@@ -725,9 +836,7 @@ fn scan_candidates(
     generation: u32,
     name: &Ext4Name,
     mut preferred: Option<ShortName>,
-    names: &crate::namespace::NameIndex,
 ) -> DriverResult<Option<ShortName>> {
-    let mut walk = names.begin(parent);
     let mut key = None;
     let mut first = 1;
     while first <= MAX_SUFFIX {
@@ -739,33 +848,15 @@ fn scan_candidates(
         while let Some(entry) = read.next_directory_entry(&mut reader)? {
             let sibling = entry.entry().name();
             if sibling == name {
-                // This walk excludes the destination and cannot prove complete membership.
-                walk = None;
                 continue;
             }
-            let stored = match entry.entry().target() {
-                ext4_core::DirectoryEntryTarget::Node(node) => {
-                    prepared_sibling_alias(&mut key, parent, generation, sibling, |key| {
-                        Ok(read.read_xattr(node, key)?)
-                    })?
-                }
-                _ => None,
-            };
-            if let Some(walk) = &mut walk {
-                walk.record(sibling, stored);
-            }
-            for occupied in crate::namespace::literal_dos(sibling)
-                .into_iter()
-                .chain(stored)
-            {
+            let stored = entry_alias(read, &mut key, parent, generation, entry.entry())?;
+            for occupied in literal_dos(sibling).into_iter().chain(stored) {
                 if preferred == Some(occupied) {
                     preferred = None;
                 }
                 page.observe(name, occupied)?;
             }
-        }
-        if let Some(walk) = walk.take() {
-            walk.finish();
         }
         if preferred.is_some() {
             return Ok(preferred);
@@ -781,10 +872,28 @@ fn scan_candidates(
     Ok(None)
 }
 
+/// Reads one entry's stored alias. Special inodes never carry one.
+/// # Errors
+/// Returns key allocation, xattr read or persisted alias errors.
+pub(crate) fn entry_alias(
+    read: &mut impl CommittedReadPass,
+    key: &mut Option<XattrName>,
+    parent: DirectoryNodeId,
+    generation: u32,
+    entry: &DirectoryEntry,
+) -> DriverResult<Option<ShortName>> {
+    let DirectoryEntryTarget::Node(node) = entry.target() else {
+        return Ok(None);
+    };
+    prepared_sibling_alias(key, parent, generation, entry.name(), |key| {
+        Ok(read.read_xattr(node, key)?)
+    })
+}
+
 /// Reads one sibling alias using the already authenticated parent incarnation.
 /// # Errors
 /// Returns key allocation, xattr read or persisted alias errors.
-pub(crate) fn prepared_sibling_alias(
+fn prepared_sibling_alias(
     key: &mut Option<XattrName>,
     parent: DirectoryNodeId,
     generation: u32,

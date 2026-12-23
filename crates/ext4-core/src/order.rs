@@ -32,7 +32,7 @@ pub(crate) fn reverse_checked<T>(values: &mut [T]) -> Result<()> {
 ///
 /// Returns [`Error::ArithmeticOverflow`] when heap index arithmetic overflows,
 /// or [`Error::InvalidWriteRange`] if the checked slice partition is invalid.
-pub(crate) fn heap_sort_by<T>(
+pub fn heap_sort_by<T>(
     values: &mut [T],
     mut compare: impl FnMut(&T, &T) -> Ordering,
 ) -> Result<()> {
