@@ -1140,6 +1140,7 @@ pub(crate) enum PreparedFsControl {
     QueryInodeAttributes,
     QueryUserXattr,
     SetUserXattr,
+    ResolvePrincipal,
     QueryPosixAcl,
     SetPosixAcl,
     SetPosixSecurity,
@@ -1404,8 +1405,19 @@ impl PreparedRequest {
             FsControlCode::QueryFeatures => PreparedFsControl::QueryFeatures,
             FsControlCode::QueryUserXattr => PreparedFsControl::QueryUserXattr,
             FsControlCode::SetUserXattr => PreparedFsControl::SetUserXattr,
+            FsControlCode::ResolvePrincipal => PreparedFsControl::ResolvePrincipal,
             FsControlCode::QueryPosixAcl => PreparedFsControl::QueryPosixAcl,
-            FsControlCode::SetPosixAcl => PreparedFsControl::SetPosixAcl,
+            FsControlCode::SetPosixAcl => {
+                let bytes = target
+                    .buffered_input(control.input_buffer_length())
+                    .map_err(IrpCompletion::from_error)?;
+                if crate::request::attributes::acl_requires_management(bytes)
+                    .map_err(IrpCompletion::from_error)?
+                {
+                    authorize_volume_management(target)?;
+                }
+                PreparedFsControl::SetPosixAcl
+            }
             FsControlCode::SetPosixSecurity => {
                 if !control.output_buffer_length().is_empty() {
                     return Err(IrpCompletion::from_error(DriverError::InvalidBufferSize));

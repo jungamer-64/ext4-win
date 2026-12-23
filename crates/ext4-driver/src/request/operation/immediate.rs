@@ -19,6 +19,8 @@ pub(crate) enum ImmediateRequestKind {
     ValidDataLength,
     /// Mounted ext4 UUID independent of a Windows volume path.
     QueryVolumeIdentity,
+    /// Numeric identity bound to one Windows SID on this filesystem.
+    ResolvePrincipal,
     /// Declared format bits and immutable session media policy from one committed view.
     QueryFeatures,
     /// Fscrypt key-status query from the committed epoch snapshot.
@@ -141,6 +143,24 @@ impl MountedVolumeOperation for ImmediateRequestOperation {
                         ))
                     })
                 }
+                ImmediateRequestKind::ResolvePrincipal => (|| {
+                    crate::request::file_system_control::authorize_path_handle(
+                        &mut owned.request(),
+                        access,
+                    )?;
+                    let mapping = access.identity_snapshot()?;
+                    owned.request().with_active(|active| {
+                        let control = active.current_stack()?.file_system_control()?;
+                        let query = ext4_security::PrincipalQuery::decode(
+                            active.buffered_input(control.input_buffer_length())?,
+                        )?;
+                        let id = query.resolve(&mapping.get().map)?.to_le_bytes();
+                        let output = active
+                            .buffered_output(control.output_buffer_length().prefix(id.len())?)?;
+                        crate::memory::copy_exact(output, &id)?;
+                        IrpCompletion::from_usize(id.len())
+                    })
+                })(),
                 ImmediateRequestKind::QueryFeatures => (|| {
                     crate::request::file_system_control::authorize_path_handle(
                         &mut owned.request(),

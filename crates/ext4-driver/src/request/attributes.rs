@@ -8,8 +8,8 @@ use crate::{
 };
 use ext4_control::attributes::{AclSnapshot, LIST_BYTES, UserEdit, public_user_name};
 use ext4_core::{
-    AclKind, CommittedReadPass, EpochReadPass, NodeId, XattrName, XattrNamespace, XattrSet,
-    XattrValue,
+    AclKind, CommittedReadPass, EpochReadPass, NodeId, PosixAcl, XattrName, XattrNamespace,
+    XattrSet, XattrValue,
 };
 
 /// # Errors
@@ -147,6 +147,24 @@ pub(crate) fn query_acl(
     })
 }
 
+/// Applies the setid rule of mode edits to the permission bits an access ACL would store.
+/// The observation it is judged against is compared again inside the mutation.
+/// # Errors
+/// Rejects malformed snapshots and replacement policies before the request is queued.
+pub(crate) fn acl_requires_management(input: &[u8]) -> DriverResult<bool> {
+    let (expected, tail) = AclSnapshot::split(input)?;
+    let (kind, value) = ext4_control::attributes::acl_replacement(tail)?;
+    if kind == AclKind::Default || value == 1_u32.to_le_bytes() {
+        return Ok(false);
+    }
+    let requested = PosixAcl::parse(value)?.mode(expected.security.permissions())?;
+    Ok(ext4_security::SecurityEdit::Mode {
+        expected: expected.security,
+        requested,
+    }
+    .requires_management())
+}
+
 /// # Errors
 /// Rejects edits built from a stale owner, mode or ACL. The core validates slot encoding,
 /// inode kind and resulting permissions in the same mutation that stores the policy.
@@ -176,4 +194,41 @@ pub(crate) fn set_acl(
         mutation.set_xattr(node, kind.name()?, XattrValue::new(bytes)?)?;
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// # Errors
+    /// Propagates malformed fixture packets.
+    /// # Panics
+    /// An access ACL must not enable setid execution that the same mode edit could not.
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "each assertion separates a privilege decision from fallible packet decoding"
+    )]
+    fn access_acl_follows_the_setid_rule_of_mode_edits() -> DriverResult<()> {
+        // Owner, group, mode and two empty slots, followed by the edited slot and its value.
+        let packet = |mode: u16, slot: u8, owner: u8| {
+            let mut bytes = alloc::vec![0_u8; 20];
+            for (to, from) in bytes.iter_mut().skip(8).zip(mode.to_le_bytes()) {
+                *to = from;
+            }
+            bytes.push(slot);
+            bytes.extend([1, 0, 0, 0, 1, 0, owner, 0, 4, 0, 4, 0, 32, 0, 4, 0]);
+            bytes
+        };
+        assert!(acl_requires_management(&packet(0o4644, 0, 7))?);
+        assert!(!acl_requires_management(&packet(0o4744, 0, 7))?);
+        assert!(!acl_requires_management(&packet(0o4644, 0, 6))?);
+        assert!(!acl_requires_management(&packet(0o644, 0, 7))?);
+        assert!(!acl_requires_management(&packet(0o4644, 1, 7))?);
+        let mut removal = packet(0o4644, 0, 7);
+        removal.truncate(25);
+        assert!(!acl_requires_management(&removal)?);
+        assert!(acl_requires_management(&[]).is_err());
+        Ok(())
+    }
 }

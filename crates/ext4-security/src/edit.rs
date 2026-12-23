@@ -16,6 +16,54 @@ pub enum Principal<T> {
     Windows(Sid),
 }
 
+/// Buffered query on an open path handle. It returns one little-endian numeric identity.
+pub const RESOLVE_PRINCIPAL_FSCTL: u32 = 0x0009_2440;
+
+/// A Windows account in the one identity domain where its number will be used.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PrincipalQuery {
+    /// Look up the UID.
+    User(Sid),
+    /// Look up the GID.
+    Group(Sid),
+}
+
+impl PrincipalQuery {
+    /// Encodes the domain tag and the complete SID.
+    /// # Errors
+    /// Returns an allocation failure.
+    pub fn encode(self) -> Result<Vec<u8>, Error> {
+        let (tag, sid) = match self {
+            Self::User(sid) => (0, sid),
+            Self::Group(sid) => (1, sid),
+        };
+        let mut out = Vec::new();
+        reserve(&mut out, 69)?;
+        append_reserved(&mut out, &[tag])?;
+        append_reserved(&mut out, sid.bytes())?;
+        Ok(out)
+    }
+
+    /// # Errors
+    /// Rejects unknown domains and malformed or padded SIDs.
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        match bytes.split_first() {
+            Some((0, sid)) => Sid::parse(sid).map(Self::User),
+            Some((1, sid)) => Sid::parse(sid).map(Self::Group),
+            _ => Err(Error::InvalidEncoding),
+        }
+    }
+
+    /// # Errors
+    /// An account without a configured number in the selected domain stays unmapped.
+    pub fn resolve(self, map: &IdentityMap) -> Result<u32, Error> {
+        match self {
+            Self::User(sid) => map.uid(sid).map(Ext4Uid::as_u32),
+            Self::Group(sid) => map.gid(sid).map(Ext4Gid::as_u32),
+        }
+    }
+}
+
 /// Partial ownership operations preserve the other component at commit preparation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Ownership {
@@ -230,6 +278,34 @@ mod tests {
                 Some(Err(Error::InvalidEncoding))
             );
         }
+        Ok(())
+    }
+    /// # Panics
+    /// A UID must not satisfy a group lookup of the same account.
+    /// # Errors
+    /// Reports fixture and encoding errors.
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "the domain tag and each malformed packet are independent assertions"
+    )]
+    fn principal_queries_keep_their_domain() -> Result<(), Error> {
+        let user = PrincipalQuery::User(Sid::unix(1, 7)?);
+        let group = PrincipalQuery::Group(Sid::unix(2, 9)?);
+        let map = IdentityMap::empty();
+        for (query, tag, id) in [(user, 0, 7), (group, 1, 9)] {
+            let mut bytes = query.encode()?;
+            assert_eq!(bytes.first(), Some(&tag));
+            assert_eq!(PrincipalQuery::decode(&bytes), Ok(query));
+            assert_eq!(query.resolve(&map), Ok(id));
+            bytes.push(0);
+            assert!(PrincipalQuery::decode(&bytes).is_err());
+        }
+        assert_eq!(
+            PrincipalQuery::Group(Sid::unix(1, 7)?).resolve(&map),
+            Err(Error::UnmappedIdentity)
+        );
+        assert!(PrincipalQuery::decode(&[2]).is_err());
         Ok(())
     }
     /// # Panics

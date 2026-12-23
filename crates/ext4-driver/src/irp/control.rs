@@ -184,6 +184,8 @@ pub(crate) enum FsControlCode {
     QueryUserXattr,
     /// Apply a public user attribute edit.
     SetUserXattr,
+    /// Interpret a Windows SID through the mounted identity mapping.
+    ResolvePrincipal,
     /// Read ACLs with the exact projected security state.
     QueryPosixAcl,
     /// Apply a conditional ACL edit.
@@ -284,6 +286,7 @@ impl FsControlCode {
     pub(super) fn from_raw(value: wdk_sys::ULONG) -> Result<Self, DriverError> {
         match value {
             ext4_security::QUERY_VOLUME_IDENTITY_FSCTL => Ok(Self::QueryVolumeIdentity),
+            ext4_security::RESOLVE_PRINCIPAL_FSCTL => Ok(Self::ResolvePrincipal),
             ext4_control::TRIM_VOLUME_FSCTL => Ok(Self::TrimVolume),
             ext4_control::QUERY_FEATURES_FSCTL => Ok(Self::QueryFeatures),
             ext4_control::attributes::QUERY_USER_XATTR_FSCTL => Ok(Self::QueryUserXattr),
@@ -360,6 +363,7 @@ impl FsControlCode {
             | Self::TrimVolume
             | Self::QueryUserXattr
             | Self::SetUserXattr
+            | Self::ResolvePrincipal
             | Self::QueryPosixAcl
             | Self::SetPosixAcl
             | Self::SetPosixSecurity

@@ -413,6 +413,9 @@ fn classify(request: &PreparedRequest) -> DriverResult<MountedRequest> {
             PreparedFsControl::QueryFileRegions => {
                 MountedRequest::Read(ReadRequestKind::QueryFileRegions)
             }
+            PreparedFsControl::ResolvePrincipal => {
+                MountedRequest::Immediate(ImmediateRequestKind::ResolvePrincipal)
+            }
             PreparedFsControl::QueryUserXattr => {
                 MountedRequest::Read(ReadRequestKind::QueryUserXattr)
             }

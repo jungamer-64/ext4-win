@@ -501,7 +501,10 @@ mod tests {
         let child = Ext4Access::inherit(request, Some(PosixAcl::parse(&masked)?))?;
         assert_eq!(child.security().permissions().as_u16(), 0o2640);
         assert_eq!(
-            child.acl().and_then(PosixAcl::mask).map(AclPermissions::bits),
+            child
+                .acl()
+                .and_then(PosixAcl::mask)
+                .map(AclPermissions::bits),
             Some(4)
         );
         Ok(())

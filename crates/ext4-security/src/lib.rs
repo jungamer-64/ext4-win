@@ -13,7 +13,10 @@ mod creation;
 mod descriptor;
 mod edit;
 mod identity;
-pub use edit::{Ownership, Principal, SET_POSIX_SECURITY_FSCTL, SecurityEdit};
+pub use edit::{
+    Ownership, Principal, PrincipalQuery, RESOLVE_PRINCIPAL_FSCTL, SET_POSIX_SECURITY_FSCTL,
+    SecurityEdit,
+};
 mod rights;
 pub use control::{
     CONTROL_REPLY_BYTES, MappingReply, MappingState, PublicationOutcome, Replacement,
