@@ -20,7 +20,7 @@ const MAX_BRIDGED_SPAN_BYTES: u64 = 128 * 1024;
 const MAX_BRIDGED_RUNS: usize = 16;
 
 /// One initialized run's destination and device source within a bridged transfer.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 struct BridgedRun {
     /// First byte in the caller's output.
     output: usize,
@@ -43,10 +43,9 @@ impl BridgedRun {
     /// Exclusive device byte offset after this run.
     /// # Errors
     /// Returns an arithmetic error for an unrepresentable end.
-    fn device_end(self) -> Result<u64> {
+    fn device_end(self) -> Result<ByteOffset> {
         self.device
-            .checked_add(u64::try_from(self.length).map_err(|_| Error::ArithmeticOverflow)?)
-            .ok_or(Error::ArithmeticOverflow)
+            .advance(u64::try_from(self.length).map_err(|_| Error::ArithmeticOverflow)?)
     }
 }
 
@@ -66,15 +65,15 @@ pub(super) struct BridgedRead {
 impl BridgedRead {
     /// Starts a plan with the first initialized run of a chunk.
     pub(super) fn new(output: usize, length: usize, device: ByteOffset) -> Self {
-        let mut runs = [BridgedRun::default(); MAX_BRIDGED_RUNS];
-        if let Some(first) = runs.first_mut() {
-            *first = BridgedRun {
-                output,
-                length,
-                device,
-            };
+        let first = BridgedRun {
+            output,
+            length,
+            device,
+        };
+        Self {
+            runs: [first; MAX_BRIDGED_RUNS],
+            count: 1,
         }
-        Self { runs, count: 1 }
     }
 
     /// Accepted runs in output order.
@@ -107,7 +106,7 @@ impl BridgedRead {
             return Ok(false);
         }
         let last = self.last()?;
-        let Some(gap) = device.checked_sub(last.device_end()?) else {
+        let Some(gap) = device.distance_from(last.device_end()?) else {
             return Ok(false);
         };
         let first = self
@@ -122,7 +121,7 @@ impl BridgedRead {
         };
         let span = candidate
             .device_end()?
-            .checked_sub(first.device)
+            .distance_from(first.device)
             .ok_or(Error::ArithmeticOverflow)?;
         // Alternating single-block allocations can still share a request. Charge all
         // skipped bytes against actual payload, including both clipped edge blocks.
@@ -153,10 +152,10 @@ impl BridgedRead {
         let length = self
             .last()?
             .device_end()?
-            .checked_sub(first.device)
+            .distance_from(first.device)
             .ok_or(Error::ArithmeticOverflow)?;
         Ok((
-            ByteOffset::new(first.device),
+            first.device,
             usize::try_from(length).map_err(|_| Error::ArithmeticOverflow)?,
         ))
     }
@@ -187,7 +186,7 @@ impl BridgedRead {
         } else {
             for run in runs {
                 device.read_exact_at(
-                    ByteOffset::new(run.device),
+                    run.device,
                     out.get_mut(run.output..run.output_end()?)
                         .ok_or(Error::DeviceRange)?,
                 )?;
@@ -204,7 +203,7 @@ impl BridgedRead {
         for run in self.accepted()? {
             let source = usize::try_from(
                 run.device
-                    .checked_sub(origin)
+                    .distance_from(origin)
                     .ok_or(Error::ArithmeticOverflow)?,
             )
             .map_err(|_| Error::ArithmeticOverflow)?;
@@ -236,13 +235,13 @@ impl BridgedRead {
 )]
 mod tests {
     use super::{BridgedRead, MAX_BRIDGED_GAP_BYTES, MAX_BRIDGED_RUNS, MAX_BRIDGED_SPAN_BYTES};
-    use crate::{Error, Result};
+    use crate::{ByteOffset, Error, Result};
 
     #[test]
     fn forward_runs_within_the_gap_share_one_span_and_scatter_only_payload() -> Result<()> {
-        let mut plan = BridgedRead::new(0, 3, 100);
-        assert!(plan.try_extend(2, 105)?);
-        assert!(plan.try_extend(4, 107)?);
+        let mut plan = BridgedRead::new(0, 3, ByteOffset::new(100));
+        assert!(plan.try_extend(2, ByteOffset::new(105))?);
+        assert!(plan.try_extend(4, ByteOffset::new(107))?);
         assert_eq!(plan.output_end()?, 9);
         let (start, length) = plan.span()?;
         assert_eq!((start.get(), length), (100, 11));
@@ -261,42 +260,42 @@ mod tests {
 
     #[test]
     fn backward_distant_or_oversized_runs_leave_the_plan_unchanged() -> Result<()> {
-        let mut plan = BridgedRead::new(0, 4096, ORIGIN);
-        assert!(!plan.try_extend(4096, 0x0F_F000)?);
+        let mut plan = BridgedRead::new(0, 4096, ByteOffset::new(ORIGIN));
+        assert!(!plan.try_extend(4096, ByteOffset::new(0x0F_F000))?);
         let distant = ORIGIN_END
             .checked_add(MAX_BRIDGED_GAP_BYTES)
             .and_then(|end| end.checked_add(1))
             .ok_or(Error::ArithmeticOverflow)?;
-        assert!(!plan.try_extend(4096, distant)?);
+        assert!(!plan.try_extend(4096, ByteOffset::new(distant))?);
         let oversized =
             usize::try_from(MAX_BRIDGED_SPAN_BYTES).map_err(|_| Error::ArithmeticOverflow)?;
-        assert!(!plan.try_extend(oversized, ORIGIN_END)?);
-        assert!(!plan.try_extend(0, ORIGIN_END)?);
+        assert!(!plan.try_extend(oversized, ByteOffset::new(ORIGIN_END))?);
+        assert!(!plan.try_extend(0, ByteOffset::new(ORIGIN_END))?);
         assert_eq!(plan.span()?.1, 4096);
         Ok(())
     }
 
     #[test]
     fn cumulative_gaps_are_bounded_by_clipped_payload_bytes() -> Result<()> {
-        let mut plan = BridgedRead::new(4095, 1, 100);
-        assert!(plan.try_extend(1, 103)?);
+        let mut plan = BridgedRead::new(4095, 1, ByteOffset::new(100));
+        assert!(plan.try_extend(1, ByteOffset::new(103))?);
         assert_eq!(plan.span()?.1, 4);
-        assert!(!plan.try_extend(1, 106)?);
-        assert!(plan.try_extend(1, 105)?);
+        assert!(!plan.try_extend(1, ByteOffset::new(106))?);
+        assert!(plan.try_extend(1, ByteOffset::new(105))?);
         assert_eq!(plan.span()?.1, 6);
         Ok(())
     }
 
     #[test]
     fn run_capacity_bounds_the_plan() -> Result<()> {
-        let mut plan = BridgedRead::new(0, 1, 0);
+        let mut plan = BridgedRead::new(0, 1, ByteOffset::new(0));
         let mut device = 0_u64;
         for _ in 1..MAX_BRIDGED_RUNS {
             device = device.checked_add(2).ok_or(Error::ArithmeticOverflow)?;
-            assert!(plan.try_extend(1, device)?);
+            assert!(plan.try_extend(1, ByteOffset::new(device))?);
         }
         let next = device.checked_add(2).ok_or(Error::ArithmeticOverflow)?;
-        assert!(!plan.try_extend(1, next)?);
+        assert!(!plan.try_extend(1, ByteOffset::new(next))?);
         assert_eq!(plan.output_end()?, MAX_BRIDGED_RUNS);
         Ok(())
     }

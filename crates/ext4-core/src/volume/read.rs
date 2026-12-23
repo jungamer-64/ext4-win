@@ -2000,9 +2000,7 @@ impl EpochReadView<'_, '_> {
                         .superblock
                         .block_size()
                         .offset_of(physical_start)?
-                        .get()
-                        .checked_add(in_block)
-                        .ok_or(Error::ArithmeticOverflow)?;
+                        .advance(in_block)?;
                     let window_end = completed
                         .checked_add(
                             usize::try_from(window).map_err(|_| Error::ArithmeticOverflow)?,
@@ -2073,7 +2071,7 @@ impl EpochReadView<'_, '_> {
                 .checked_mul(width)
                 .ok_or(Error::ArithmeticOverflow)?
                 .min(remaining);
-            let device = block_size.offset_of(physical_start)?.get();
+            let device = block_size.offset_of(physical_start)?;
             if !plan.try_extend(
                 usize::try_from(length).map_err(|_| Error::ArithmeticOverflow)?,
                 device,

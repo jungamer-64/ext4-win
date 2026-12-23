@@ -38,6 +38,20 @@ impl ByteOffset {
         Self(value)
     }
 
+    /// # Errors
+    /// Rejects a transfer whose end cannot be represented as a device position.
+    pub(crate) fn advance(self, bytes: u64) -> Result<Self> {
+        self.0
+            .checked_add(bytes)
+            .map(Self)
+            .ok_or(Error::ArithmeticOverflow)
+    }
+
+    /// Returns no forward span when the next run lies before the origin.
+    pub(crate) const fn distance_from(self, origin: Self) -> Option<u64> {
+        self.0.checked_sub(origin.0)
+    }
+
     /// Returns the raw byte offset.
     #[must_use]
     pub const fn get(self) -> u64 {
