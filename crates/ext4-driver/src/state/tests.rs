@@ -472,6 +472,10 @@ fn mounted_volume_lock_policy_is_owned_by_one_file_object() {
     assert_eq!(locked.unlock(competing), Err(DriverError::NotLocked));
     assert_eq!(
         mounted.authorize_raw(owner, RawVolumeOperationKind::Read),
+        Ok(())
+    );
+    assert_eq!(
+        mounted.authorize_raw(owner, RawVolumeOperationKind::Write),
         Err(DriverError::AccessDenied)
     );
     assert_eq!(

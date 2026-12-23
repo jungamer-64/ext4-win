@@ -338,7 +338,7 @@ without interrupting a running scan. `-Action Export` emits the XML without regi
 ### Offline inspection
 
 `dumpe2fs.exe` and `debugfs.exe` read an image or a raw volume through a read-only
-handle and bypass the driver, so they also open media that a mount refuses. A raw
+handle without the mounted filesystem, so they also open media that a mount refuses. A raw
 volume requires elevation. Reports on a mounted volume can mix old and new metadata,
 and neither command replays the journal first.
 

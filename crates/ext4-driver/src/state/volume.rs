@@ -518,8 +518,11 @@ impl MountedVolumeState {
     }
 
     /// Media writes require an ended session, independently of the handle's data rights.
+    ///
+    /// A mounted session admits reads by any direct handle whose open granted data access. They
+    /// bypass the cache and the journal, so they can observe metadata of different ages.
     /// # Errors
-    /// A live locked session admits only its owner's reads. An ended session checks the retained
+    /// A lock admits only its owner's reads, and a lock or close transition admits none. An ended session checks the retained
     /// direct owner. Revocation preserves its cause, retirement reports `VolumeDismounted`,
     /// and other missing authority reports `AccessDenied`.
     pub(super) fn authorize_raw(
@@ -529,6 +532,7 @@ impl MountedVolumeState {
     ) -> DriverResult<()> {
         match self {
             Self::StorageRevoked(revocation) => Err(revocation.error()),
+            Self::Mounted if kind == RawVolumeOperationKind::Read => Ok(()),
             Self::Locked { owner: current }
                 if current == owner && kind == RawVolumeOperationKind::Read =>
             {
