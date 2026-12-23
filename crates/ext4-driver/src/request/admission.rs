@@ -441,6 +441,9 @@ fn classify(request: &PreparedRequest) -> DriverResult<MountedRequest> {
             PreparedFsControl::QueryInodeAttributes => {
                 MountedRequest::Read(ReadRequestKind::QueryInodeAttributes)
             }
+            PreparedFsControl::QueryPosixStat => {
+                MountedRequest::Read(ReadRequestKind::QueryPosixStat)
+            }
             PreparedFsControl::SetPosixSecurity => MountedRequest::Mutation(
                 MutationRequestKind::SetSecurity(crate::request::security::SecuritySource::Posix),
             ),

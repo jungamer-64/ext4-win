@@ -1335,6 +1335,13 @@ fn exercise_io(
     if windows_host::posix_stat(&alpha, windows_host::LinkMode::Follow)?.mode & 0o7777 != 0o744 {
         return Err(io::Error::other("owner execute bit was not published").into());
     }
+    println!("live filesystem I/O: stat without read permission");
+    windows_host::change_permissions(&alpha, windows_host::LinkMode::Follow, |_, _| 0)?;
+    let unreadable = windows_host::posix_stat(&alpha, windows_host::LinkMode::Follow)?;
+    windows_host::change_permissions(&alpha, windows_host::LinkMode::Follow, |_, _| 0o744)?;
+    if unreadable.mode != 0o100_000 || unreadable.size != u64::try_from(payload.len())? {
+        return Err(io::Error::other("unreadable file has unexpected stat fields").into());
+    }
     let mut execute = OpenOptions::new();
     execute.access_mode(0x20); // FILE_EXECUTE
     windows_host::close_file(execute.open(&alpha)?)?;

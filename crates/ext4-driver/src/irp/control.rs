@@ -178,6 +178,8 @@ pub(crate) enum FsControlCode {
     TrimVolume,
     /// Query flags, generation and project for the opened inode.
     QueryInodeAttributes,
+    /// Query Linux stat fields without read permission on the opened inode.
+    QueryPosixStat,
     /// Conditional mode or ownership change with component-specific rights.
     SetPosixSecurity,
     /// List public user names or fetch a single value.
@@ -307,6 +309,7 @@ impl FsControlCode {
             ext4_control::attributes::SET_POSIX_ACL_FSCTL => Ok(Self::SetPosixAcl),
             ext4_security::SET_POSIX_SECURITY_FSCTL => Ok(Self::SetPosixSecurity),
             ext4_control::QUERY_INODE_ATTRIBUTES_FSCTL => Ok(Self::QueryInodeAttributes),
+            ext4_control::stat::QUERY_POSIX_STAT_FSCTL => Ok(Self::QueryPosixStat),
             ext4_control::SET_DIRECTORY_CASEFOLD_FSCTL => Ok(Self::SetDirectoryCasefold),
             FSCTL_REQUEST_OPLOCK_LEVEL_1 => Ok(Self::RequestOplockLevel1),
             FSCTL_REQUEST_OPLOCK_LEVEL_2 => Ok(Self::RequestOplockLevel2),
@@ -384,6 +387,7 @@ impl FsControlCode {
             | Self::SetPosixAcl
             | Self::SetPosixSecurity
             | Self::QueryInodeAttributes
+            | Self::QueryPosixStat
             | Self::SetDirectoryCasefold
             | Self::LockVolume
             | Self::UnlockVolume

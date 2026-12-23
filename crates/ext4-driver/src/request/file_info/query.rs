@@ -718,6 +718,55 @@ pub(super) struct FileMetadata {
     pub(super) reparse_point: FileMetadataReparsePoint,
 }
 
+impl FileMetadata {
+    /// POSIX type, special and permission bits.
+    fn linux_mode(&self) -> u16 {
+        let kind = match self.kind {
+            FileMetadataKind::File => 0o100_000,
+            FileMetadataKind::Directory => 0o040_000,
+            FileMetadataKind::Symlink => 0o120_000,
+        };
+        kind | self.security.permissions().as_u16()
+    }
+
+    /// Only a file's stream can be ahead of its inode; other payload sizes are the inode's own.
+    /// # Errors
+    /// Returns invalid buffer size for a stream length outside the unsigned byte range.
+    fn linux_stat(
+        &self,
+        streams: crate::kernel::stream::StreamSizes,
+    ) -> DriverResult<ext4_control::stat::PosixStat> {
+        let bytes = |value| u64::try_from(value).map_err(|_| DriverError::InvalidBufferSize);
+        let (size, allocation) = match self.kind {
+            FileMetadataKind::File => (
+                bytes(streams.file_size())?,
+                bytes(streams.allocation_charge())?,
+            ),
+            FileMetadataKind::Directory | FileMetadataKind::Symlink => {
+                (self.size.bytes(), self.allocation_size.bytes())
+            }
+        };
+        let owner = self.security.owner();
+        Ok(ext4_control::stat::PosixStat {
+            inode: self.file_id.inode().as_u32(),
+            mode: self.linux_mode(),
+            uid: owner.uid().as_u32(),
+            gid: owner.gid().as_u32(),
+            links: self.links_count.on_disk_count(),
+            size,
+            allocation,
+            accessed: self.times.accessed().seconds(),
+            modified: self.times.modified().seconds(),
+            changed: self.times.changed().seconds(),
+            created: self
+                .times
+                .created()
+                .unwrap_or(self.times.changed())
+                .seconds(),
+        })
+    }
+}
+
 /// Node kind projected to Windows information flags.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum FileMetadataKind {
@@ -1079,6 +1128,48 @@ pub(crate) fn query_stat(
     })
 }
 
+/// Reports the inode as Linux `stat` does, from one read epoch. The descriptor of every inode
+/// already exposes its owner and permissions, so the handle needs no particular grant.
+/// # Errors
+/// Rejects malformed buffers and propagates metadata or output admission failures.
+pub(crate) fn query_posix_stat(
+    mut request: PendingIrpLease<'_>,
+    read: &mut ext4_core::EpochReadPass<'_, '_, '_>,
+    volume: &MountedVolumeAccess<'_>,
+) -> DriverResult<IrpCompletion> {
+    let (node, streams) = request.with_active(|active| {
+        let current = active.current_stack()?;
+        if !current
+            .file_system_control()?
+            .input_buffer_length()
+            .is_empty()
+        {
+            return Err(DriverError::InvalidParameter);
+        }
+        let opened = OpenedObject::decode(current.file_object()?)?;
+        Ok((
+            OpenedInode::select(&opened, volume)?,
+            opened.file_control_block().stream_sizes()?,
+        ))
+    })?;
+    let metadata: FileMetadata = {
+        let (inode, xattrs) = node.observe(read)?.into_parts();
+        WindowsNodeMetadata::from_ext4(inode, &xattrs)?.into()
+    };
+    let stat = metadata.linux_stat(streams)?;
+    request.with_active(|active| {
+        let output = active.buffered_output(
+            active
+                .current_stack()?
+                .file_system_control()?
+                .output_buffer_length()
+                .prefix(ext4_control::stat::POSIX_STAT_BYTES)?,
+        )?;
+        memory::copy_exact(output, &stat.encode())?;
+        IrpCompletion::from_usize(ext4_control::stat::POSIX_STAT_BYTES)
+    })
+}
+
 /// Linux identity and type bits share the same inode snapshot as the common stat fields.
 struct LinuxStat {
     /// Presence flags and directory comparison mode.
@@ -1094,17 +1185,12 @@ struct LinuxStat {
 impl LinuxStat {
     /// Device numbers are absent for all supported handle kinds.
     fn from_metadata(metadata: FileMetadata, case_sensitive: bool) -> Self {
-        let kind = match metadata.kind {
-            FileMetadataKind::File => 0o100_000,
-            FileMetadataKind::Directory => 0o040_000,
-            FileMetadataKind::Symlink => 0o120_000,
-        };
         let owner = metadata.security.owner();
         Self {
             flags: if case_sensitive { 0x17 } else { 7 },
             uid: owner.uid().as_u32(),
             gid: owner.gid().as_u32(),
-            mode: kind | u32::from(metadata.security.permissions().as_u16()),
+            mode: u32::from(metadata.linux_mode()),
         }
     }
 }

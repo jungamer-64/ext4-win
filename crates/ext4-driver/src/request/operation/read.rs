@@ -27,6 +27,8 @@ pub(crate) enum ReadRequestKind {
     GetReparsePoint,
     /// Committed inode attribute query.
     QueryInodeAttributes,
+    /// Committed Linux stat fields.
+    QueryPosixStat,
     /// Public user attribute value or name list.
     QueryUserXattr,
     /// Numeric quota page for an administrator.
@@ -380,6 +382,11 @@ impl ReadRequestOperation {
                 let mut request = owned.request();
                 crate::request::file_system_control::authorize_path_handle(&mut request, access)?;
                 crate::request::fsctl::query_inode_attributes(request, read)
+            }
+            PreparedReadRequest::Other(ReadRequestKind::QueryPosixStat) => {
+                let mut request = owned.request();
+                crate::request::file_system_control::authorize_path_handle(&mut request, access)?;
+                crate::request::file_info::query_posix_stat(request, read, access)
             }
             PreparedReadRequest::Other(ReadRequestKind::GetReparsePoint) => {
                 let mut request = owned.request();

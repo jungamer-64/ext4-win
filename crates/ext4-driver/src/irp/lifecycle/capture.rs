@@ -1138,6 +1138,7 @@ pub(crate) enum PreparedFsControl {
     QueryVolumeIdentity,
     QueryFeatures,
     QueryInodeAttributes,
+    QueryPosixStat,
     QueryUserXattr,
     SetUserXattr,
     ResolvePrincipal,
@@ -1455,6 +1456,7 @@ impl PreparedRequest {
                 PreparedFsControl::SetPosixSecurity
             }
             FsControlCode::QueryInodeAttributes => PreparedFsControl::QueryInodeAttributes,
+            FsControlCode::QueryPosixStat => PreparedFsControl::QueryPosixStat,
             FsControlCode::SetDirectoryCasefold => PreparedFsControl::SetDirectoryCasefold,
             FsControlCode::IsVolumeDirty => PreparedFsControl::IsVolumeDirty,
             FsControlCode::SetSparse => PreparedFsControl::SetSparse,
