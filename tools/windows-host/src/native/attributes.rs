@@ -10,11 +10,16 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_WRITE_EA, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
 };
 /// The last acknowledged stage determines whether another command can safely retry.
+/// Diagnostic for a name without a stored value.
+const NO_ATTRIBUTE: &str = "no such attribute";
+
 #[derive(Debug)]
 pub enum ChangeError {
     /// No change was submitted.
     Preparation(io::Error),
     /// Re-query the target before retrying an edit.
+    /// The attribute to remove does not exist, so nothing changed.
+    Absent,
     Unacknowledged {
         /// Submission diagnostic.
         source: io::Error,
@@ -29,6 +34,7 @@ impl core::fmt::Display for ChangeError {
         match self {
             Self::Preparation(error) => write!(f, "change not submitted: {error}"),
             Self::Unacknowledged { source, release } => {
+            Self::Absent => f.write_str(NO_ATTRIBUTE),
                 write!(
                     f,
                     "change not acknowledged: {source}. Query the current state before retrying"
@@ -100,10 +106,15 @@ pub(super) fn change<T>(
 
 /// Submits one change and consumes its handle.
 /// # Errors
-/// Any transport failure leaves the outcome unknown, because the driver may have committed.
+/// Reports a missing attribute as no change. Any other transport failure leaves the outcome
+/// unknown, because the driver may have committed.
 pub(super) fn submit(file: FileHandle, code: u32, bytes: &[u8]) -> Result<(), ChangeError> {
-    match control::exchange(&file, code, bytes, &mut []) {
-        Ok(_) => file.close().map_err(ChangeError::Release),
+    match control::attribute_exchange(&file, code, bytes, &mut []) {
+        Ok(Some(_)) => file.close().map_err(ChangeError::Release),
+        Ok(None) => {
+            completed(Ok(()), file.close()).map_err(ChangeError::Preparation)?;
+            Err(ChangeError::Absent)
+        }
         Err(source) => Err(ChangeError::Unacknowledged {
             source,
             release: file.close().err(),
@@ -136,7 +147,8 @@ fn user_query(file: &FileHandle, local: &[u8]) -> io::Result<Vec<u8>> {
             XattrValue::MAX_BYTES
         }
     ];
-    let n = control::exchange(file, QUERY_USER_XATTR_FSCTL, local, &mut bytes)?;
+    let n = control::attribute_exchange(file, QUERY_USER_XATTR_FSCTL, local, &mut bytes)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, NO_ATTRIBUTE))?;
     bytes.truncate(n);
     Ok(bytes)
 }

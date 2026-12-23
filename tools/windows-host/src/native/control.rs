@@ -3,7 +3,13 @@ use super::FileHandle;
 use core::ptr;
 use ext4_core::FilesystemUuid;
 use std::{io, path::Path};
-use windows_sys::Win32::System::IO::DeviceIoControl;
+use windows_sys::{
+    Wdk::Storage::FileSystem::NtFsControlFile,
+    Win32::{
+        Foundation::{RtlNtStatusToDosError, STATUS_NONEXISTENT_EA_ENTRY, STATUS_SUCCESS},
+        System::IO::{DeviceIoControl, IO_STATUS_BLOCK},
+    },
+};
 
 /// Transport outcome retaining any authoritative reply or unacknowledged persistent effect.
 #[derive(Debug)]
@@ -97,6 +103,56 @@ pub(super) fn exchange(
     }
     Ok(count)
 }
+/// Sends a file control that can address a missing user attribute, returned as `None`.
+///
+/// `DeviceIoControl` reports `STATUS_NONEXISTENT_EA_ENTRY` as the Win32 error for a corrupt file,
+/// so this reads the native status before that projection.
+/// # Errors
+/// Returns native submission or reply-bound errors.
+pub(super) fn attribute_exchange(
+    file: &FileHandle,
+    code: u32,
+    input: &[u8],
+    output: &mut [u8],
+) -> io::Result<Option<usize>> {
+    let input_length = u32::try_from(input.len()).map_err(io::Error::other)?;
+    let output_length = u32::try_from(output.len()).map_err(io::Error::other)?;
+    let raw = file.raw()?;
+    let mut iosb = IO_STATUS_BLOCK::default();
+    let status = unsafe {
+        // SAFETY: Every filesystem handle here is synchronous. The status block and the disjoint
+        // buffers with their exact lengths outlive the call, which requests no event or APC.
+        NtFsControlFile(
+            raw,
+            ptr::null_mut(),
+            None,
+            ptr::null(),
+            &mut iosb,
+            code,
+            input.as_ptr().cast(),
+            input_length,
+            output.as_mut_ptr().cast(),
+            output_length,
+        )
+    };
+    if status == STATUS_NONEXISTENT_EA_ENTRY {
+        return Ok(None);
+    }
+    if status != STATUS_SUCCESS {
+        let error = unsafe {
+            // SAFETY: The conversion reads only its scalar argument.
+            RtlNtStatusToDosError(status)
+        };
+        return Err(io::Error::from_raw_os_error(
+            i32::try_from(error).map_err(io::Error::other)?,
+        ));
+    }
+    if iosb.Information > output.len() {
+        return Err(io::Error::other("control returned an excessive length"));
+    }
+    Ok(Some(iosb.Information))
+}
+
 /// Reads the device name from the driver's authoritative lifecycle contract.
 /// # Errors
 /// Rejects an incomplete build-time device identity contract.
