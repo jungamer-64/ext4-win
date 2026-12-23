@@ -199,7 +199,7 @@ fn verify_htree_fault_matrix(linux: LinuxEnvironment, temporary_root: &Path) -> 
             fs::copy(&baseline, &image)?;
             let result = (|| -> TaskResult<MutationCommit> {
                 let run = run_internal_htree_mutation_until_boundary(&image, Some(cut))?;
-                let commit = require_stopped_effect("HTree commit/checkpoint", cut, run)?;
+                let commit = require_stopped_effect("HTree commit/checkpoint", &effects, cut, run)?;
                 drive_core_mount_and_clean_close(&image)?;
                 Ok(commit)
             })();

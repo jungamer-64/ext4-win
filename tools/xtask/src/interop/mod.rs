@@ -452,7 +452,6 @@ impl EffectBoundaryController {
         }
         Ok(Self {
             cut,
-            completed_effects: 0,
             effects: Vec::new(),
             commit: MutationCommit::Pending,
         })
@@ -466,7 +465,7 @@ impl EffectBoundaryController {
     ///
     /// # Errors
     ///
-    /// Returns an error for request I/O, effect-count overflow, or host durability failure.
+    /// Returns an error for request I/O or host durability failure.
     fn complete(
         &mut self,
         storage: &mut CrashStorageAdapter,
@@ -484,18 +483,8 @@ impl EffectBoundaryController {
         };
         let completion = complete_file_request(storage, request)?;
         if let Some(effect) = effect {
-            self.completed_effects = self
-                .completed_effects
-                .checked_add(1)
-                .ok_or_else(|| io::Error::other("effect boundary count overflow"))?;
             self.effects.push(effect);
-            if self
-                .cut
-                .is_some_and(|cut| cut.effect == self.completed_effects)
-            {
-                let cut = self
-                    .cut
-                    .ok_or_else(|| io::Error::other("selected effect cut disappeared"))?;
+            if let Some(cut) = self.cut.filter(|cut| cut.effect == self.effects.len()) {
                 storage.materialize(cut.persistence)?;
                 return Ok(None);
             }
@@ -537,7 +526,6 @@ impl EffectBoundaryController {
     /// Reports a simulated crash after the selected completion.
     fn stopped(self) -> EffectBoundaryRun {
         EffectBoundaryRun {
-            completed_effects: self.completed_effects,
             completed: false,
             effects: self.effects,
             commit: self.commit,
@@ -547,7 +535,6 @@ impl EffectBoundaryController {
     /// Reports normal completion of the production workflow.
     fn completed(self) -> EffectBoundaryRun {
         EffectBoundaryRun {
-            completed_effects: self.completed_effects,
             completed: true,
             effects: self.effects,
             commit: self.commit,
@@ -1243,25 +1230,8 @@ fn run_prepared_mutation_until_boundary(
     let Some(durable) = controller.complete_commit(storage, commit_durability.submit())? else {
         return Ok(controller.stopped());
     };
-    let published = durable
-        .publish(
-            coordinator
-                .acquire_visibility(ticket)
-                .ok_or(ext4_core::Error::ClusterReferenceConflict)
-                .map_err(core_task_error)?,
-            coordinator,
-        )
-        .map_err(|(error, _durable)| core_task_error(error))?;
-    let (epoch, checkpoint) = published.into_parts();
-    let sequence = checkpoint
-        .start(
-            coordinator
-                .acquire_checkpoint(epoch.sequence())
-                .ok_or(ext4_core::Error::ClusterReferenceConflict)
-                .map_err(core_task_error)?,
-            coordinator,
-        )
-        .map_err(|(error, _checkpoint)| core_task_error(error))?;
+    let published = publish_mutation(coordinator, ticket, durable)?;
+    let sequence = start_checkpoint(coordinator, published)?;
     let home = match complete_boundary_sequence(storage, &mut controller, sequence)? {
         BoundarySequence::Stopped => return Ok(controller.stopped()),
         BoundarySequence::Finished(home) => home,
@@ -1601,15 +1571,7 @@ fn complete_prepared_mutation<S: HostStorage>(
     prepared: ext4_core::CommitReadyMutation,
 ) -> TaskResult<ext4_core::CommittedEpoch> {
     let durable = finish_core_commit(storage, prepared)?;
-    let published = durable
-        .publish(
-            coordinator
-                .acquire_visibility(ticket)
-                .ok_or(ext4_core::Error::ClusterReferenceConflict)
-                .map_err(core_task_error)?,
-            coordinator,
-        )
-        .map_err(|(error, _durable)| core_task_error(error))?;
+    let published = publish_mutation(coordinator, ticket, durable)?;
     complete_published_checkpoint(storage, coordinator, published)
 }
 
@@ -1630,14 +1592,33 @@ fn finish_core_commit<S: HostStorage>(
     Ok(durable)
 }
 
-/// Checkpoints an already visible epoch and returns its overlay-free successor.
+/// Only the matching writer may publish the durable mutation, including during fault injection.
 /// # Errors
-/// Propagates checkpoint admission, storage and clean-publication failures.
-fn complete_published_checkpoint<S: HostStorage>(
-    storage: &mut S,
+/// Rejects a missing visibility grant or a revoked epoch.
+fn publish_mutation(
+    coordinator: &mut ext4_core::MutationCoordinatorState,
+    ticket: u64,
+    durable: ext4_core::DurableMutation,
+) -> TaskResult<ext4_core::PublishedMutation> {
+    let published = durable
+        .publish(
+            coordinator
+                .acquire_visibility(ticket)
+                .ok_or(ext4_core::Error::ClusterReferenceConflict)
+                .map_err(core_task_error)?,
+            coordinator,
+        )
+        .map_err(|(error, _durable)| core_task_error(error))?;
+    Ok(published)
+}
+
+/// Acquires the checkpoint for the published epoch before issuing any home writes.
+/// # Errors
+/// Rejects a mismatched or revoked checkpoint grant.
+fn start_checkpoint(
     coordinator: &mut ext4_core::MutationCoordinatorState,
     published: ext4_core::PublishedMutation,
-) -> TaskResult<ext4_core::CommittedEpoch> {
+) -> TaskResult<ext4_core::StorageRequestSequence<ext4_core::HomeBlockDurability>> {
     let (epoch, checkpoint) = published.into_parts();
     let sequence = checkpoint
         .start(
@@ -1648,6 +1629,18 @@ fn complete_published_checkpoint<S: HostStorage>(
             coordinator,
         )
         .map_err(|(error, _checkpoint)| core_task_error(error))?;
+    Ok(sequence)
+}
+
+/// Checkpoints an already visible epoch and returns its overlay-free successor.
+/// # Errors
+/// Propagates checkpoint admission, storage and clean-publication failures.
+fn complete_published_checkpoint<S: HostStorage>(
+    storage: &mut S,
+    coordinator: &mut ext4_core::MutationCoordinatorState,
+    published: ext4_core::PublishedMutation,
+) -> TaskResult<ext4_core::CommittedEpoch> {
+    let sequence = start_checkpoint(coordinator, published)?;
     let home = complete_storage_sequence(storage, sequence)?;
     let publication = match complete_file_transfer(storage, home.submit())? {
         ext4_core::HomeBlockCompletion::Checkpointed(publication) => publication,

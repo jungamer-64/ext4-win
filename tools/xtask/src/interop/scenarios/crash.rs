@@ -199,7 +199,7 @@ fn checkpoint_cuts(
         let result = (|| -> TaskResult<()> {
             let (run, device) = execute(Some(*cut))?;
             fs::copy(&image, &reference)?;
-            let commit = require_stopped_effect("internal checkpoint", *cut, run)?;
+            let commit = require_stopped_effect("internal checkpoint", &effects, *cut, run)?;
             drive_core_mount_and_clean_close(&image)?;
             if prepare_checkpoint_replay(&reference, &device, commit)? {
                 torn = torn
@@ -432,7 +432,7 @@ pub(super) fn verify_external_journal_fault_matrix(
             copy_fault_pair(&matrix_root, &stem, dirty_filesystem, dirty_journal)?;
         let result = (|| -> TaskResult<()> {
             let run = run_external_mount_until_boundary(&filesystem, &journal, Some(cut))?;
-            require_stopped_effect("recovery", cut, run)?;
+            require_stopped_effect("recovery", &recovery_effects, cut, run)?;
             let observed = {
                 let mut image = File::open(&filesystem)?;
                 read_image_block(&mut image, fixture.replay_block, fixture.block_size)?
@@ -475,7 +475,7 @@ pub(super) fn verify_external_journal_fault_matrix(
             copy_fault_pair(&matrix_root, &stem, &clean_filesystem, &clean_journal)?;
         let result = (|| -> TaskResult<()> {
             let run = run_external_clean_close_until_boundary(&filesystem, &journal, Some(cut))?;
-            require_stopped_effect("clean close", cut, run)?;
+            require_stopped_effect("clean close", &close_effects, cut, run)?;
             drive_external_core_mount_and_clean_close(&filesystem, &journal)?;
             verify_primary_recovery_marker(&filesystem, false)?;
             verify_external_e2fsck_clean(linux, &filesystem, &journal, &stem)
@@ -546,7 +546,7 @@ pub(super) fn verify_external_journal_fault_matrix(
                 &appended,
                 Some(cut),
             )?;
-            let commit = require_stopped_effect("commit/checkpoint", cut, run)?;
+            let commit = require_stopped_effect("commit/checkpoint", &mutation_effects, cut, run)?;
             let verify_recovered_pair =
                 |filesystem: &Path, journal: &Path, label: &str| -> TaskResult<()> {
                     verify_external_mutation_endpoint(
@@ -663,16 +663,8 @@ pub(super) fn require_completed_effect_probe(
     if !run.completed {
         return Err(io::Error::other(format!("{label} effect probe stopped unexpectedly")).into());
     }
-    if run.completed_effects == 0 {
+    if run.effects.is_empty() {
         return Err(io::Error::other(format!("{label} effect probe found no boundary")).into());
-    }
-    if run.completed_effects != run.effects.len() {
-        return Err(io::Error::other(format!(
-            "{label} effect probe counted {} effects but recorded {}",
-            run.completed_effects,
-            run.effects.len()
-        ))
-        .into());
     }
     Ok(run.effects)
 }
@@ -756,25 +748,29 @@ pub(super) fn effect_cut_stem(cut: EffectCut) -> String {
 
 /// Requires the exact simulated stop point and retains its recovery obligation.
 /// # Errors
-/// Returns premature completion or a different storage-effect count.
+/// Rejects premature completion and any divergence from the probed prefix.
 pub(super) fn require_stopped_effect(
     label: &str,
     probe: &[StorageEffect],
     expected: EffectCut,
     run: EffectBoundaryRun,
 ) -> TaskResult<MutationCommit> {
-    if run.completed
-        || run.completed_effects != expected.effect
-        || run.effects.len() != expected.effect
-    {
+    let prefix = probe
+        .get(..expected.effect)
+        .ok_or_else(|| io::Error::other("crash boundary beyond probe"))?;
+    if run.completed || run.effects != prefix {
+        let matched = prefix
+            .iter()
+            .zip(&run.effects)
+            .take_while(|(a, b)| a == b)
+            .count();
         return Err(io::Error::other(format!(
-            "{label} boundary {} produced completed={} effects={} trace={}",
+            "{label} boundary {} matched {matched} effects, expected {:?}, observed {:?}, completed={}",
             effect_cut_stem(expected),
+            prefix.get(matched),
+            run.effects.get(matched),
             run.completed,
-            run.completed_effects,
-            run.effects.len()
-        ))
-        .into());
+        )).into());
     }
     Ok(run.commit)
 }

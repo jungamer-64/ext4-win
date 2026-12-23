@@ -893,6 +893,7 @@ fn verify_data_cuts(linux: LinuxEnvironment, root: &Path, baseline: &Path) -> Ta
         let result = (|| -> TaskResult<()> {
             let commit = require_stopped_effect(
                 "journaled file data",
+                &effects,
                 cut,
                 overwrite_until_boundary(&image, Some(cut))?,
             )?;

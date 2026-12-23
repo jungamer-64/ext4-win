@@ -16,6 +16,26 @@ use super::*;
 use super::super::journal_fixtures::journal_fixture_directory;
 
 #[test]
+fn identical_counts_cannot_hide_a_different_flush_target() {
+    let filesystem = StorageEffect::Flush {
+        target: ext4_core::StorageTarget::Filesystem,
+    };
+    let journal = StorageEffect::Flush {
+        target: ext4_core::StorageTarget::ExternalJournal,
+    };
+    let cut = EffectCut {
+        effect: 2,
+        persistence: CrashPersistence::DurableOnly,
+    };
+    let run = EffectBoundaryRun {
+        effects: vec![filesystem, filesystem],
+        completed: false,
+        commit: MutationCommit::Pending,
+    };
+    assert!(require_stopped_effect("recovery", &[journal, filesystem], cut, run).is_err());
+}
+
+#[test]
 fn only_failed_cuts_retain_their_images_and_cut_label() -> TaskResult<()> {
     let root = crate::process::repository_root()?;
     let task = "fault-evidence-contract";
@@ -165,7 +185,8 @@ fn commit_flush_crashes_require_the_durable_successor() -> TaskResult<()> {
                 effect,
                 persistence: CrashPersistence::DurableOnly,
             };
-            let commit = require_stopped_effect("commit flush", cut, execute(Some(cut))?)?;
+            let commit =
+                require_stopped_effect("commit flush", &probe.effects, cut, execute(Some(cut))?)?;
             assert_eq!(commit, MutationCommit::Durable);
             assert!(commit.require_endpoint(MutationEndpoint::Old).is_err());
             commit.require_endpoint(MutationEndpoint::New)?;

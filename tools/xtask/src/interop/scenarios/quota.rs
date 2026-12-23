@@ -153,7 +153,7 @@ fn verify_quota_growth_cuts(linux: LinuxEnvironment, baseline: &Path) -> TaskRes
         quota_growth_until_boundary(&image, None)?,
     )?;
     let mut checked = 0_usize;
-    for (position, effect) in effects.into_iter().enumerate() {
+    for (position, effect) in effects.iter().enumerate() {
         if !matches!(effect, StorageEffect::Flush { .. }) {
             continue;
         }
@@ -166,6 +166,7 @@ fn verify_quota_growth_cuts(linux: LinuxEnvironment, baseline: &Path) -> TaskRes
         fs::copy(baseline, &image)?;
         let commit = require_stopped_effect(
             "quota tree growth",
+            &effects,
             cut,
             quota_growth_until_boundary(&image, Some(cut))?,
         )?;

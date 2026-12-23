@@ -457,6 +457,7 @@ fn verify_quota_orphan(
         fs::copy(image, &interrupted)?;
         super::crash::require_stopped_effect(
             "quota orphan recovery",
+            &effects,
             cut,
             run_internal_mount_until_boundary(&interrupted, replay_access, Some(cut))?,
         )?;

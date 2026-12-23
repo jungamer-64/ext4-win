@@ -536,7 +536,7 @@ fn verify_orphan_fault_matrix(linux: LinuxEnvironment, root: &Path) -> TaskResul
         fs::copy(&baseline, &image)?;
         let result = (|| -> TaskResult<()> {
             let run = run_internal_mount_until_boundary(&image, access, Some(cut))?;
-            require_stopped_effect("orphan recovery", cut, run)?;
+            require_stopped_effect("orphan recovery", &effects, cut, run)?;
             drive_core_mount_and_clean_close(&image)?;
             verify_internal_e2fsck_clean(linux, &image, &label)?;
             if debugfs_free_space(linux, &image)? != expected_space {
