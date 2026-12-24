@@ -641,11 +641,17 @@ impl MutationResolvePass<'_, '_, '_> {
             let block_size = pass.mutation.volume.superblock.block_size();
             let width =
                 usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?;
+            let blocks = round_up_div(bound.bytes(), u64::from(block_size.bytes()))?;
             let mut offset = FileOffset::ZERO;
             while offset.bytes() < bound.bytes() {
                 let logical = offset.logical_block(block_size)?;
                 if matches!(tree.map_logical(logical), BlockMapping::Hole) {
-                    let physical = pass.mutation.allocate_extent_block(&tree, logical)?;
+                    let upcoming = blocks
+                        .checked_sub(logical.as_u64())
+                        .ok_or(Error::ArithmeticOverflow)?;
+                    let physical = pass
+                        .mutation
+                        .allocate_extent_block(&tree, logical, upcoming)?;
                     tree.insert_uninitialized(logical, physical)?;
                 }
                 offset = offset.checked_add_len(width)?;
@@ -1252,7 +1258,13 @@ impl MutationResolvePass<'_, '_, '_> {
                     let physical = if already_allocated {
                         tree.initialize_block(logical_block)?
                     } else {
-                        let physical = self.mutation.allocate_extent_block(tree, logical_block)?;
+                        let upcoming = in_block
+                            .checked_add(total_remaining)
+                            .ok_or(Error::ArithmeticOverflow)?
+                            .div_ceil(block_size_u64);
+                        let physical =
+                            self.mutation
+                                .allocate_extent_block(tree, logical_block, upcoming)?;
                         tree.insert_or_extend_initialized(logical_block, physical)?;
                         physical
                     };
@@ -1384,7 +1396,13 @@ impl MutationResolvePass<'_, '_, '_> {
                 ),
                 BlockMapping::Hole => {
                     initializer = may_fill_initializer.then_some(self.mutation.file_writes.len());
-                    let physical = self.mutation.allocate_extent_block(tree, logical_block)?;
+                    let upcoming = in_block
+                        .checked_add(total_remaining)
+                        .ok_or(Error::ArithmeticOverflow)?
+                        .div_ceil(block_size_u64);
+                    let physical =
+                        self.mutation
+                            .allocate_extent_block(tree, logical_block, upcoming)?;
                     tree.insert_or_extend_initialized(logical_block, physical)?;
                     (physical, EncryptedBlockBase::ZeroedPlaintext)
                 }

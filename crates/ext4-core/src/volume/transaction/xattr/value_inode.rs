@@ -42,7 +42,13 @@ impl MetadataMutation<'_, '_> {
             // The fresh tree visits each logical block once. In a single-block
             // cluster, its initializer can carry the final payload and zero tail.
             let initializer = may_fill_initializer.then_some(self.file_writes.len());
-            let block = self.allocate_extent_block(&tree, logical_block)?;
+            let upcoming = value
+                .len()
+                .checked_sub(start)
+                .ok_or(Error::ArithmeticOverflow)?
+                .div_ceil(width);
+            let upcoming = u64::try_from(upcoming).map_err(|_| Error::ArithmeticOverflow)?;
+            let block = self.allocate_extent_block(&tree, logical_block, upcoming)?;
             tree.insert_or_extend_initialized(logical_block, block)?;
             let count = end.checked_sub(start).ok_or(Error::ArithmeticOverflow)?;
             let payload = value.get(start..end).ok_or(Error::DeviceRange)?;

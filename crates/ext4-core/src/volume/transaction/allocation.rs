@@ -67,6 +67,16 @@ pub(super) struct AllocationCursor {
     bitmap_index: usize,
 }
 
+/// Locates the claimed image of one group in the append-only staging list, so consecutive
+/// placements need not decode that group's descriptor again.
+#[derive(Clone, Copy)]
+pub(super) struct PlacementGroup {
+    /// Group described by the image.
+    group: BlockGroupId,
+    /// Index of the retained image for that group.
+    bitmap_index: usize,
+}
+
 /// An exclusion snapshot observes reserved space; it cannot create allocation ownership.
 #[derive(Debug)]
 pub(super) enum AllocationExclusionSource {
@@ -244,6 +254,52 @@ impl ClusterAvailability<'_> {
         Ok(None)
     }
 
+    /// Selects an interval for a run of `count` clusters, using only resident ownership.
+    /// The first sufficient interval wins; without one, the widest interval limits how many
+    /// pieces the run is split into. The bitmap still decides whether its clusters are free.
+    /// # Errors
+    /// Reports an interval width that cannot be represented.
+    fn placement_interval(
+        &self,
+        from: ClusterAddress,
+        limit: ClusterAddress,
+        count: crate::ClusterCount,
+    ) -> Result<Option<core::ops::Range<ClusterAddress>>> {
+        let mut widest = None;
+        let mut widest_len = 0;
+        for gap in self.committed.unowned_gaps(from, limit) {
+            let mut cluster = gap.start;
+            // Reservations can only narrow a gap, so a gap this narrow cannot improve the choice.
+            while interval_width(cluster, gap.end)? > widest_len {
+                let (end, available) = self.unreserved_segment(cluster, gap.end);
+                let len = interval_width(cluster, end)?;
+                if available && len > widest_len {
+                    (widest, widest_len) = (Some(cluster..end), len);
+                    if len >= count.as_u64() {
+                        return Ok(widest);
+                    }
+                }
+                cluster = end;
+            }
+        }
+        Ok(widest)
+    }
+
+    /// Whether neither this transaction nor an independent reservation touches a cluster
+    /// without a committed owner, and where, no later than `end`, that answer may change.
+    fn unreserved_segment(
+        &self,
+        cluster: ClusterAddress,
+        end: ClusterAddress,
+    ) -> (ClusterAddress, bool) {
+        let (end, delta) = self.staged.segment(cluster, end);
+        match self.exclusions.next_range(cluster) {
+            Some(reserved) if reserved.start <= cluster => (end.min(reserved.end), false),
+            Some(reserved) => (end.min(reserved.start), delta == 0),
+            None => (end, delta == 0),
+        }
+    }
+
     /// For full clusters with clear bitmap bits, returns the exclusive end of the
     /// first interval with uniform availability. A committed owner still prevents
     /// reuse when this transaction has staged its retirement.
@@ -272,16 +328,29 @@ impl ClusterAvailability<'_> {
     }
 }
 
+/// Number of clusters in an ordered half-open interval.
+/// # Errors
+/// Rejects a reversed interval.
+fn interval_width(start: ClusterAddress, end: ClusterAddress) -> Result<u64> {
+    end.get()
+        .checked_sub(start.get())
+        .ok_or(Error::ArithmeticOverflow)
+}
+
 impl MetadataMutation<'_, '_> {
     /// Allocates an unmapped logical block in its extent stream's physical cluster.
     /// Existing mappings in the same logical cluster select both the physical cluster and the
     /// offset within it. The caller records the extent's initialized or unwritten state.
+    ///
+    /// `upcoming` counts the consecutive logical blocks the caller is about to map, starting
+    /// with this one. It only guides placement and reserves nothing.
     /// # Errors
     /// Returns invalid geometry, reference-accounting, arithmetic, or cluster-allocation failures.
     pub(super) fn allocate_extent_block(
         &mut self,
         tree: &MutableExtentTree,
         logical_block: LogicalBlock,
+        upcoming: u64,
     ) -> Result<BlockAddress> {
         let blocks_per_cluster = u64::from(self.volume.superblock.blocks_per_cluster().as_u32());
         let logical = logical_block.as_u64();
@@ -306,9 +375,136 @@ impl MetadataMutation<'_, '_> {
             self.record_cluster_reference_delta(cluster, 1)?;
             return Ok(physical);
         }
-        let first_block = self.allocate_cluster()?;
+        let successor = match logical_cluster_start.checked_sub(1) {
+            Some(previous) => tree
+                .allocated_block(LogicalBlock::try_from(previous)?)?
+                .map(|physical| self.volume.superblock.cluster_of_block(physical))
+                .transpose()?
+                .map(|cluster| {
+                    cluster
+                        .get()
+                        .checked_add(1)
+                        .map(ClusterAddress::new)
+                        .ok_or(Error::ArithmeticOverflow)
+                })
+                .transpose()?,
+            None => None,
+        };
+        let clusters = crate::ClusterCount::new(
+            cluster_offset
+                .checked_add(upcoming)
+                .ok_or(Error::ArithmeticOverflow)?
+                .div_ceil(blocks_per_cluster),
+        )?;
+        let first_block = match self.place_cluster(successor, clusters)? {
+            Some(block) => block,
+            None => self.allocate_cluster()?,
+        };
         let cluster = self.volume.superblock.cluster_of_block(first_block)?;
         self.physical_block_in_cluster(cluster, cluster_offset)
+    }
+
+    /// Claims the cluster that continues a stream's preceding extent, or else the start of a
+    /// free run chosen for the `count` clusters still to be mapped. Searching onward from the
+    /// preceding extent keeps a growing file from rescanning the fragmented space below it.
+    /// Returns `None` when ordinary first-fit allocation should decide instead.
+    ///
+    /// Once a complete search finds no sufficient interval, later searches of this pass accept
+    /// the widest one it saw. Splitting a run over fragmented space then costs one complete
+    /// search per distinct interval width, not one per piece.
+    /// # Errors
+    /// Returns metadata reads, inconsistent ownership or accounting failures.
+    fn place_cluster(
+        &mut self,
+        successor: Option<ClusterAddress>,
+        count: crate::ClusterCount,
+    ) -> Result<Option<BlockAddress>> {
+        let limit = self.volume.superblock.full_cluster_end()?;
+        let successor = successor.filter(|cluster| *cluster < limit);
+        if let Some(successor) = successor {
+            let availability = self.cluster_availability()?;
+            if availability.committed.count(successor) == 0
+                && availability.unreserved_segment(successor, limit).1
+                && let Some(block) = self.claim_placement(successor)?
+            {
+                return Ok(Some(block));
+            }
+        }
+        let count = self
+            .widest_placement
+            .map_or(count, |widest| widest.min(count));
+        // First fit already finds the lowest free cluster, which is all a single one needs.
+        if count.as_u64() == 1 {
+            return Ok(None);
+        }
+        let availability = self.cluster_availability()?;
+        if let Some(successor) = successor
+            && let Some(onward) = availability.placement_interval(successor, limit, count)?
+            && interval_width(onward.start, onward.end)? >= count.as_u64()
+        {
+            return self.claim_placement(onward.start);
+        }
+        let Some(interval) =
+            availability.placement_interval(ClusterAddress::new(0), limit, count)?
+        else {
+            return Ok(None);
+        };
+        let found = crate::ClusterCount::new(interval_width(interval.start, interval.end)?)?;
+        if found < count {
+            self.widest_placement = Some(found);
+        }
+        self.claim_placement(interval.start)
+    }
+
+    /// Claims one chosen cluster, leaving no staged image behind when its bitmap bit is used.
+    /// # Errors
+    /// Returns metadata reads, inconsistent ownership or accounting failures.
+    fn claim_placement(&mut self, cluster: ClusterAddress) -> Result<Option<BlockAddress>> {
+        let position = ClusterBitmapPosition::from_cluster(&self.volume.superblock, cluster)?;
+        let group = position.group();
+        if let Some(placed) = self.placement_group.filter(|placed| placed.group == group) {
+            return self.claim_cluster(cluster, position, placed.bitmap_index);
+        }
+        let descriptor = BlockGroupDescriptor::read_from(
+            &mut self.volume.device,
+            &self.volume.superblock,
+            group,
+        )?;
+        let prior_bitmap_updates = self.block_bitmap_updates.len();
+        let bitmap_index = self.ensure_block_bitmap_update(group, &descriptor)?;
+        let claimed = self.claim_cluster(cluster, position, bitmap_index)?;
+        if claimed.is_some() {
+            self.placement_group = Some(PlacementGroup {
+                group,
+                bitmap_index,
+            });
+        } else {
+            self.discard_unclaimed_bitmap(&descriptor, prior_bitmap_updates, bitmap_index)?;
+        }
+        Ok(claimed)
+    }
+
+    /// Withdraws an image staged only to examine an initialized bitmap. The examined block
+    /// stays a dependency of this pass, but an unchanged image is not journaled.
+    /// # Errors
+    /// Reports failure to retain the dependency.
+    fn discard_unclaimed_bitmap(
+        &mut self,
+        descriptor: &BlockGroupDescriptor,
+        prior_bitmap_updates: usize,
+        bitmap_index: usize,
+    ) -> Result<()> {
+        if bitmap_index == prior_bitmap_updates
+            && descriptor.block_bitmap_initialization()
+                == AllocationBitmapInitialization::Initialized
+        {
+            let bitmap = descriptor.block_bitmap();
+            if !self.unchanged_block_dependencies.contains(&bitmap) {
+                self.unchanged_block_dependencies.try_push(bitmap)?;
+            }
+            self.block_bitmap_updates.truncate(prior_bitmap_updates);
+        }
+        Ok(())
     }
 
     /// Converts a cluster-relative block offset within the mounted geometry.
@@ -442,17 +638,7 @@ impl MetadataMutation<'_, '_> {
             if let Some(block) = self.claim_first_available(group, bitmap_index, position.bit())? {
                 return Ok(block);
             }
-            if bitmap_index == prior_bitmap_updates
-                && descriptor.block_bitmap_initialization()
-                    == AllocationBitmapInitialization::Initialized
-            {
-                // Keep the former journal-block dependency without journaling an unchanged image.
-                let bitmap = descriptor.block_bitmap();
-                if !self.unchanged_block_dependencies.contains(&bitmap) {
-                    self.unchanged_block_dependencies.try_push(bitmap)?;
-                }
-                self.block_bitmap_updates.truncate(prior_bitmap_updates);
-            }
+            self.discard_unclaimed_bitmap(&descriptor, prior_bitmap_updates, bitmap_index)?;
             from = self.group_cluster_end(group)?;
         }
         Err(Error::NoSpace)
@@ -1467,6 +1653,127 @@ mod tests {
             drive_two_groups(&full, &[], |mutation| mutation.allocate_cluster().map(drop))?;
         assert_eq!(result, Err(Error::NoSpace));
         assert!(reads.is_empty());
+        Ok(())
+    }
+
+    /// Resident ownership alone decides where a run starts, so only its group is read.
+    ///
+    /// # Errors
+    /// Propagates fixture, storage replay and allocation failures.
+    ///
+    /// # Panics
+    /// Fails if a placement leaves its stream, picks a narrower interval than needed or reads
+    /// the bitmap of a group it did not select.
+    #[test]
+    fn placement_continues_a_stream_then_selects_a_sufficient_interval() -> Result<()> {
+        let count = crate::ClusterCount::new;
+        let cluster = ClusterAddress::new;
+        let epoch = two_group_epoch(0, &[(0, 100, 1), (102, 110, 1), (115, 8300, 1)])?;
+        let free = [
+            100, 101, 110, 111, 112, 113, 114, 8300, 8301, 8302, 8303, 8304,
+        ];
+        let (result, reads) = drive_two_groups(&epoch, &free, |mutation| {
+            assert_eq!(mutation.place_cluster(None, count(1)?)?, None);
+            for (successor, wanted, expected) in [
+                (None, 4, 110),
+                (Some(111), 3, 111),
+                // The clusters staged above leave exactly three in this interval.
+                (Some(102), 3, 112),
+                // An insufficient interval ahead does not hide a sufficient one behind.
+                (None, 2, 100),
+            ] {
+                assert_eq!(
+                    mutation.place_cluster(successor.map(cluster), count(wanted)?)?,
+                    Some(BlockAddress::new(expected + 1))
+                );
+            }
+            Ok(())
+        })?;
+        result?;
+        assert_eq!(reads, [2048, 3072]);
+
+        let (result, reads) = drive_two_groups(&epoch, &free, |mutation| {
+            let block = mutation.place_cluster(Some(cluster(115)), count(5)?)?;
+            assert_eq!(block, Some(BlockAddress::new(8301)));
+            Ok(())
+        })?;
+        result?;
+        assert_eq!(reads, [2048, GROUP_ONE_BITMAP]);
+
+        let crowded = two_group_epoch(0, &[(0, 100, 1), (102, 110, 1), (115, 16384, 1)])?;
+        let (result, _) = drive_two_groups(&crowded, &free, |mutation| {
+            // Each complete search lowers the accepted width until single clusters remain.
+            for (wanted, expected, widest) in [
+                (8, Some(111), Some(5)),
+                (7, Some(112), Some(4)),
+                (3, Some(113), Some(4)),
+                (2, Some(101), Some(4)),
+                (2, Some(114), Some(4)),
+                (2, Some(102), Some(1)),
+                (2, None, Some(1)),
+            ] {
+                let block = mutation.place_cluster(None, count(wanted)?)?;
+                assert_eq!(block, expected.map(BlockAddress::new));
+                assert_eq!(mutation.widest_placement, widest.map(count).transpose()?);
+            }
+            Ok(())
+        })?;
+        result
+    }
+
+    /// A used bitmap bit without a known owner still rejects the chosen placement.
+    ///
+    /// # Errors
+    /// Propagates fixture, storage replay and allocation failures.
+    ///
+    /// # Panics
+    /// Fails if the used cluster is claimed or its unchanged bitmap would be journaled.
+    #[test]
+    fn placement_leaves_no_image_when_the_bitmap_rejects_its_start() -> Result<()> {
+        let epoch = two_group_epoch(0, &[(0, 100, 1)])?;
+        let (result, _) = drive_two_groups(&epoch, &[140], |mutation| {
+            let count = crate::ClusterCount::new(4)?;
+            assert_eq!(mutation.place_cluster(None, count)?, None);
+            assert!(mutation.block_bitmap_updates.is_empty());
+            assert!(mutation.cluster_deltas.is_empty());
+            assert_eq!(
+                mutation.unchanged_block_dependencies,
+                [BlockAddress::new(3)]
+            );
+            assert_eq!(mutation.allocate_cluster()?.get(), 141);
+            Ok(())
+        })?;
+        result
+    }
+
+    /// Reservations held outside this transaction split an ownerless interval.
+    ///
+    /// # Errors
+    /// Propagates count construction and interval arithmetic failures.
+    ///
+    /// # Panics
+    /// Fails if a selected interval overlaps the reservation.
+    #[test]
+    fn placement_intervals_exclude_independent_reservations() -> Result<()> {
+        let cluster = ClusterAddress::new;
+        let availability = ClusterAvailability {
+            committed: &ClusterReferenceIndex::empty_fixture(),
+            staged: &ClusterReferenceDeltas::new(),
+            exclusions: &AllocationExclusionSource::RecoverySingle(ProtectedClusters {
+                first: cluster(10),
+                end: cluster(20),
+            }),
+        };
+        for (count, expected) in [(4, 0..10), (10, 0..10), (11, 20..40), (90, 20..40)] {
+            assert_eq!(
+                availability.placement_interval(
+                    cluster(0),
+                    cluster(40),
+                    crate::ClusterCount::new(count)?
+                )?,
+                Some(cluster(expected.start)..cluster(expected.end))
+            );
+        }
         Ok(())
     }
 

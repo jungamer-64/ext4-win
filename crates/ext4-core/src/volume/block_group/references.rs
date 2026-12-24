@@ -110,6 +110,26 @@ impl ClusterReferenceIndex {
         unowned
     }
 
+    /// Visits every maximal ownerless interval of `from..limit` in ascending order.
+    pub(in crate::volume) fn unowned_gaps(
+        &self,
+        from: ClusterAddress,
+        limit: ClusterAddress,
+    ) -> impl Iterator<Item = core::ops::Range<ClusterAddress>> + '_ {
+        let following = self.runs.partition_point(|run| run.end <= from);
+        self.runs
+            .iter()
+            .skip(following)
+            .map(|run| (run.start, run.end))
+            .chain(core::iter::once((limit, limit)))
+            .scan(from, move |start, (owned, end)| {
+                let gap = *start..owned.min(limit);
+                *start = end;
+                (gap.start < limit).then_some(gap)
+            })
+            .filter(|gap| !gap.is_empty())
+    }
+
     /// Checks one uniform change against every count in `start..end`.
     /// # Errors
     /// Rejects a resulting count below zero or outside the signed count range.
@@ -337,6 +357,35 @@ mod tests {
             )?;
         }
         Ok(deltas)
+    }
+
+    #[test]
+    fn unowned_gaps_cover_exactly_the_clusters_without_an_owner() -> Result<()> {
+        let cluster = ClusterAddress::new;
+        let mut index = ClusterReferenceIndex::new();
+        for (start, end, count) in [(2, 4, 1), (4, 6, 2), (8, 9, 1), (12, 20, 1)] {
+            index.append_owned_range(cluster(start), cluster(end), count)?;
+        }
+        for from in 0..24 {
+            for limit in 0..24 {
+                let mut unowned = Vec::new();
+                let mut previous_end = None;
+                for gap in index.unowned_gaps(cluster(from), cluster(limit)) {
+                    assert!(gap.start < gap.end);
+                    assert!(previous_end.is_none_or(|end| end < gap.start));
+                    previous_end = Some(gap.end);
+                    for member in gap.start.get()..gap.end.get() {
+                        unowned.try_push(member)?;
+                    }
+                }
+                assert!(
+                    (from..limit)
+                        .filter(|member| index.count(cluster(*member)) == 0)
+                        .eq(unowned)
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]

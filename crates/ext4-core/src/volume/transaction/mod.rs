@@ -413,6 +413,10 @@ struct MetadataMutation<'storage, 'epoch> {
     block_bitmap_updates: Vec<BlockImage>,
     /// First-fit progress belongs only to this resolution pass and its fixed exclusions.
     allocation_cursor: Option<allocation::AllocationCursor>,
+    /// Group whose retained bitmap image supplied the latest extent placement.
+    placement_group: Option<allocation::PlacementGroup>,
+    /// Widest free interval left by a complete placement search that found none sufficient.
+    widest_placement: Option<crate::ClusterCount>,
     /// Metadata blocks this pass relied on without staging an update: initialized block bitmaps
     /// examined by allocation and extent nodes whose contents did not change.
     unchanged_block_dependencies: Vec<BlockAddress>,
@@ -1124,6 +1128,8 @@ impl<'storage, 'epoch> MetadataMutation<'storage, 'epoch> {
             inode_updates: inodes::StagedInodes::default(),
             block_bitmap_updates: Vec::new(),
             allocation_cursor: None,
+            placement_group: None,
+            widest_placement: None,
             unchanged_block_dependencies: Vec::new(),
             inode_bitmap_updates: Vec::new(),
             directory_updates: StagedBlocks::default(),

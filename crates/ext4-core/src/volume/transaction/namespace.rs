@@ -603,9 +603,11 @@ impl MutationResolvePass<'_, '_, '_> {
                         .as_u32()
                         == 1)
                         .then_some(pass.mutation.file_writes.len());
-                    let block = pass
-                        .mutation
-                        .allocate_extent_block(&tree, LogicalBlock::try_from(logical)?)?;
+                    let block = pass.mutation.allocate_extent_block(
+                        &tree,
+                        LogicalBlock::try_from(logical)?,
+                        1,
+                    )?;
                     let reused_initializer = if let Some(initializer) = initializer {
                         pass.mutation.fill_fresh_ordered_initializer(
                             initializer,
@@ -1632,7 +1634,7 @@ impl MetadataMutation<'_, '_> {
         }
 
         let logical_block = LogicalBlock::try_from(block_count)?;
-        let new_physical = self.allocate_extent_block(&tree, logical_block)?;
+        let new_physical = self.allocate_extent_block(&tree, logical_block, 1)?;
         tree.insert_or_extend_initialized(logical_block, new_physical)?;
 
         // This fresh leaf has no predecessor records to search or authenticate.
@@ -2069,7 +2071,7 @@ impl MetadataMutation<'_, '_> {
         let logical = u32::try_from(*next_logical).map_err(|_| Error::DirectoryIndexFull)?;
         DxEntry::new(0, logical)?;
         let logical_block = LogicalBlock::try_from(*next_logical)?;
-        let physical = self.allocate_extent_block(tree, logical_block)?;
+        let physical = self.allocate_extent_block(tree, logical_block, 1)?;
         tree.insert_or_extend_initialized(logical_block, physical)?;
         *next_logical = next_logical
             .checked_add(1)

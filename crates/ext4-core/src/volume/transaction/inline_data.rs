@@ -209,7 +209,7 @@ impl MetadataMutation<'_, '_> {
                     )?;
                     // Chunks visit each logical block of the new tree exactly once.
                     let initializer = may_fill_initializer.then_some(self.file_writes.len());
-                    let physical = self.allocate_extent_block(&tree, logical)?;
+                    let physical = self.allocate_extent_block(&tree, logical, 1)?;
                     tree.insert_or_extend_initialized(logical, physical)?;
                     if let Some(initializer) = initializer
                         && self.fill_fresh_ordered_initializer(
@@ -288,7 +288,7 @@ impl MetadataMutation<'_, '_> {
         block: DirectoryBlock,
     ) -> Result<()> {
         let logical = LogicalBlock::try_from(index)?;
-        let physical = self.allocate_extent_block(tree, logical)?;
+        let physical = self.allocate_extent_block(tree, logical, 1)?;
         tree.insert_or_extend_initialized(logical, physical)?;
         self.directory_updates.stage(physical, block.into_bytes())
     }

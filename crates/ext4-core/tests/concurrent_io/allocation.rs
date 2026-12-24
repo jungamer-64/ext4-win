@@ -127,6 +127,56 @@ fn extending_a_deep_extent_tree_rewrites_only_its_last_leaf() -> Result<()> {
 }
 
 #[test]
+fn interleaved_growth_skips_small_holes_and_keeps_each_write_contiguous() -> Result<()> {
+    use ext4_core::ZeroRangeAllocation;
+    const WRITE: usize = 16 * 1024;
+    let mut fixture = Fixture::from_disk(small_block_disk())?;
+    let (holes, first) = (fixture.a, fixture.b);
+    let second = fixture.mutate(|pass| {
+        let root = pass.directory(DirectoryNodeId::ROOT)?;
+        let metadata = NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?);
+        let second = pass.create_file(root, &Ext4Name::new(b"interleaved")?, metadata)?;
+        pass.write_file_range(second, FileOffset::ZERO, b"c")?;
+        let file = pass.file(holes)?;
+        pass.write_file_range(file, FileOffset::ZERO, &vec![7; 64 * 1024])?;
+        Ok(second.id())
+    })?;
+    fixture.mutate(|pass| {
+        let file = pass.file(holes)?;
+        (0..32_u64).try_for_each(|index| {
+            pass.zero_file_range(
+                file,
+                FileOffset::from_bytes(index * 2048),
+                FileOffset::from_bytes(index * 2048 + 1024),
+                ZeroRangeAllocation::Release,
+            )
+        })
+    })?;
+    for round in 0..4_u8 {
+        for (file, tag) in [(first, 0x10), (second, 0x20)] {
+            let offset = FileOffset::from_bytes(1024 + u64::from(round) * 16 * 1024);
+            fixture.mutate(|pass| {
+                let file = pass.file(file)?;
+                pass.write_file_range(file, offset, &[tag + round; WRITE])
+            })?;
+        }
+    }
+    fixture.remount()?;
+    for (file, tag) in [(first, 0x10), (second, 0x20)] {
+        // The original one-block prefix and at most one extent per write.
+        let (_, extents) = small_block_extent_nodes(&fixture.disk, NodeId::File(file))?;
+        assert!(extents <= 5, "{extents} extents");
+        for round in 0..4_u8 {
+            let mut bytes = [0; WRITE];
+            let offset = FileOffset::from_bytes(1024 + u64::from(round) * 16 * 1024);
+            fixture.read(|pass| pass.read_file(file, offset, &mut bytes))?;
+            assert!(bytes.iter().all(|byte| *byte == tag + round));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn checksummed_flex_group_allocation_survives_a_normal_remount() -> Result<()> {
     let mut fixture = Fixture::from_disk(small_block_disk())?;
     let geometry = fixture.epoch.geometry();

@@ -294,7 +294,7 @@ impl MetadataMutation<'_, '_> {
             return Ok(());
         }
         let logical = LogicalBlock::from_u32(0);
-        let physical = self.allocate_extent_block(tree, logical)?;
+        let physical = self.allocate_extent_block(tree, logical, 1)?;
         tree.insert_or_extend_initialized(logical, physical)?;
         let inode = raw.parse()?;
         let mut block = DirectoryBlock::empty(

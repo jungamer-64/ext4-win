@@ -507,7 +507,7 @@ fn quota_page_growth_offset(
     let physical = match tree.map_logical(logical) {
         BlockMapping::Physical(block) => block,
         BlockMapping::Hole => {
-            let block = mutation.allocate_extent_block(tree, logical)?;
+            let block = mutation.allocate_extent_block(tree, logical, 1)?;
             tree.insert_or_extend_initialized(logical, block)?;
             mutation.stage_file_write(
                 FileDataPersistence::Journaled,
