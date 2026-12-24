@@ -2942,6 +2942,7 @@ fn retained_writes_cross_block_boundaries_on_external_journals_and_inline_files(
             filesystem: filesystem.to_vec(),
             journal: journal.to_vec(),
             storage_effects: 0,
+            filesystem_writes: Vec::new(),
             fail_next_flush: false,
         })
     };

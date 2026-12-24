@@ -413,8 +413,9 @@ struct MetadataMutation<'storage, 'epoch> {
     block_bitmap_updates: Vec<BlockImage>,
     /// First-fit progress belongs only to this resolution pass and its fixed exclusions.
     allocation_cursor: Option<allocation::AllocationCursor>,
-    /// Initialized block bitmaps examined by allocation without staging an update.
-    unchanged_block_bitmap_dependencies: Vec<BlockAddress>,
+    /// Metadata blocks this pass relied on without staging an update: initialized block bitmaps
+    /// examined by allocation and extent nodes whose contents did not change.
+    unchanged_block_dependencies: Vec<BlockAddress>,
     /// Inode bitmap images staged for allocation changes.
     inode_bitmap_updates: Vec<BlockImage>,
     /// Directory block images staged after dirent mutation.
@@ -1123,7 +1124,7 @@ impl<'storage, 'epoch> MetadataMutation<'storage, 'epoch> {
             inode_updates: inodes::StagedInodes::default(),
             block_bitmap_updates: Vec::new(),
             allocation_cursor: None,
-            unchanged_block_bitmap_dependencies: Vec::new(),
+            unchanged_block_dependencies: Vec::new(),
             inode_bitmap_updates: Vec::new(),
             directory_updates: StagedBlocks::default(),
             extent_updates: StagedBlocks::default(),
@@ -1224,6 +1225,7 @@ impl MetadataMutation<'_, '_> {
         let block_size = self.volume.superblock.block_size();
         let required = tree.required_metadata_blocks(block_size)?;
         let mut metadata_blocks = tree.take_metadata_blocks();
+        let retained = metadata_blocks.len().min(required);
         while metadata_blocks.len() < required {
             metadata_blocks.try_push(self.allocate_cluster()?)?;
         }
@@ -1238,7 +1240,7 @@ impl MetadataMutation<'_, '_> {
             block_size,
             crate::volume::orphan::extent_context(self.volume.superblock, &data),
         )?;
-        self.stage_serialized_extent_tree(raw_inode, serialized)?;
+        self.stage_serialized_extent_tree(raw_inode, serialized, retained)?;
         self.set_inode_allocation_size(raw_inode, Some(&tree))
     }
 
@@ -1363,18 +1365,40 @@ impl MetadataMutation<'_, '_> {
         allocation_size_from_blocks(blocks, attribute_bytes)
     }
 
-    /// Writes the serialized inode root, then transfers external blocks into staging.
+    /// Writes the serialized inode root, then transfers changed external blocks into staging.
+    ///
+    /// The first `retained` images reuse blocks the loaded tree already owned, so one that equals
+    /// its current contents needs no journal image. A newly claimed block is always staged: its
+    /// claim also staged zeroes, which would otherwise replace matching stale contents.
     /// # Errors
     ///
-    /// Returns an error when the inode-root extent payload cannot be written or staging cannot grow.
+    /// Returns an error when the inode-root extent payload cannot be written, a retained block
+    /// cannot be read or staging cannot grow.
     fn stage_serialized_extent_tree(
         &mut self,
         raw_inode: &mut impl ExtentInodeRecord,
         serialized: SerializedExtentTree,
+        retained: usize,
     ) -> Result<()> {
         raw_inode.set_extent_root_bytes(serialized.inode_root())?;
-        for image in serialized.into_external_blocks() {
+        let block_size = self.volume.superblock.block_size();
+        let mut committed = Vec::new();
+        for (index, image) in serialized.into_external_blocks().into_iter().enumerate() {
             let (block, bytes) = image.into_parts();
+            if index < retained && self.extent_updates.get(block).is_none() {
+                if committed.is_empty() {
+                    committed = memory::repeated_vec(0_u8, bytes.len())?;
+                }
+                self.volume
+                    .device
+                    .read_metadata_exact_at(block_size.offset_of(block)?, &mut committed)?;
+                if committed == bytes {
+                    if !self.unchanged_block_dependencies.contains(&block) {
+                        self.unchanged_block_dependencies.try_push(block)?;
+                    }
+                    continue;
+                }
+            }
             self.extent_updates.stage(block, bytes)?;
         }
         Ok(())

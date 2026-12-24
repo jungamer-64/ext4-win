@@ -82,8 +82,8 @@ impl MetadataMutation<'_, '_> {
             let resource = MutationResource::journal_block(block.block());
             observed.include(resource, coordinator.resource_version(resource))?;
         }
-        for bitmap in &self.unchanged_block_bitmap_dependencies {
-            let resource = MutationResource::journal_block(*bitmap);
+        for block in &self.unchanged_block_dependencies {
+            let resource = MutationResource::journal_block(*block);
             observed.include(resource, coordinator.resource_version(resource))?;
         }
         // The completed metadata images required sealed inode slots. Counting their

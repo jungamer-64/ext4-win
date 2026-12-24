@@ -59,6 +59,7 @@ fn persisted_metadata_checksums_precede_mount_authority() -> Result<()> {
             filesystem: fixture.disk.filesystem.to_vec(),
             journal: fixture.disk.journal.to_vec(),
             storage_effects: 0,
+            filesystem_writes: Vec::new(),
             fail_next_flush: false,
         };
         *disk.filesystem.get_mut(offset).ok_or(Error::DeviceRange)? ^= mask;

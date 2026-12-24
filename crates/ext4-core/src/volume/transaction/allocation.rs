@@ -448,8 +448,8 @@ impl MetadataMutation<'_, '_> {
             {
                 // Keep the former journal-block dependency without journaling an unchanged image.
                 let bitmap = descriptor.block_bitmap();
-                if !self.unchanged_block_bitmap_dependencies.contains(&bitmap) {
-                    self.unchanged_block_bitmap_dependencies.try_push(bitmap)?;
+                if !self.unchanged_block_dependencies.contains(&bitmap) {
+                    self.unchanged_block_dependencies.try_push(bitmap)?;
                 }
                 self.block_bitmap_updates.truncate(prior_bitmap_updates);
             }
@@ -1442,7 +1442,7 @@ mod tests {
             for cluster in [8310, 8311, 8313, 8314] {
                 assert_eq!(mutation.allocate_cluster()?.get(), cluster + 1);
             }
-            assert!(mutation.unchanged_block_bitmap_dependencies.is_empty());
+            assert!(mutation.unchanged_block_dependencies.is_empty());
             assert_eq!(mutation.allocate_cluster(), Err(Error::NoSpace));
             Ok(())
         })?;
@@ -1622,7 +1622,7 @@ mod tests {
                         .ok_or(Error::DeviceIo)?;
                     assert_eq!(image.block.get(), 8195);
                     assert_eq!(
-                        mutation.unchanged_block_bitmap_dependencies,
+                        mutation.unchanged_block_dependencies,
                         [BlockAddress::new(3)]
                     );
                     Ok(())

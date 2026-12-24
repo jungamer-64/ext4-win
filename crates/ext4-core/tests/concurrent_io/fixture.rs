@@ -172,6 +172,9 @@ pub(super) struct Disk {
     pub(super) journal: Vec<u8>,
     /// Submitted writes and flushes, including requests made before mount publication.
     pub(super) storage_effects: usize,
+    /// Byte ranges submitted as filesystem writes, in order. A test clears them to observe
+    /// one commit and its checkpoint.
+    pub(super) filesystem_writes: Vec<core::ops::Range<usize>>,
     /// Fail one submitted barrier after its request ownership reaches the lower simulator.
     pub(super) fail_next_flush: bool,
 }
@@ -344,6 +347,7 @@ impl Disk {
             )
             .to_vec(),
             storage_effects: 0,
+            filesystem_writes: Vec::new(),
             fail_next_flush: false,
         }
     }
@@ -368,6 +372,8 @@ impl Disk {
                 Error::DeviceIo,
             ));
         }
+        let written = matches!(request, StorageRequest::Write { .. })
+            && request.target() == StorageTarget::Filesystem;
         let image = match request.target() {
             StorageTarget::Filesystem => &mut self.filesystem,
             StorageTarget::ExternalJournal => &mut self.journal,
@@ -378,6 +384,9 @@ impl Disk {
                 let start = usize::try_from(offset.get()).map_err(|_| Error::DeviceRange)?;
                 let end = start.checked_add(buffer.len()).ok_or(Error::DeviceRange)?;
                 let range = image.get_mut(start..end).ok_or(Error::DeviceRange)?;
+                if written {
+                    self.filesystem_writes.push(start..end);
+                }
                 #[expect(
                     clippy::disallowed_methods,
                     reason = "the checked image range is constructed with the exact request buffer length before either copy"

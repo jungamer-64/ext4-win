@@ -54,6 +54,8 @@ const INODE_ROOT_ENTRY_CAPACITY: usize = 4;
 const EXTENT_TAIL_SIZE: usize = 4;
 /// ext4 extent trees are bounded; deeper trees are rejected before recursion.
 pub(crate) const MAX_EXTENT_DEPTH: u16 = 5;
+/// Depths zero through four can lie below the deepest inode root.
+const MAX_EXTERNAL_LEVELS: usize = 5;
 /// Exclusive end of ext4 payload blocks; the final u32 value is reserved as a sentinel.
 pub(crate) const LOGICAL_BLOCK_EXCLUSIVE_END: u64 = 0xffff_ffff;
 
@@ -416,7 +418,7 @@ impl Extent {
 pub struct ExtentTree {
     /// Leaf extents collected in on-disk traversal order.
     extents: Vec<Extent>,
-    /// External extent metadata blocks visited while loading the tree.
+    /// External metadata blocks from the leaves upward, each level in logical order.
     metadata_blocks: Vec<BlockAddress>,
 }
 
@@ -433,19 +435,19 @@ impl ExtentTree {
         context: ExtentTreeContext,
     ) -> Result<Self> {
         let mut extents = Vec::new();
-        let mut metadata_blocks = Vec::new();
+        let mut metadata_levels = MetadataLevels::default();
         load_external_extent_nodes(
             root.bytes(),
             block_size,
             reader,
             context,
             &mut extents,
-            &mut metadata_blocks,
+            &mut metadata_levels,
         )?;
         normalize_extents(&mut extents)?;
         Ok(Self {
             extents,
-            metadata_blocks,
+            metadata_blocks: metadata_levels.into_serialization_order()?,
         })
     }
 
@@ -465,7 +467,8 @@ pub struct MutableExtentTree {
     /// Leaf extents in logical order, none overlapping or mergeable with its neighbor.
     /// Every constructor and edit establishes this, so no reader or edit rechecks the list.
     extents: Vec<Extent>,
-    /// External extent metadata blocks reserved for serialization.
+    /// External blocks reserved for serialization, which fills them from the leaves upward.
+    /// A loaded tree keeps this order, so a node whose entries did not change keeps its block.
     metadata_blocks: Vec<BlockAddress>,
 }
 
@@ -1031,6 +1034,37 @@ impl NodeRoute {
     }
 }
 
+/// External node blocks grouped by their depth, each level in logical order.
+#[derive(Default)]
+struct MetadataLevels([Vec<BlockAddress>; MAX_EXTERNAL_LEVELS]);
+
+impl MetadataLevels {
+    /// Admits one node block at its depth.
+    /// # Errors
+    /// Rejects a block already owned by this tree or a depth no external node can have, and
+    /// reports allocation failure.
+    fn admit(&mut self, depth: u16, block: BlockAddress) -> Result<()> {
+        if self.0.iter().any(|level| level.contains(&block)) {
+            return Err(Error::InvalidExtentTree);
+        }
+        self.0
+            .get_mut(usize::from(depth))
+            .ok_or(Error::InvalidExtentTree)?
+            .try_push(block)
+    }
+
+    /// Joins the levels in the order in which serialization consumes blocks.
+    /// # Errors
+    /// Reports allocation failure when index levels follow the leaves.
+    fn into_serialization_order(self) -> Result<Vec<BlockAddress>> {
+        let [mut blocks, indexes @ ..] = self.0;
+        for block in indexes.into_iter().flatten() {
+            blocks.try_push(block)?;
+        }
+        Ok(blocks)
+    }
+}
+
 /// Walks an extent node and all index children, collecting leaf extents.
 /// # Errors
 ///
@@ -1042,7 +1076,7 @@ fn load_external_extent_nodes(
     reader: &mut impl ExtentNodeReader,
     context: ExtentTreeContext,
     extents: &mut Vec<Extent>,
-    metadata_blocks: &mut Vec<BlockAddress>,
+    metadata_levels: &mut MetadataLevels,
 ) -> Result<()> {
     let depth = parse_node(raw, None, NodeRoute::ROOT, |extent| {
         extents.try_push(extent)
@@ -1061,7 +1095,7 @@ fn load_external_extent_nodes(
                 reader,
                 context,
                 extents,
-                metadata_blocks,
+                metadata_levels,
                 &mut bytes,
             )
             .map(|_| ())
@@ -1077,7 +1111,7 @@ fn load_external_extent_nodes(
             reader,
             context,
             extents,
-            metadata_blocks,
+            metadata_levels,
             &mut bytes,
         )?;
         if child_depth > 0 {
@@ -1098,13 +1132,10 @@ fn load_pending_extent_node(
     reader: &mut impl ExtentNodeReader,
     context: ExtentTreeContext,
     extents: &mut Vec<Extent>,
-    metadata_blocks: &mut Vec<BlockAddress>,
+    metadata_levels: &mut MetadataLevels,
     bytes: &mut Vec<u8>,
 ) -> Result<u16> {
-    if metadata_blocks.contains(&child.block) {
-        return Err(Error::InvalidExtentTree);
-    }
-    metadata_blocks.try_push(child.block)?;
+    metadata_levels.admit(child.expected_depth, child.block)?;
     // Each exact read replaces the whole block; only decoded entries survive it.
     if bytes.is_empty() {
         *bytes = memory::repeated_vec(
@@ -2287,8 +2318,16 @@ mod tests {
                 .metadata_blocks
                 .iter()
                 .map(|block| block.get())
-                .eq([105, 100, 101, 102, 103, 104])
+                .eq(100..106)
         );
+        // Reloading keeps every node in its block, including the index above the leaves.
+        let mut reader = SerializedExtentReader {
+            block_size,
+            images: serialized.external_blocks(),
+            previous: None,
+        };
+        let reloaded = MutableExtentTree::load_inode_tree(&root, block_size, &mut reader, context)?;
+        assert_eq!(reloaded.serialize(block_size, context)?, serialized);
 
         let first = serialized
             .external_blocks()

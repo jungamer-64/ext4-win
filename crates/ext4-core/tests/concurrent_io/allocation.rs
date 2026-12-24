@@ -2,9 +2,9 @@
 
 use super::*;
 
-#[test]
-fn checksummed_flex_group_allocation_survives_a_normal_remount() -> Result<()> {
-    let disk = Disk {
+/// The bundled image with 1 KiB blocks, whose external extent leaves hold 84 entries.
+fn small_block_disk() -> Disk {
+    Disk {
         filesystem: include_bytes!(
             "../../../../tools/xtask/fixtures/journal/external-1k-v2-32.filesystem.img"
         )
@@ -14,9 +14,121 @@ fn checksummed_flex_group_allocation_survives_a_normal_remount() -> Result<()> {
         )
         .to_vec(),
         storage_effects: 0,
+        filesystem_writes: Vec::new(),
         fail_next_flush: false,
+    }
+}
+
+/// Follows a group-zero inode's extent tree on the 1 KiB image without the production parser.
+/// Returns its external node blocks from the root downward and the number of leaf entries.
+/// # Errors
+/// Rejects ranges outside the image and address overflow.
+/// # Panics
+/// Panics when a node does not start with the ext4 extent magic.
+fn small_block_extent_nodes(disk: &Disk, node: NodeId) -> Result<(Vec<Vec<usize>>, usize)> {
+    let field = |offset: usize| -> Result<usize> {
+        usize::try_from(fixture_u32(&disk.filesystem, offset)?)
+            .map_err(|_| Error::ArithmeticOverflow)
     };
-    let mut fixture = Fixture::from_disk(disk)?;
+    let displaced = |base: usize, count: usize, width: usize| {
+        count
+            .checked_mul(width)
+            .and_then(|bytes| base.checked_add(bytes))
+            .ok_or(Error::ArithmeticOverflow)
+    };
+    let slot = usize::try_from(
+        node.inode()
+            .as_u32()
+            .checked_sub(1)
+            .ok_or(Error::InvalidInode)?,
+    )
+    .map_err(|_| Error::ArithmeticOverflow)?;
+    // The first descriptor's `bg_inode_table_lo` is at byte 2056; `i_block` begins at byte 40.
+    let mut nodes = vec![displaced(displaced(40, slot, 256)?, field(2056)?, 1024)?];
+    let mut levels = Vec::new();
+    loop {
+        let mut children = Vec::new();
+        let mut entries = 0;
+        let mut depth = 0;
+        for start in nodes {
+            let header = field(start)?;
+            assert_eq!(header & 0xffff, 0xf30a);
+            depth = field(displaced(start, 4, 1)?)? >> 16;
+            entries = displaced(entries, header >> 16, 1)?;
+            for index in 0..header >> 16 {
+                // The header takes 12 bytes, and `ei_leaf_lo` follows the four-byte logical key.
+                children.push(field(displaced(displaced(start, 16, 1)?, index, 12)?)?);
+            }
+        }
+        if depth == 0 {
+            return Ok((levels, entries));
+        }
+        nodes = children
+            .iter()
+            .map(|block| displaced(0, *block, 1024))
+            .collect::<Result<_>>()?;
+        levels.push(children);
+    }
+}
+
+#[test]
+fn extending_a_deep_extent_tree_rewrites_only_its_last_leaf() -> Result<()> {
+    let mut fixture = Fixture::from_disk(small_block_disk())?;
+    let file = fixture.a;
+    let sparse_block = |index: u64| FileOffset::from_bytes(index * 2048);
+    fixture.mutate(|pass| {
+        let selected = pass.file(file)?;
+        (1..350).try_for_each(|index| pass.write_file_range(selected, sparse_block(index), b"x"))
+    })?;
+    // Five leaves exceed the four root entries, so one index node lies above them.
+    let (built, entries) = small_block_extent_nodes(&fixture.disk, NodeId::File(file))?;
+    assert_eq!(built.iter().map(Vec::len).collect::<Vec<_>>(), [1, 5]);
+    assert_eq!(entries, 350);
+    let last = *built
+        .last()
+        .and_then(|leaves| leaves.last())
+        .ok_or(Error::InvalidExtentTree)?;
+    for (remount, index) in [(false, 350), (true, 351)] {
+        if remount {
+            fixture.remount()?;
+        }
+        fixture.disk.filesystem_writes.clear();
+        fixture.mutate(|pass| {
+            let selected = pass.file(file)?;
+            pass.write_file_range(selected, sparse_block(index), b"y")
+        })?;
+        let (nodes, entries) = small_block_extent_nodes(&fixture.disk, NodeId::File(file))?;
+        assert_eq!(nodes, built);
+        assert_eq!(
+            entries,
+            usize::try_from(index).map_err(|_| Error::ArithmeticOverflow)? + 1
+        );
+        let rewritten: Vec<_> = nodes
+            .into_iter()
+            .flatten()
+            .filter(|block| {
+                let start = block * 1024;
+                fixture
+                    .disk
+                    .filesystem_writes
+                    .iter()
+                    .any(|write| write.start < start + 1024 && start < write.end)
+            })
+            .collect();
+        assert_eq!(rewritten, [last]);
+    }
+    fixture.remount()?;
+    for (index, expected) in [(1, b'x'), (349, b'x'), (350, b'y'), (351, b'y')] {
+        let mut byte = [0];
+        fixture.read(|pass| pass.read_file(file, sparse_block(index), &mut byte))?;
+        assert_eq!(byte, [expected], "sparse block {index}");
+    }
+    Ok(())
+}
+
+#[test]
+fn checksummed_flex_group_allocation_survives_a_normal_remount() -> Result<()> {
+    let mut fixture = Fixture::from_disk(small_block_disk())?;
     let geometry = fixture.epoch.geometry();
     assert_eq!(geometry.block_size().bytes(), 1024);
     assert!(geometry.cluster_count().as_u64() > 8192);
