@@ -361,6 +361,34 @@ fn a_crash_recovers_whole_transactions_and_nothing_after_the_flushed_one() -> Re
     Ok(())
 }
 
+/// An overwrite within one timestamp changes no metadata, yet its data needs the same barrier.
+#[test]
+fn a_commit_makes_an_overwrite_without_metadata_durable() -> Result<()> {
+    for mut fixture in [Fixture::new()?, internal_journal()?] {
+        let file = create(&mut fixture, b"in-place", &[0x11; BLOCK])?;
+        fixture.checkpoint()?;
+        let mut stable = copy_media(&fixture.disk);
+        fixture.edit(|pass| {
+            let file = pass.file(file)?;
+            pass.write_file_range(file, FileOffset::ZERO, &[0x22; BLOCK])
+                .map(drop)
+        })?;
+        let goal = JournalGoal::Committed(fixture.epoch.sequence());
+        assert!(!fixture.coordinator.has_reached(goal));
+        stable = reach_observing(&mut fixture, goal, stable, &mut |_disk| Ok(()))?;
+        assert!(fixture.coordinator.has_reached(goal));
+        fixture.disk = stable;
+        fixture.remount()?;
+        let mut bytes = [0; BLOCK];
+        assert_eq!(
+            fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut bytes))?,
+            ReadBytes::from_usize(BLOCK)
+        );
+        assert_eq!(bytes, [0x22; BLOCK]);
+    }
+    Ok(())
+}
+
 #[test]
 fn many_small_changes_share_one_set_of_journal_flushes() -> Result<()> {
     let mut fixture = Fixture::new()?;

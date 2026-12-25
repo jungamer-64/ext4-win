@@ -694,8 +694,13 @@ fn check_journaled_overwrite_visibility(edit: JournaledEdit) -> Result<()> {
 fn one_owner_at_a_time_writes_the_journal_while_changes_keep_joining() -> Result<()> {
     let mut fixture = Fixture::new()?;
     accept_label(&mut fixture, b"first")?;
+    let sealed = JournalGoal::Sealed(fixture.epoch.sequence());
     let committed = JournalGoal::Committed(fixture.epoch.sequence());
+    assert!(!fixture.coordinator.has_reached(sealed));
     let transaction = fixture.start_commit()?;
+    // The running transaction has room again before the commit reaches storage.
+    assert!(fixture.coordinator.has_reached(sealed));
+    assert!(!fixture.coordinator.has_reached(committed));
 
     // The next transaction gathers changes while the first one is being written.
     accept_label(&mut fixture, b"second")?;

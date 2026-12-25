@@ -14,6 +14,8 @@ use alloc::vec::Vec;
 /// How far accepted changes must get.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum JournalGoal {
+    /// The running transaction no longer holds those changes, so it has room again.
+    Sealed(EpochSequence),
     /// A crash keeps every change up to this epoch.
     Committed(EpochSequence),
     /// Home blocks also hold those changes, and clusters freed by them can be reused.
@@ -135,6 +137,7 @@ impl JournalState {
     /// Whether a goal is already met.
     fn has_reached(&self, goal: JournalGoal) -> bool {
         match goal {
+            JournalGoal::Sealed(epoch) => epoch.min(self.accepted) <= self.sealed,
             JournalGoal::Committed(epoch) => epoch.min(self.accepted) <= self.committed,
             JournalGoal::Checkpointed(epoch) => epoch.min(self.accepted) <= self.checkpointed,
         }
@@ -198,7 +201,7 @@ impl JournalState {
     /// Returns an unwritable session, invalid geometry, serialization or allocation failures.
     fn advance(&mut self, goal: JournalGoal, current: &CommittedEpoch) -> Result<JournalWork> {
         let checkpoint = match goal {
-            JournalGoal::Committed(_) => false,
+            JournalGoal::Sealed(_) | JournalGoal::Committed(_) => false,
             JournalGoal::Checkpointed(epoch) => epoch.min(self.accepted) <= self.committed,
         };
         let (prepared, homes) = match &self.lane {
