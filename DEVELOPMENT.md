@@ -28,7 +28,7 @@ Cargo commands for a canonical gate.
 | `cargo xtask verify-live-vhdx <session-id>` | The same host with a prepared session, unchanged source inputs, an idle Driver Verifier, and English Windows runtime output | Exercises live I/O and remount with session-owned runtime verification. |
 | `cargo xtask verify-live-vhdx-boot-verifier <session-id>` | A dedicated guest booted with the required I/O and Deadlock Detection rules for the test driver, with the same preparation and evidence requirements | Exercises the same workload with all required rules active from driver initialization. |
 | `cargo xtask benchmark-mount <fixture-dir>` | A host that passes the live preflight | Measures kernel mount phases and synchronous file open on a sparsely populated volume, retained-handle remount, and a volume requiring journal replay. |
-| `cargo xtask benchmark-build <session-id>` | An NTFS checkout on a host that passes the live preflight with automount and a free drive letter, and a fresh 32-digit lowercase hexadecimal ID | Compares clean and unchanged Windows driver builds on NTFS and on a disposable ext4 volume opened through ext4win and through WSL. |
+| `cargo xtask benchmark-build <session-id>` | An NTFS checkout on a host that passes the live preflight with automount and a free drive letter, the pinned Rust toolchain and a C linker in WSL, and a fresh 32-digit lowercase hexadecimal ID | Compares clean and unchanged builds on NTFS and on a disposable ext4 volume opened through ext4win, through the WSL file share and inside WSL. |
 | `cargo xtask benchmark-multi-file <case>` | A host that passes the live preflight | Measures one [case](tools/xtask/src/live/benchmark.rs) of native file I/O on independently populated disposable storage, retaining artifact-bound latency and flush evidence. |
 | `cargo xtask cleanup-live-vhdx-session <session-id>` | Dedicated elevated Windows host | Reconciles an interrupted session and removes only resources whose recorded identities still match. |
 
@@ -66,38 +66,50 @@ only dependency resolution, so offline generation and packaging need every UCD i
 and the notice in that cache. A hash mismatch fails the build; remove the named cache
 file to permit a fresh download.
 
-## Driver build benchmark
+## Benchmark conditions
+
+Every benchmark that loads the driver requires Driver Verifier to be inactive and
+retains the observed state, because its checks add latency. Live verification keeps it
+active. A mount comparison rejects a baseline that measured under Driver Verifier.
+
+## Build benchmark
 
 The [benchmark workflow](.github/workflows/benchmark.yml) runs the build job
-independently of required verification. It builds a verified copy of the
-signed driver's source snapshot on ext4. The NTFS checkout is measured on
-the same runner after driver unload and Linux readback to keep baseline
-build activity outside the driver lifetime. The WSL run follows both, so its
-virtual machine does not compete with them for memory. It reformats the same
-partition, mounts it in Linux and gives the same Windows tools another verified
-source copy through the `\\wsl.localhost` file share. This compares the two ways
-for Windows programs to use an ext4 disk, not a build inside Linux.
+independently of required verification. It times two products. The driver needs
+Windows build tools, so its runs compare three locations. The task runner for
+Linux has the same target on both systems, so it also compares a build inside WSL.
 
-Each run gets fresh Cargo outputs. Cargo's target triple directory is an ext4win
-mount point or a link to the WSL share, and holds
-target dependencies, intermediate files and the linked driver. Build scripts
-and procedural macros execute from separate NTFS directories because
-Windows-created ext4 files lack execute permission.
+| Run | Tools | Sources and target outputs | Host tools |
+| --- | --- | --- | --- |
+| NTFS | Windows | The checkout's volume | NTFS |
+| ext4win | Windows | Session ext4 volume through the driver | NTFS |
+| WSL share | Windows | The same partition, reformatted and mounted by Linux, through `\\wsl.localhost` | NTFS |
+| Inside WSL | Linux | The same Linux mount | The same Linux mount |
 
-Each run times a frozen Cargo development build and an unchanged rebuild.
-Incremental compilation is off in every run because `rustc` rejects an
-incremental directory without file locking, which the WSL share cannot promise.
-The measured driver library uses the Rust toolchain's COFF linker in every
-run so its PDB writer is fixed by the toolchain. These selections
-are local to the benchmark. Every run requires the linked driver and its PDB
-in the same Cargo artifact record.
-Setup, signing, source staging and validation are outside the clock. The job
-leaves system caches in place and runs Driver Verifier on ext4win. The
-ratios compare elapsed time under these conditions. After unload,
-Linux checks ext4 integrity and the linked image digest. For the WSL run, Linux
-checks the image digest on its own mount. The job summary
-and `ext4-win-live-build-benchmark` artifact report the comparison only
-after successful readback and cleanup.
+ext4win runs first. NTFS follows driver unload and Linux readback to keep
+baseline build activity outside the driver lifetime. The WSL runs come last, so
+the virtual machine does not compete with the others for memory. The ext4 copies
+are verified against the signed driver's source snapshot. Windows runs keep build
+scripts and procedural macros on NTFS because Windows-created ext4 files lack
+execute permission.
+
+Each run gets fresh Cargo outputs and times a frozen Cargo development build and
+an unchanged rebuild. Every run uses the same Cargo release. Incremental
+compilation is off because `rustc` rejects an incremental directory without file
+locking, which the WSL share cannot promise. The driver library uses the Rust
+toolchain's COFF linker so its PDB writer is fixed by the toolchain. These
+selections are local to the benchmark.
+
+The build inside WSL is timed there, without the cost of starting `wsl.exe`. An
+untimed build precedes it because Windows has already used its own compiler by
+then. Its difference from the other runs includes the operating system and the
+Linux compiler, not only file access.
+
+Setup, signing, source staging and validation are outside the clock, and system
+caches stay in place. Linux checks ext4 integrity after driver unload and the
+digest of every image linked on ext4. The job summary and
+`ext4-win-live-build-benchmark` artifact report the comparison only after
+successful readback and cleanup.
 
 ## Mount latency
 
@@ -118,7 +130,7 @@ The [benchmark workflow](.github/workflows/benchmark.yml) runs every `benchmark-
 case in its own job without gating a revision. The `development` case measures
 namespace operations and a small offline Cargo build. Each other case measures
 random transfers on one file set, either through the cache or with unbuffered
-write-through I/O. Driver Verifier is active throughout. When revisions arrive faster
+write-through I/O. When revisions arrive faster
 than a case completes, only the newest waiting revision is measured. The
 `ext4-win-live-file-io-<case>` artifacts hold the individual runs; an interrupted run
 keeps its completed repetitions but publishes no summary.

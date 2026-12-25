@@ -19,7 +19,7 @@ permissions:
 
 jobs:
   build:
-    name: Build ext4win on NTFS, ext4win and WSL (WDK 28000)
+    name: Builds on NTFS, ext4win and WSL (WDK 28000)
     runs-on: windows-2025-vs2026
     timeout-minutes: 360
     steps:
@@ -32,6 +32,13 @@ jobs:
       - name: Provision Windows driver host
         timeout-minutes: 70
         uses: ./.github/actions/windows-driver-host
+
+      - name: Provision Linux build tools in WSL
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          wsl.exe --user root --exec sh .github/scripts/provision-wsl-rust.sh
+          if ($LASTEXITCODE -ne 0) { throw "WSL Rust provisioning failed with exit code $LASTEXITCODE" }
 
       - name: Measure clean and unchanged builds on NTFS, through ext4win and through WSL
         timeout-minutes: 250
@@ -56,38 +63,8 @@ jobs:
         timeout-minutes: 2
         shell: pwsh
         run: |
-          $report = Get-Content -Raw -LiteralPath "target/live-vhdx-sessions/$env:BUILD_SESSION/build-timing.json" | ConvertFrom-Json
-          if ($report.session_id -cne $env:BUILD_SESSION -or
-              [string]::IsNullOrWhiteSpace($report.driver_linker) -or
-              !$report.ntfs.clean.driver_rebuilt -or !$report.ext4.clean.driver_rebuilt -or
-              !$report.wsl.clean.driver_rebuilt) {
-            throw 'Missing driver linker or clean build evidence for this session'
-          }
-          @(
-            "### Driver build on NTFS, ext4win and WSL · $env:GITHUB_SHA"
-            ""
-            "All builds use the same Windows tools without incremental compilation and link the driver with $($report.driver_linker)."
-            "ext4win runs first under Driver Verifier. NTFS follows driver unload and Linux readback. WSL runs last: Linux mounts the reformatted ext4 partition and Windows opens it through the WSL file share. Host tools run on NTFS."
-            ""
-            "| Build | NTFS (ms) | ext4win (ms) | WSL (ms) | ext4win / NTFS | WSL / NTFS | ext4win / WSL | Rebuilt units (NTFS / ext4win / WSL) | Driver rebuilt (NTFS / ext4win / WSL) |"
-            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |"
-            foreach ($phase in 'clean', 'unchanged') {
-              $ntfs = $report.ntfs.$phase
-              $ext4 = $report.ext4.$phase
-              $wsl = $report.wsl.$phase
-              foreach ($sample in $ntfs, $ext4, $wsl) {
-                if ($sample.elapsed_ms -le 0 -or $sample.pdb_bytes -le 0) {
-                  throw "Missing or invalid $phase build timing or PDB evidence"
-                }
-              }
-              "| {0} | {1:F2} | {2:F2} | {3:F2} | {4:F2}× | {5:F2}× | {6:F2}× | {7} / {8} / {9} | {10} / {11} / {12} |" -f
-                $phase, $ntfs.elapsed_ms, $ext4.elapsed_ms, $wsl.elapsed_ms,
-                ($ext4.elapsed_ms / $ntfs.elapsed_ms), ($wsl.elapsed_ms / $ntfs.elapsed_ms),
-                ($ext4.elapsed_ms / $wsl.elapsed_ms),
-                $ntfs.rebuilt_units, $ext4.rebuilt_units, $wsl.rebuilt_units,
-                $ntfs.driver_rebuilt, $ext4.driver_rebuilt, $wsl.driver_rebuilt
-            }
-          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          ./.github/scripts/summarize-build.ps1 -Report "target/live-vhdx-sessions/$env:BUILD_SESSION/build-timing.json" -Session $env:BUILD_SESSION -Revision $env:GITHUB_SHA |
+            Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
       - name: Upload build benchmark evidence
         if: always()

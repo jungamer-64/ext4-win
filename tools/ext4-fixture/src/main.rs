@@ -6,7 +6,7 @@ use std::{
     io::{self, Read, Seek, SeekFrom, Write},
     path::Path,
     process::{Command, ExitCode},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 /// Executes one explicit fixture operation and reports its terminal outcome.
@@ -33,12 +33,30 @@ fn execute(arguments: Vec<String>) -> io::Result<()> {
             namespace(Path::new(image), names)
         }
         [command, root] if command == "live-directory" => live_directory(Path::new(root)),
+        [command, program, arguments @ ..] if command == "timed-command" => {
+            timed_command(program, arguments)
+        }
         [command, image] if command == "live-random-files" => random_files(Path::new(image)),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "ext4-fixture <populate-mounted ROOT COUNT NAME_BYTES|encryption-namespace IMAGE PATH...|live-directory MOUNT_ROOT|live-random-files IMAGE>",
+            "ext4-fixture <populate-mounted ROOT COUNT NAME_BYTES|encryption-namespace IMAGE PATH...|live-directory MOUNT_ROOT|live-random-files IMAGE|timed-command PROGRAM ARGUMENT...>",
         )),
     }
+}
+
+/// Runs one program and appends its wall time to its standard output as a JSON line, so a
+/// Windows caller can exclude the cost of entering Linux.
+/// # Errors
+/// Returns spawn, output or unsuccessful exit failures without reporting a time.
+fn timed_command(program: &str, arguments: &[String]) -> io::Result<()> {
+    let start = Instant::now();
+    let status = Command::new(program).args(arguments).status()?;
+    let elapsed = start.elapsed();
+    if !status.success() {
+        return Err(io::Error::other(format!("{program} failed: {status}")));
+    }
+    println!("{{\"elapsed_ns\":{}}}", elapsed.as_nanos());
+    Ok(())
 }
 
 /// Creates distinct inodes and sparse multi-leaf extent trees using the independent disk oracle.
