@@ -73,7 +73,7 @@ static FS_FILTER_CALLBACKS registered;
 static BOOLEAN ordinary_io_available = TRUE;
 static BOOLEAN paging_available = TRUE;
 static NTSTATUS registration_status;
-static unsigned breaks, projections, projected_releases;
+static unsigned breaks, projections, projected_releases, page_writers;
 static NTSTATUS break_status, projection_status;
 static PIRP top_level, expected_top_level;
 __declspec(dllimport) void __stdcall RaiseException(unsigned, unsigned, unsigned, const unsigned long long *);
@@ -166,6 +166,13 @@ static void ext4win_trace_status(PEXT4WIN_STREAM_CONTEXT object, unsigned event,
     assert(status == STATUS_SUCCESS || status == STATUS_CANT_WAIT);
 }
 
+/* Every writable section is recorded under main before MM can publish it. */
+static void ext4win_section_admit_page_writer(const VOID *state)
+{
+    assert(state == stream.SectionState && stream.MainResource.held == 1);
+    assert(page_writers == breaks);
+    page_writers++;
+}
 static PIRP IoGetTopLevelIrp(void) { return top_level; }
 static void IoSetTopLevelIrp(PIRP value) { top_level = value; }
 static NTSTATUS FsRtlCheckOplockForFsFilterCallback(unsigned *oplock, PVOID input, unsigned flags)
@@ -257,7 +264,7 @@ static void exercise_callbacks(BOOLEAN supply_context)
             invoke(registered.PreReleaseForSectionSynchronization, &data, supply_context,
                 STATUS_FSFILTER_OP_COMPLETED_SUCCESSFULLY);
         }
-        assert(breaks == before + 2 && projections == breaks);
+        assert(breaks == before + 2 && projections == breaks && page_writers == breaks);
         data.Parameters.AcquireForSectionSynchronization.PageProtection = PAGE_READWRITE;
         break_status = STATUS_FILE_LOCK_CONFLICT;
         invoke(registered.PreAcquireForSectionSynchronization, &data, supply_context, break_status);

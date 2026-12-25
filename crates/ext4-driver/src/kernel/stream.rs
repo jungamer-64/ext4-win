@@ -660,6 +660,12 @@ impl NodeStream {
         })
     }
 
+    /// Time at which the data of a paging write was modified, or `None` when only the writeback
+    /// itself can date it.
+    pub(crate) fn cached_write_time(&self) -> Option<i64> {
+        self.sections.get().cached_write_time()
+    }
+
     /// Observes special-file ownership from the sole shared Rust lifecycle.
     pub(crate) fn is_paging_file(&self) -> bool {
         self.paging.get().is_special()
@@ -1515,6 +1521,9 @@ impl NodeStream {
                         return Err(DriverError::PlanRevalidationRequired);
                     }
                     self.ensure_cache_admission(true)?;
+                    self.sections
+                        .get()
+                        .accept_cached_write(super::time::current_windows_ticks());
                     let status = unsafe {
                         // SAFETY: The sealed transfer retains its readable mapping and file; current EOF
                         // cannot change under MainResource, and C owns expected SEH status capture.
@@ -1653,6 +1662,9 @@ impl NodeStream {
                     return Err(DriverError::NotSupported);
                 }
                 self.ensure_cache_admission(write)?;
+                if write {
+                    self.sections.get().admit_page_writer();
+                }
                 let status = match request.action() {
                     crate::irp::MdlTransfer::Read => unsafe {
                         // SAFETY: Current-EOF selection holds MainResource; C owns partial read-chain cleanup.
@@ -1925,7 +1937,9 @@ impl StreamContext {
                     // section-object set through the SEH-protected flush.
                     ext4win_cc_flush(self.header.as_ptr())
                 })?;
-                self.drain_paging()
+                self.drain_paging()?;
+                self.sections.get().retire_cached_write();
+                Ok(())
             })();
             self.trace
                 .record_result(OperationalPath::CacheFlush, &result);
@@ -2357,6 +2371,7 @@ impl StreamContext {
             }
             cache_status(status)?;
         }
+        self.sections.get().retire_cached_write();
         Ok(())
     }
 

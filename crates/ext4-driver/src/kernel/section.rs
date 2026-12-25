@@ -13,7 +13,7 @@ use ext4_shared::Shared;
 use super::notification::AdmissionNotification;
 use super::status::{DriverError, DriverResult};
 use crate::memory::ShortLock;
-use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, Ordering};
 #[cfg(not(test))]
 use wdk::file_system::{ResourceGuard, ResourceRef};
 
@@ -84,6 +84,11 @@ pub(super) struct SectionSynchronization {
     ordinary: AdmissionNotification,
     /// Armed by a paging or kernel exclusion waiter during sealed publication.
     paging: AdmissionNotification,
+    /// Windows time of the latest cached write whose pages can still be dirty; zero means none.
+    cached_write: AtomicI64,
+    /// Set for the stream's lifetime once a writable section or MDL was admitted. Its holder
+    /// changes cached pages without a request that could date the change.
+    page_writer: AtomicBool,
 }
 
 impl core::fmt::Debug for SectionSynchronization {
@@ -106,6 +111,8 @@ impl SectionSynchronization {
             notifications: ShortLock::new(()),
             ordinary: AdmissionNotification::new(),
             paging: AdmissionNotification::new(),
+            cached_write: AtomicI64::new(0),
+            page_writer: AtomicBool::new(false),
         })?;
         owner.get().ordinary.initialize();
         owner.get().paging.initialize();
@@ -146,6 +153,31 @@ impl SectionSynchronization {
     /// Waits only on the scan reference projection; callers must release all stream/actor locks.
     pub(super) fn wait_for_scans(&self) {
         self.scans_released.wait();
+    }
+
+    /// Dates a cached write under shared MainResource, before Cc can dirty its first page. Any
+    /// writeback of those pages then observes this time or a later one.
+    pub(super) fn accept_cached_write(&self, ticks: i64) {
+        self.cached_write.store(ticks, Ordering::Release);
+    }
+
+    /// Records that pages can change at moments this driver does not observe. This precedes the
+    /// section or MDL, so writeback of its first change already observes the record.
+    pub(super) fn admit_page_writer(&self) {
+        self.page_writer.store(true, Ordering::Release);
+    }
+
+    /// The caller holds MainResource exclusively and has completed every dirty page's writeback,
+    /// so the recorded time no longer describes data that can still reach the disk.
+    pub(super) fn retire_cached_write(&self) {
+        self.cached_write.store(0, Ordering::Release);
+    }
+
+    /// Time at which the data of a paging write was modified, or `None` when only the writeback
+    /// itself can date it.
+    pub(super) fn cached_write_time(&self) -> Option<i64> {
+        let ticks = self.cached_write.load(Ordering::Acquire);
+        (ticks != 0 && !self.page_writer.load(Ordering::Acquire)).then_some(ticks)
     }
 
     /// Native resource acquisition checks this on both sides of a potentially blocking call.
@@ -491,6 +523,42 @@ unsafe extern "system" fn ext4win_section_phase(state: *const SectionSynchroniza
     }
 }
 
+/// Dates a Fast I/O cached write before native code enters the Cache Manager.
+/// # Safety
+/// `state` is retained by the live stream, and the caller holds its MainResource.
+#[cfg(not(test))]
+#[expect(
+    unsafe_code,
+    reason = "native Fast I/O lends the retained state for one atomic publication"
+)]
+#[unsafe(no_mangle)]
+unsafe extern "system" fn ext4win_section_accept_cached_write(
+    state: *const SectionSynchronization,
+) {
+    let state = unsafe {
+        // SAFETY: The native stream retains this initialized state through its Fast I/O call.
+        &*state
+    };
+    state.accept_cached_write(super::time::current_windows_ticks());
+}
+
+/// Records a writable section or MDL before its holder can change a page.
+/// # Safety
+/// `state` is retained by the live stream, and the caller holds its MainResource.
+#[cfg(not(test))]
+#[expect(
+    unsafe_code,
+    reason = "the native callback lends the retained state for one atomic publication"
+)]
+#[unsafe(no_mangle)]
+unsafe extern "system" fn ext4win_section_admit_page_writer(state: *const SectionSynchronization) {
+    let state = unsafe {
+        // SAFETY: The native stream retains this initialized state through the callback.
+        &*state
+    };
+    state.admit_page_writer();
+}
+
 /// Acquires section synchronization under the admission selected for its type and caller.
 /// # Safety
 /// The native callback retains state and resource through its paired same-thread release,
@@ -660,6 +728,22 @@ mod tests {
             assert!(!owner.get().scans_active());
             Ok(())
         })
+    }
+
+    #[test]
+    fn writeback_is_dated_by_its_cached_write_until_drained_or_unobservable() -> DriverResult<()> {
+        let owner = SectionSynchronization::try_new()?;
+        let state = owner.get();
+        assert_eq!(state.cached_write_time(), None);
+        state.accept_cached_write(5);
+        state.accept_cached_write(9);
+        assert_eq!(state.cached_write_time(), Some(9));
+        state.retire_cached_write();
+        assert_eq!(state.cached_write_time(), None);
+        state.accept_cached_write(12);
+        state.admit_page_writer();
+        assert_eq!(state.cached_write_time(), None);
+        Ok(())
     }
 
     #[test]

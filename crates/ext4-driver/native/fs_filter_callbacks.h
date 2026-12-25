@@ -33,6 +33,7 @@ ext4win_pre_acquire_section(_In_ PFS_FILTER_CALLBACK_DATA data, _Out_opt_ PVOID 
             (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) != 0)) {
         NTSTATUS status;
         PIRP previous = IoGetTopLevelIrp();
+        ext4win_section_admit_page_writer(stream->SectionState);
         if (previous == NULL) { IoSetTopLevelIrp((PIRP)FSRTL_FSP_TOP_LEVEL_IRP); }
         __try {
             __try {

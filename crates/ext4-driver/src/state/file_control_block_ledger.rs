@@ -563,6 +563,17 @@ impl PagingStreamLease {
         Ok(unsafe { self.retained.fcb.as_ref() })
     }
 
+    /// Time at which the data of this paging write was modified, or `None` when only the writeback
+    /// itself can date it.
+    /// # Errors
+    /// Rejects a mismatched FILE_OBJECT or retired FCB.
+    pub(crate) fn cached_write_time(
+        &self,
+        object: ActiveFileObject<'_>,
+    ) -> DriverResult<Option<i64>> {
+        Ok(self.stream(object)?.stream_context.cached_write_time())
+    }
+
     /// Revalidates the retained allocation before addressing ext4 from a resumed paging request.
     /// # Errors
     ///

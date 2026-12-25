@@ -18,6 +18,8 @@
 extern VOID NTAPI ext4win_oplock_wait_complete(_In_ PVOID context, _Inout_ PIRP irp);
 extern VOID NTAPI ext4win_oplock_prepost(_In_ PVOID context, _Inout_ PIRP irp);
 extern UCHAR NTAPI ext4win_section_phase(const VOID *state);
+extern VOID NTAPI ext4win_section_accept_cached_write(const VOID *state);
+extern VOID NTAPI ext4win_section_admit_page_writer(const VOID *state);
 extern BOOLEAN NTAPI ext4win_section_acquire_sync(const VOID *state, PERESOURCE resource,
     FS_FILTER_SECTION_SYNC_TYPE sync_type, BOOLEAN reentrant);
 extern BOOLEAN NTAPI ext4win_section_acquire_main(const VOID *state, PERESOURCE resource,
@@ -1048,6 +1050,7 @@ ext4win_prepare_mdl_write(
         ext4win_trace_fallback(stream, EXT4WIN_TRACE_EVENT_FAST_IO_MDL_WRITE);
         return FALSE;
     }
+    ext4win_section_admit_page_writer(stream->SectionState);
     __try {
         CcPrepareMdlWrite(file_object, file_offset, length, mdl_chain, io_status);
         handled = TRUE;

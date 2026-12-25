@@ -33,6 +33,7 @@ typedef struct { int Status; ULONG_PTR Information; } IO_STATUS_BLOCK, *PIO_STAT
 typedef struct { unsigned identity; } DEVICE_OBJECT, *PDEVICE_OBJECT;
 typedef struct {
     ERESOURCE MainResource;
+    const void *SectionState;
     long long eof;
     BOOLEAN eligible, unlocked, oplock_possible;
 } EXT4WIN_STREAM_CONTEXT, *PEXT4WIN_STREAM_CONTEXT;
@@ -65,7 +66,7 @@ static unsigned write_checks;
 static BOOLEAN copy_handled, copy_raises;
 static int copy_status;
 static ULONG_PTR copy_length;
-static unsigned copies;
+static unsigned copies, dated_writes;
 static unsigned char buffer[32];
 
 __declspec(dllimport) void __stdcall RaiseException(ULONG, ULONG, ULONG, const ULONG_PTR *);
@@ -78,6 +79,14 @@ static void ext4win_trace_fallback(PEXT4WIN_STREAM_CONTEXT observed, unsigned ev
 { ext4win_trace_selected(observed, event); }
 static ULONG ext4win_file_flags(PFILE_OBJECT observed)
 { assert(observed == &file); return observed->Flags; }
+
+/* The write is dated under the resource and before Cc can dirty a page. */
+static void ext4win_section_accept_cached_write(const void *state)
+{
+    assert(state == stream.SectionState && stream.MainResource.held == 1);
+    assert(!expected_read && copies == 0);
+    dated_writes++;
+}
 
 static BOOLEAN CcCopyRead(PFILE_OBJECT observed, PLARGE_INTEGER position, ULONG length,
     BOOLEAN wait, PVOID output, PIO_STATUS_BLOCK result)
@@ -174,7 +183,8 @@ static void reset(void)
     copy_raises = FALSE;
     copy_status = STATUS_SUCCESS;
     copy_length = 32;
-    copies = 0;
+    copies = dated_writes = 0;
+    stream.SectionState = &copies;
 }
 
 static void verify_copy_completion(void)
@@ -200,6 +210,7 @@ static void verify_copy_completion(void)
                 assert(handled == (scenario != 1 && scenario != 2));
                 assert(stream.MainResource.held == 0 && releases == 1);
                 assert(copies == (scenario == 1 ? 0U : 1U));
+                assert(dated_writes == (expected_read ? 0U : copies));
                 if (scenario == 0 || scenario == 4) {
                     ULONG_PTR transferred = expected_read ? copy_length : 32;
                     assert(status.Status == STATUS_SUCCESS && status.Information == transferred);

@@ -28,26 +28,30 @@ pub(crate) fn ext4_timestamp(ticks: i64) -> Result<Ext4Timestamp, DriverError> {
         .map_err(|_| DriverError::InvalidParameter)
 }
 
-/// Returns the current system time as an ext4 inode timestamp.
-/// # Errors
-///
-/// Returns an error when the system time cannot be represented as an ext4 timestamp.
+/// Samples the wall clock that also dates ext4 mutations.
 #[expect(
     unsafe_code,
     reason = "the system time is obtained from KeQuerySystemTimePrecise, which writes a LARGE_INTEGER union through a raw pointer"
 )]
-pub(crate) fn current_ext4_timestamp() -> Result<Ext4Timestamp, DriverError> {
+pub(crate) fn current_windows_ticks() -> i64 {
     let mut time = wdk_sys::LARGE_INTEGER { QuadPart: 0 };
     unsafe {
         // SAFETY: `time` points to writable stack storage for the kernel to
         // receive the current system time.
         crate::kernel::ffi::KeQuerySystemTimePrecise(core::ptr::addr_of_mut!(time));
     }
-    let ticks = unsafe {
+    unsafe {
         // SAFETY: KeQuerySystemTimePrecise initialized the LARGE_INTEGER value.
         time.QuadPart
-    };
-    ext4_timestamp(ticks)
+    }
+}
+
+/// Returns the current system time as an ext4 inode timestamp.
+/// # Errors
+///
+/// Returns an error when the system time cannot be represented as an ext4 timestamp.
+pub(crate) fn current_ext4_timestamp() -> Result<Ext4Timestamp, DriverError> {
+    ext4_timestamp(current_windows_ticks())
 }
 
 /// Monotonic milliseconds shared by MMP events and native permission expiration.

@@ -1374,11 +1374,28 @@ pub(crate) fn write(
         )?
     };
     let node = NodeId::File(file_id);
-    if let Some(overlay) = super::set::archive_overlay(
-        crate::metadata::staged_node_metadata(mutation, node)?
-            .windows_attributes()
-            .bits(),
-    )? {
+    let metadata = crate::metadata::staged_node_metadata(mutation, node)?;
+    if let RegularFileDataAuthority::Paging(paging) = authority {
+        // Cc accepted this data earlier and picks its own moment for the writeback, which
+        // applications must not observe as a later modification.
+        let accepted = request.with_active(|active| {
+            paging.cached_write_time(active.current_stack()?.file_object()?)
+        })?;
+        if let Some(ticks) = accepted {
+            let times = metadata.times();
+            let node = mutation.node(node)?;
+            mutation.set_times(
+                node,
+                ext4_core::Ext4Times::new(
+                    times.accessed(),
+                    crate::kernel::time::ext4_timestamp(ticks)?,
+                    times.changed(),
+                    times.created(),
+                ),
+            )?;
+        }
+    }
+    if let Some(overlay) = super::set::archive_overlay(metadata.windows_attributes().bits())? {
         let node = mutation.node(node)?;
         overlay.store(mutation, node)?;
     }

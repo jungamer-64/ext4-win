@@ -133,6 +133,7 @@ ext4win_fast_io_write(
         ext4win_trace_fallback(stream, EXT4WIN_TRACE_EVENT_FAST_IO_WRITE);
         return FALSE;
     }
+    ext4win_section_accept_cached_write(stream->SectionState);
     __try {
         handled = CcCopyWrite(file_object, file_offset, length, wait, buffer);
         if (handled) {
