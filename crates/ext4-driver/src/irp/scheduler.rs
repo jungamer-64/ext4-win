@@ -1379,7 +1379,6 @@ mod tests {
         assert!(!scheduler.begin_observation_timer(slot));
         assert!(scheduler.release_intent(slot));
         assert!(scheduler.begin_observation_timer(slot));
-        assert!(scheduler.enter_retry(slot));
         assert_eq!(
             scheduler.request_cancel(slot.index()),
             super::CancelDisposition::AwaitRetry

@@ -18,15 +18,18 @@
 )]
 
 use super::*;
+use crate::irp::reactor::{Barrier, MountedHostActor};
 use crate::namespace::{LinkChange, NameChange};
 use crate::state::volume_runtime::host_mount_fixture::{Device, binding};
 use alloc::boxed::Box;
 use ext4_core::{
-    ChildLookup, CleanCloseOperation, CleanCloseTransition, CommittedReadPass, DirectoryNodeId,
-    EpochReadOperation, EpochReadPass, Error, Ext4Gid, Ext4Name, Ext4Owner, Ext4Permissions,
-    Ext4Timestamp, Ext4Uid, FileNodeId, FileOffset, MutationResolution, MutationResolveOperation,
+    ChildLookup, CleanCloseOperation, CleanCloseTransition, CommittedReadPass, DataWriteLease,
+    DirectoryNodeId, EpochReadOperation, EpochReadPass, Error, Ext4Gid, Ext4Name, Ext4Owner,
+    Ext4Permissions, Ext4Timestamp, Ext4Uid, FileNodeId, FileOffset, HomeBlockCompletion,
+    JournalGoal, JournalWork, MutationResolution, MutationResolveOperation,
     MutationResolveTransition, NewFileMetadata, NodeId, ReadTransition, RetainedLinkIdentity,
     StorageEvent, StorageRequest, StorageRequestSequence, StorageRequestSequenceStep,
+    WriteAdmission, WrittenMutation,
 };
 
 /// Runs one committed actor pass with real lower completion boundaries.
@@ -133,40 +136,57 @@ fn sequence<T>(disk: &mut Device, mut writes: StorageRequestSequence<T>) -> Driv
     }
 }
 
-fn commit(disk: &mut Device, prepared: CommitReadyMutation) -> DriverResult<DurableMutation> {
-    let payloads = sequence(disk, prepared.start())?;
-    let (request, pending) = payloads.submit();
-    let record = pending.complete(disk.complete(request)?)?;
-    let (request, pending) = record.submit();
-    let barrier = pending.complete(disk.complete(request)?)?;
-    let (request, pending) = barrier.submit();
-    Ok(pending.complete(disk.complete(request)?)?)
+/// Completes one command and hands its result to the phase that issued it.
+macro_rules! transfer {
+    ($disk:expr, $phase:expr) => {{
+        let (request, pending) = $phase.submit();
+        pending.complete($disk.complete(request)?)?
+    }};
 }
 
-fn checkpoint(
+/// Writes the ordered file data of a reserved mutation.
+fn write_data(
     access: &mut MountedVolumeAccess<'_>,
     disk: &mut Device,
-    pending: PendingCheckpoint,
-) -> DriverResult<()> {
-    let (operation, publication, epoch) = pending.into_parts();
-    let authority = access
-        .try_grant_checkpoint(epoch)?
-        .ok_or(DriverError::InternalInvariantViolation)?;
-    let writes = access
-        .start_checkpoint(operation, authority)
-        .map_err(|(error, _operation)| error)?;
-    let home = sequence(disk, writes)?;
-    let (request, pending) = home.submit();
-    let clean_record = match pending.complete(disk.complete(request)?)? {
-        ext4_core::HomeBlockCompletion::Checkpointed(done) => {
-            return access.publish_checkpoint(done, publication);
-        }
-        ext4_core::HomeBlockCompletion::Retire(record) => record,
+    reserved: ReservedMutation,
+    streams: &PreparedStreamPublication,
+) -> DriverResult<(WrittenMutation, DataWriteLease)> {
+    let WriteAdmission::Prepared {
+        sequence: writes,
+        lease,
+    } = access.prepare_mutation_writes(reserved, streams)?
+    else {
+        return Err(DriverError::InternalInvariantViolation);
     };
-    let (request, pending) = clean_record.submit();
-    let clean_barrier = pending.complete(disk.complete(request)?)?;
-    let (request, pending) = clean_barrier.submit();
-    access.publish_checkpoint(pending.complete(disk.complete(request)?)?, publication)
+    Ok((sequence(disk, writes)?, lease))
+}
+
+/// Performs the journal writer's steps until every accepted change is in its home blocks.
+fn settle(access: &mut MountedVolumeAccess<'_>, disk: &mut Device) -> DriverResult<()> {
+    loop {
+        let goal = JournalGoal::Checkpointed(access.current_epoch_sequence());
+        match access.advance_journal(goal)? {
+            JournalWork::Reached => return Ok(()),
+            JournalWork::Busy => return Err(DriverError::InternalInvariantViolation),
+            JournalWork::Commit(payload) => {
+                let record = transfer!(disk, sequence(disk, payload)?);
+                let barrier = transfer!(disk, record);
+                access.publish_commit(transfer!(disk, barrier))?;
+            }
+            JournalWork::Checkpoint(homes) => {
+                let checkpoint = match transfer!(disk, sequence(disk, homes)?) {
+                    HomeBlockCompletion::Checkpointed(checkpoint) => checkpoint,
+                    HomeBlockCompletion::Retire(record) => {
+                        let barrier = transfer!(disk, record);
+                        transfer!(disk, barrier)
+                    }
+                };
+                if access.publish_checkpoint(checkpoint)?.is_some() {
+                    return Err(DriverError::InsufficientResources);
+                }
+            }
+        }
+    }
 }
 
 /// Runs the production receiver selection without any native cache-size worker.
@@ -213,31 +233,21 @@ fn streams_for(
     }
 }
 
-/// Drives the actual runtime and native projection ordering for ordinary and retained commits.
+/// Drives the actual runtime and native projection ordering for ordinary and retained changes.
 fn publish(
     access: &mut MountedVolumeAccess<'_>,
-    ticket: u64,
-    durable: DurableMutation,
-    slots: EpochPublicationSlots,
+    (written, lease): (WrittenMutation, DataWriteLease),
+    slot: EpochPublicationSlot,
     mut streams: PreparedStreamPublication,
     names: NameChange<'_>,
-) -> DriverResult<PendingCheckpoint> {
-    let (durable_slot, checkpoint_slot) = slots.into_parts();
-    let visibility = access
-        .try_grant_visibility(ticket)?
-        .ok_or(DriverError::InternalInvariantViolation)?;
-    let (pending, projection) = access
-        .publish_durable(
-            durable,
-            visibility,
-            durable_slot,
-            checkpoint_slot,
-            &mut streams,
-            names,
-        )?
-        .into_parts();
+) -> DriverResult<()> {
+    let MutationAcceptance::Accepted(projection) =
+        access.accept_mutation(written, lease, slot, &mut streams, names)?
+    else {
+        return Err(DriverError::InternalInvariantViolation);
+    };
     assert_eq!(projection, StreamProjectionOutcome::Complete);
-    Ok(pending)
+    Ok(())
 }
 
 fn ordinary<R>(
@@ -251,8 +261,25 @@ fn ordinary<R>(
     commit_edit(access, disk, edit, |_| NameChange::Invalidate)
 }
 
-/// Commits one ordinary edit and publishes the name effect selected from its output.
+/// Moves one ordinary edit to its home blocks and publishes the name effect of its output.
 fn commit_edit<R>(
+    access: &mut MountedVolumeAccess<'_>,
+    disk: &mut Device,
+    edit: impl FnMut(
+        &mut MutationResolvePass<'_, '_, '_>,
+        &MountedVolumeAccess<'_>,
+    ) -> ext4_core::Result<R>,
+    names: impl for<'output> FnOnce(&'output R) -> NameChange<'output>,
+) -> DriverResult<R> {
+    let output = accept_edit(access, disk, edit, names)?;
+    assert!(!access.publication_is_idle());
+    settle(access, disk)?;
+    assert!(access.journal_settled());
+    Ok(output)
+}
+
+/// Leaves an ordinary edit in the running transaction.
+fn accept_edit<R>(
     access: &mut MountedVolumeAccess<'_>,
     disk: &mut Device,
     edit: impl FnMut(
@@ -263,24 +290,138 @@ fn commit_edit<R>(
 ) -> DriverResult<R> {
     let (ticket, _activity) = access.admit_mutation()?;
     let (resolved, output) = resolve(access, disk, ticket, edit)?;
-    let slots = access.reserve_epoch_publication()?;
+    let slot = access.reserve_epoch_publication()?;
     let intent = access.grant_intent(ticket);
     let reserved = access.reserve_mutation(resolved, intent)?;
     let streams = streams_for(access, &reserved, reserved.retained_origin())?;
-    let claim = access
-        .acquire_commit(ticket, None)?
-        .ok_or(DriverError::InternalInvariantViolation)?;
-    let durable = commit(
-        disk,
-        access.prepare_mutation_commit(reserved, claim, &streams)?,
-    )?;
-    let pending = publish(access, ticket, durable, slots, streams, names(&output))?;
-    assert!(!access.flush_ready()?);
-    checkpoint(access, disk, pending)?;
-    // This provisional activity still owns the session, but has no more media effects.
-    assert!(access.flush_ready()?);
-    assert!(!access.publication_is_idle());
+    let written = write_data(access, disk, reserved, &streams)?;
+    publish(access, written, slot, streams, names(&output))?;
+    assert!(!access.journal_settled());
     Ok(output)
+}
+
+/// Accepts an empty file whose name ends in `number`.
+fn accept_numbered(
+    access: &mut MountedVolumeAccess<'_>,
+    disk: &mut Device,
+    number: u32,
+) -> DriverResult<()> {
+    let name = Ext4Name::new(alloc::format!("numbered-{number}").as_bytes())?;
+    accept_edit(
+        access,
+        disk,
+        |pass, _actor| {
+            let root = pass.directory(DirectoryNodeId::ROOT)?;
+            let metadata = NewFileMetadata::new(
+                Ext4Owner::new(Ext4Uid::from_u32(0), Ext4Gid::from_u32(0)),
+                Ext4Permissions::new(0o644)?,
+            );
+            pass.create_file(root, &name, metadata).map(|_file| ())
+        },
+        |()| NameChange::Invalidate,
+    )
+}
+
+/// Runs `test` on the mounted actor of a fresh fixture.
+fn with_fixture(
+    test: impl FnOnce(&MountedHostActor<'_>, &mut Device) -> DriverResult<()>,
+) -> DriverResult<()> {
+    let mut disk = Device::retained_fixture()?;
+    let mut native = wdk_sys::DEVICE_OBJECT {
+        SectorSize: 512,
+        Flags: wdk_sys::DO_DIRECT_IO,
+        ..Default::default()
+    };
+    let mounted = binding(&mut disk, &mut native)?;
+    crate::irp::reactor::with_mounted_host_actor(mounted, |actor| test(&actor, &mut disk))
+}
+
+/// One flush covers every change accepted before it, whatever their number.
+#[test]
+fn a_flush_shares_one_commit_among_earlier_changes() -> DriverResult<()> {
+    let flushes_after = |changes: u32| -> DriverResult<u32> {
+        let mut flushes = 0;
+        with_fixture(|actor, disk| {
+            let goal = actor.with_access(|access| {
+                for number in 0..changes {
+                    accept_numbered(access, disk, number)?;
+                }
+                Ok::<_, DriverError>(JournalGoal::Committed(access.current_epoch_sequence()))
+            })?;
+            let barrier = Barrier::Journal(goal);
+            flushes = actor
+                .wait_for(barrier, |_request| false, |request| disk.complete(request))?
+                .flushes;
+            assert!(actor.with_access(|access| access.has_reached(goal)));
+            Ok(())
+        })?;
+        Ok(flushes)
+    };
+    assert_eq!(flushes_after(20)?, flushes_after(1)?);
+    Ok(())
+}
+
+/// A flush must not wait for the changes that arrive during it, or a busy volume never ends one.
+#[test]
+fn a_flush_ends_while_changes_continue() -> DriverResult<()> {
+    with_fixture(|actor, disk| {
+        let goal = actor.with_access(|access| {
+            accept_numbered(access, disk, 0)?;
+            Ok::<_, DriverError>(JournalGoal::Committed(access.current_epoch_sequence()))
+        })?;
+        let mut number = 0;
+        let _traffic = actor.wait_for(
+            Barrier::Journal(goal),
+            |_request| false,
+            |request| {
+                number += 1;
+                actor
+                    .with_access(|access| accept_numbered(access, disk, number))
+                    .map_err(core_from_driver)?;
+                disk.complete(request)
+            },
+        )?;
+        assert!(number > 0);
+        actor.with_access(|access| {
+            assert!(access.has_reached(goal));
+            assert!(!access.has_reached(JournalGoal::Committed(access.current_epoch_sequence())));
+        });
+        let _traffic = actor.wait_for(
+            Barrier::CheckpointDrain,
+            |_request| false,
+            |request| disk.complete(request),
+        )?;
+        assert!(actor.with_access(|access| access.journal_settled()));
+        Ok(())
+    })
+}
+
+/// A change that was reported as successful is lost here, so the volume must say so to whoever
+/// asks for durability and accept nothing that builds on it.
+#[test]
+fn a_failed_commit_fails_the_waiting_flush_and_later_changes() -> DriverResult<()> {
+    with_fixture(|actor, disk| {
+        let goal = actor.with_access(|access| {
+            accept_numbered(access, disk, 0)?;
+            Ok::<_, DriverError>(JournalGoal::Committed(access.current_epoch_sequence()))
+        })?;
+        let waited = actor.wait_for(
+            Barrier::Journal(goal),
+            |request| matches!(request, StorageRequest::Flush { .. }),
+            |request| disk.complete(request),
+        );
+        assert_eq!(waited, Err(DriverError::VolumeDismounted));
+        actor.with_access(|access| {
+            assert_eq!(
+                access.admit_mutation().err(),
+                Some(DriverError::VolumeDismounted)
+            );
+            // Another commit could hide the lost change from recovery.
+            assert!(access.journal_settled());
+            assert!(!access.has_reached(goal));
+        });
+        Ok(())
+    })
 }
 
 fn create(
@@ -374,7 +515,7 @@ fn core_from_driver(error: DriverError) -> Error {
     }
 }
 
-/// Resolves an exact unlink; no lower write occurs until the returned commit phase starts.
+/// Prepares an exact unlink up to its acceptance, which stays with the caller.
 fn prepare_retention(
     access: &mut MountedVolumeAccess<'_>,
     disk: &mut Device,
@@ -383,7 +524,7 @@ fn prepare_retention(
     origin: &RetainedLinkIdentity,
     different_receiver: Option<RetainedLinkIdentity>,
     attribute: fn() -> ext4_core::Result<Option<ext4_core::RetainedWriteAttribute>>,
-) -> DriverResult<(CommitReadyMutation, PreparedStreamPublication)> {
+) -> DriverResult<((WrittenMutation, DataWriteLease), PreparedStreamPublication)> {
     let (resolved, ()) = resolve(access, disk, ticket, |pass, _actor| {
         let root = pass.directory(DirectoryNodeId::ROOT)?;
         pass.retain_final_link(root, name, origin, attribute()?)
@@ -392,13 +533,7 @@ fn prepare_retention(
     let reserved = access.reserve_mutation(resolved, intent)?;
     let selected = different_receiver.or_else(|| reserved.retained_origin());
     let streams = streams_for(access, &reserved, selected)?;
-    let claim = access
-        .acquire_commit(ticket, None)?
-        .ok_or(DriverError::InternalInvariantViolation)?;
-    Ok((
-        access.prepare_mutation_commit(reserved, claim, &streams)?,
-        streams,
-    ))
+    Ok((write_data(access, disk, reserved, &streams)?, streams))
 }
 
 fn require_close_blocked(access: &MountedVolumeAccess<'_>) -> DriverResult<()> {
@@ -560,7 +695,7 @@ fn exact_actor_handoff(
     assert_eq!(access.volume_control.state, MountedVolumeState::Mounted);
 
     let (ticket, _activity) = access.admit_mutation()?;
-    let slots = access.reserve_epoch_publication()?;
+    let slot = access.reserve_epoch_publication()?;
     let other_slot = ledger.reserve_retained_recipient(other_origin)?;
     let (prepared, streams) = prepare_retention(
         access,
@@ -582,25 +717,9 @@ fn exact_actor_handoff(
     );
     assert!(ledger.take_ready_retained().is_none());
     let deferred = ledger.retain_regular_stream(opened.fcb, NodeId::File(original))?;
-    let other_origin = read(access, disk, |pass, _actor| {
-        pass.open_retained_link_identity(DirectoryNodeId::ROOT, other_name)
-    })?;
-    let durable = commit(disk, prepared)?;
-    let (error, durable) = durable
-        .bind_retained_receiver(&other_origin)
-        .err()
-        .ok_or(DriverError::InternalInvariantViolation)?;
-    assert_eq!(error, Error::StaleReadContext);
     assert!(access.is_current_epoch(&former));
-    let pending = publish(
-        access,
-        ticket,
-        durable,
-        slots,
-        streams,
-        NameChange::Invalidate,
-    )?;
-    assert_eq!(access.acquire_epoch()?.epoch().sequence(), pending.epoch());
+    publish(access, prepared, slot, streams, NameChange::Invalidate)?;
+    assert!(!access.is_current_epoch(&former));
     assert!(matches!(
         read(access, disk, |pass, _actor| pass
             .lookup_child(DirectoryNodeId::ROOT, name))?,
@@ -620,7 +739,7 @@ fn exact_actor_handoff(
         Some(DriverError::FileClosed),
     );
 
-    checkpoint(access, disk, pending)?;
+    settle(access, disk)?;
     let replacement = read_live_after_unlink(access, disk, name, &opened, original)?;
     let stale = opened.snapshot;
     drop(opened);
@@ -666,7 +785,7 @@ fn retain_second_owner(
         pass.open_retained_link_identity(DirectoryNodeId::ROOT, name)
     })?;
     let (ticket, _activity) = access.admit_mutation()?;
-    let slots = access.reserve_epoch_publication()?;
+    let slot = access.reserve_epoch_publication()?;
     let (prepared, streams) = prepare_retention(
         access,
         disk,
@@ -679,16 +798,8 @@ fn retain_second_owner(
     let deferred = opened
         .ledger
         .retain_regular_stream(opened.fcb, NodeId::File(file))?;
-    let durable = commit(disk, prepared)?;
-    let pending = publish(
-        access,
-        ticket,
-        durable,
-        slots,
-        streams,
-        NameChange::Invalidate,
-    )?;
-    checkpoint(access, disk, pending)?;
+    publish(access, prepared, slot, streams, NameChange::Invalidate)?;
+    settle(access, disk)?;
     drop(opened);
     Ok(deferred)
 }
@@ -757,7 +868,7 @@ fn retained_owner_moves_through_mounted_actor() -> DriverResult<()> {
             );
             require_close_blocked(access)
         })?;
-        // The mounted actor—not the harness—takes Ready, commits retirement and checkpoints.
+        // The mounted actor—not the harness—takes Ready, retires the inode and checkpoints.
         actor.reclaim_ready(|request| disk.complete(request))?;
         actor.with_access(|access| {
             assert!(access.retained_dismount_drained()?);
@@ -865,7 +976,7 @@ fn retained_direct_overwrite_uses_the_windows_archive_profile() -> DriverResult<
             })?;
             let opened = open_recipient(access, &mut disk, NodeId::File(original))?;
             let (ticket, activity) = access.admit_mutation()?;
-            let slots = access.reserve_epoch_publication()?;
+            let slot = access.reserve_epoch_publication()?;
             let (prepared, streams) = prepare_retention(
                 access,
                 &mut disk,
@@ -875,16 +986,8 @@ fn retained_direct_overwrite_uses_the_windows_archive_profile() -> DriverResult<
                 None,
                 archive_retention_attribute,
             )?;
-            let durable = commit(&mut disk, prepared)?;
-            let checkpoint_work = publish(
-                access,
-                ticket,
-                durable,
-                slots,
-                streams,
-                NameChange::Invalidate,
-            )?;
-            checkpoint(access, &mut disk, checkpoint_work)?;
+            publish(access, prepared, slot, streams, NameChange::Invalidate)?;
+            settle(access, &mut disk)?;
             drop(activity);
             let replacement = create(access, &mut disk, &name, &replacement_data)?;
             assert_ne!(replacement, original);
@@ -1216,7 +1319,7 @@ fn claim_retained_host_unlink(
             .map_err(core_from_driver)?
             .ok_or(Error::StaleReadContext)
     })?;
-    let slots = access.reserve_epoch_publication()?;
+    let slot = access.reserve_epoch_publication()?;
     let intent = access.grant_intent(ticket);
     let reserved = access.reserve_mutation(resolved, intent)?;
     let node = opened.stream().node();
@@ -1225,22 +1328,11 @@ fn claim_retained_host_unlink(
         origin.matches_allocation(node, opened.stream().allocation_generation())
     }));
     let streams = streams_for(access, &reserved, retained)?;
-    let grant = access
-        .acquire_commit(ticket, None)?
-        .ok_or(DriverError::InternalInvariantViolation)?;
     cleanup.require_retained_profile(access)?;
-    let ready = access.prepare_mutation_commit(reserved, grant, &streams)?;
-    // The production executor makes the same no-rollback transition as lower effects begin.
-    cleanup.preserve_pending_after_uncertain_effect();
-    let durable = commit(disk, ready)?;
-    let pending = publish(
-        access,
-        ticket,
-        durable,
-        slots,
-        streams,
-        NameChange::Invalidate,
-    )?;
+    let written = write_data(access, disk, reserved, &streams)?;
+    publish(access, written, slot, streams, NameChange::Invalidate)?;
+    // The production actor gives up rollback in the same step that accepts the removal.
+    cleanup.retain_accepted_removal();
     let _completion = notification.publish(access);
     assert!(matches!(
         read(access, disk, |pass, _actor| pass
@@ -1257,7 +1349,7 @@ fn claim_retained_host_unlink(
     );
     ledger.clear_delete_pending(opened.fcb, &b, survivor, crate::irp::CreateDeletion::Retain);
     assert!(b.delete_pending());
-    checkpoint(access, disk, pending)?;
+    settle(access, disk)?;
     Ok(b)
 }
 
@@ -1662,8 +1754,7 @@ fn mounted_name_lookup_preserves_collisions_ambiguity_and_exact_precedence() -> 
 /// Unmapped growth must be able to consume its original reservation. Neither native
 /// EOF nor data becomes visible when section exclusion is granted.
 #[test]
-fn unmapped_growth_commits_with_one_reservation_and_publishes_after_durability() -> DriverResult<()>
-{
+fn unmapped_growth_uses_one_reservation_and_is_published_when_accepted() -> DriverResult<()> {
     let mut disk = Device::retained_fixture()?;
     let mut native = wdk_sys::DEVICE_OBJECT {
         SectorSize: 512,
@@ -1681,7 +1772,7 @@ fn unmapped_growth_commits_with_one_reservation_and_publishes_after_durability()
                 pass.write_file_range(target, FileOffset::from_bytes(3), b"def")?;
                 Ok(())
             })?;
-            let slots = access.reserve_epoch_publication()?;
+            let slot = access.reserve_epoch_publication()?;
             let intent = access.grant_intent(ticket);
             let reserved = access.reserve_mutation(resolved, intent)?;
             let updates = StreamMetadataUpdates::try_new(
@@ -1694,24 +1785,11 @@ fn unmapped_growth_commits_with_one_reservation_and_publishes_after_durability()
                 return Err(DriverError::InternalInvariantViolation);
             };
             assert_eq!(opened.stream().stream_sizes()?.file_size(), 3);
-            let claim = access
-                .acquire_commit(ticket, None)?
-                .ok_or(DriverError::InternalInvariantViolation)?;
-            let durable = commit(
-                &mut disk,
-                access.prepare_mutation_commit(reserved, claim, &streams)?,
-            )?;
+            let written = write_data(access, &mut disk, reserved, &streams)?;
             assert_eq!(opened.stream().stream_sizes()?.file_size(), 3);
-            let pending = publish(
-                access,
-                ticket,
-                durable,
-                slots,
-                streams,
-                NameChange::Invalidate,
-            )?;
+            publish(access, written, slot, streams, NameChange::Invalidate)?;
             assert_eq!(opened.stream().stream_sizes()?.file_size(), 6);
-            checkpoint(access, &mut disk, pending)?;
+            settle(access, &mut disk)?;
             read(access, &mut disk, |pass, _actor| {
                 let mut data = [0_u8; 6];
                 pass.read_file(file, FileOffset::ZERO, &mut data)?;
@@ -1723,7 +1801,7 @@ fn unmapped_growth_commits_with_one_reservation_and_publishes_after_durability()
 }
 
 /// Directories have no section gate, so an open one must still accept the size that a new entry
-/// block commits. Its header otherwise stops the volume after a durable create.
+/// block commits. Its header otherwise stops the volume after an accepted create.
 #[test]
 fn open_directory_publishes_the_growth_of_its_entry_blocks() -> DriverResult<()> {
     let mut disk = Device::retained_fixture()?;

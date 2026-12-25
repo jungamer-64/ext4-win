@@ -684,17 +684,13 @@ fn delayed_close_timer_has_one_explicit_arming_obligation() {
 }
 
 #[test]
-fn durability_wait_distinguishes_pending_grant_and_volume_failure() {
+fn drain_wait_distinguishes_pending_grant_and_volume_failure() {
     assert!(matches!(
         CompletionEvent::SnapshotCompleted(wdk_sys::STATUS_SUCCESS).prefer_cancellation(true),
         CompletionEvent::SnapshotCompleted(wdk_sys::STATUS_SUCCESS)
     ));
     let error = DriverError::CacheManagerFailure(wdk_sys::STATUS_IO_DEVICE_ERROR);
-    for barrier in [
-        Barrier::VolumeDurability,
-        Barrier::CheckpointDrain,
-        Barrier::SnapshotDrain,
-    ] {
+    for barrier in [Barrier::CheckpointDrain, Barrier::SnapshotDrain] {
         assert!(BarrierPermit::resolve(barrier, Ok(false)).is_none());
         assert!(matches!(
             BarrierPermit::resolve(barrier, Ok(true)),
@@ -710,7 +706,8 @@ fn durability_wait_distinguishes_pending_grant_and_volume_failure() {
 #[derive(Debug, Eq, PartialEq)]
 enum Observed {
     Admitted,
-    Commit,
+    Granted,
+    Published,
     Cancelled,
     Finalized(FinalizationRequest),
     Failure(StorageFailureClass),
@@ -751,9 +748,6 @@ impl CompletionOperation for ObservingOperation {
                     seconds: 1,
                     suspended: self,
                 };
-            }
-            CompletionEvent::Dispatch(DispatchEvent::CommitGranted(_)) => {
-                self.observe(Observed::Commit);
             }
             CompletionEvent::HandleDrained(kind) => self.observe(Observed::Finalized(kind)),
             CompletionEvent::Dispatch(DispatchEvent::CancelRequested) => {
@@ -1100,52 +1094,100 @@ fn active_cancel_is_consumed_by_one_exact_slot() -> Result<(), DriverError> {
     })
 }
 
+/// Publishes nothing, but takes the same path to publication as a mutation.
+#[derive(Debug)]
+struct PublishingOperation {
+    ticket: u64,
+    events: Sender<Observed>,
+}
+
+impl CompletionOperation for PublishingOperation {
+    fn advance(
+        self: Box<Self>,
+        event: CompletionEvent,
+        _target: &mut super::ReactorTarget,
+    ) -> OperationTransition {
+        match event {
+            CompletionEvent::Dispatch(DispatchEvent::IntentGranted(_)) => {
+                assert!(self.events.send(Observed::Granted).is_ok());
+                OperationTransition::Publish { publication: self }
+            }
+            CompletionEvent::Dispatch(DispatchEvent::CancelRequested) => {
+                assert!(self.events.send(Observed::Cancelled).is_ok());
+                OperationTransition::Retired
+            }
+            unexpected => super::unexpected_actor_action(format_args!(
+                "unexpected publication event {unexpected:?}"
+            )),
+        }
+    }
+
+    fn record_storage_failure(
+        &mut self,
+        failure: StorageFailureClass,
+        _target: &mut super::ReactorTarget,
+    ) {
+        super::unexpected_actor_action(format_args!(
+            "a publication issued no storage request, but observed {failure:?}"
+        ));
+    }
+}
+
+impl super::PreparedPublication for PublishingOperation {
+    fn ticket(&self) -> u64 {
+        self.ticket
+    }
+
+    fn publish(
+        self: Box<Self>,
+        _access: &mut crate::state::MountedVolumeAccess<'_>,
+    ) -> super::PublicationOutcome {
+        assert!(self.events.send(Observed::Published).is_ok());
+        super::PublicationOutcome::Published(OperationTransition::Retired)
+    }
+}
+
 /// # Errors
-/// Requires an uncontended commit lease and an actor slot for each cancellation ordering.
+/// Requires a mounted actor with a free slot for each cancellation ordering.
 #[test]
 #[expect(
     clippy::panic_in_result_fn,
-    reason = "the observed event and the first lower submission must agree on which side of commit preparation won"
+    reason = "the observed events must agree on whether the publication or the cancellation won"
 )]
-fn cancellation_arbitrates_before_commit_preparation() -> Result<(), DriverError> {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tools/xtask/fixtures/journal/external-4k-v3-64.filesystem.img");
-    let image = std::fs::read(path).map_err(|_| DriverError::InvalidParameter)?;
-    let (_, _, mut coordinator, _) = crate::mount_fixture::mount_fixture(&image)?.into_parts();
-    with_actor(|reactor| {
-        for (ticket, expected) in [(1, Observed::Commit), (2, Observed::Cancelled)] {
-            let grant = coordinator
-                .acquire_commit(ticket)?
-                .ok_or(DriverError::InternalInvariantViolation)?;
-            let acquisition = grant.acquisition();
-            let (events, observed) = mpsc::channel();
-            let operation = ObservingOperation::boxed(&events)?;
-            let index = reactor.reserve_active_slot(ExecutionClass::Ordinary)?;
-            reactor.set_ready_operation_event(
-                index,
-                operation,
-                CompletionEvent::Dispatch(DispatchEvent::CommitGranted(grant)),
-            );
-            let cancel = || {
-                reactor
-                    .cancel_ready
-                    .fetch_or(slot_bit(index), Ordering::Release);
-            };
-            if expected == Observed::Cancelled {
-                cancel();
+fn cancellation_wins_only_before_publication() -> Result<(), DriverError> {
+    crate::state::with_mounted_volume(|mounted| {
+        with_mounted_host_actor(mounted, |MountedHostActor(reactor)| {
+            for expected in [Observed::Published, Observed::Cancelled] {
+                let (ticket, _activity) =
+                    reactor.with_mounted_access(|access| access.admit_mutation())?;
+                let (events, observed) = mpsc::channel();
+                let operation =
+                    memory::boxed_try_with(|| Ok(PublishingOperation { ticket, events }))?;
+                let mut resources = memory::DriverVec::new();
+                resources.try_push(ext4_core::MutationResource::VOLUME_METADATA)?;
+                let index = reactor.reserve_active_slot(ExecutionClass::Ordinary)?;
+                reactor.apply_transition(
+                    index,
+                    OperationTransition::RequestIntent {
+                        request: super::IntentRequest::new(ticket, resources),
+                        suspended: operation,
+                    },
+                );
+                assert!(reactor.dispatch_ready_operations(|slot, transition| {
+                    let publishes = matches!(transition, OperationTransition::Publish { .. });
+                    if publishes && expected == Observed::Cancelled {
+                        reactor
+                            .cancel_ready
+                            .fetch_or(slot_bit(slot), Ordering::Release);
+                    }
+                    reactor.apply_transition(slot, transition);
+                }));
+                assert_eq!(observed.try_recv(), Ok(Observed::Granted));
+                assert_eq!(observed.try_recv(), Ok(expected));
+                assert!(observed.try_recv().is_err());
             }
-            assert!(reactor.dispatch_ready_operations(|slot, transition| {
-                assert_eq!(observed.try_recv().as_ref(), Ok(&expected));
-                if expected == Observed::Commit {
-                    // The operation already received the lease but has not submitted its first write.
-                    cancel();
-                    assert!(!reactor.consume_cancellation_before_effect(slot));
-                }
-                reactor.apply_transition(slot, transition);
-            }));
-            coordinator.revoke_unprepared_commit(acquisition);
-        }
-        Ok(())
+            Ok(())
+        })
     })
 }
 
@@ -1193,6 +1235,57 @@ fn driver_failures_and_high_slot_are_exact() {
         ext4_core::Error::DeviceIo
     );
     assert_eq!(slot_bit(MAX_OPERATIONS - 1), 1_u64 << 63);
+}
+
+/// Waits like a request that depends on the journal, and reports how the reactor ends the wait.
+#[derive(Debug)]
+struct WaitingOperation {
+    barrier: Barrier,
+    ended: Sender<Result<(), DriverError>>,
+}
+
+impl CompletionOperation for WaitingOperation {
+    fn advance(
+        self: Box<Self>,
+        event: CompletionEvent,
+        _target: &mut super::ReactorTarget,
+    ) -> OperationTransition {
+        let outcome = match event {
+            CompletionEvent::Dispatch(DispatchEvent::Admitted) => {
+                return OperationTransition::Wait {
+                    condition: super::WaitCondition::Barrier(self.barrier),
+                    suspended: self,
+                };
+            }
+            CompletionEvent::BarrierReleased(permit) => {
+                assert_eq!(permit.into_barrier(), self.barrier);
+                Ok(())
+            }
+            CompletionEvent::VolumeFailed(error) => Err(error),
+            unexpected => super::unexpected_actor_action(format_args!(
+                "unexpected end of a journal wait {unexpected:?}"
+            )),
+        };
+        assert!(self.ended.send(outcome).is_ok());
+        OperationTransition::Retired
+    }
+
+    fn record_storage_failure(
+        &mut self,
+        failure: StorageFailureClass,
+        _target: &mut super::ReactorTarget,
+    ) {
+        super::unexpected_actor_action(format_args!(
+            "a journal wait issued no storage request, but observed {failure:?}"
+        ));
+    }
+}
+
+/// Lower commands that the actor issued.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct LowerTraffic {
+    pub(crate) writes: u32,
+    pub(crate) flushes: u32,
 }
 
 /// Host ownership of a real mounted scheduler; only lower transfers are adapted to RAM.
@@ -1249,18 +1342,119 @@ impl MountedHostActor<'_> {
         if admitted_during_freeze {
             return Err(DriverError::InternalInvariantViolation);
         }
-        // A single stream may require several journal batches depending on extent
-        // fragmentation and external attributes. Check each dispatch through checkpoint.
+        // A single stream may require several mutations depending on extent fragmentation and
+        // external attributes. None of them writes anything before the journal's turn.
         self.reclaim_one(&mut complete)?;
         while self.with_access(|access| access.retained_reclaim_ready()) {
             self.reclaim_one(&mut complete)?;
         }
+        let traffic = self.wait_for(Barrier::CheckpointDrain, |_request| false, &mut complete)?;
+        if traffic.writes == 0
+            || traffic.flushes == 0
+            || !self.0.barrier_ready(Barrier::SnapshotDrain)?
+            || !self.0.barrier_ready(Barrier::SessionDrain)?
+        {
+            return Err(DriverError::InternalInvariantViolation);
+        }
         Ok(())
+    }
+
+    /// Lets one waiting request drive the journal until its wait ends. `refuse` selects commands
+    /// that the lower device fails without a known effect.
+    /// # Errors
+    /// Returns the volume failure that ended the wait, a transport failure, or a wait that no
+    /// journal step serves.
+    pub(crate) fn wait_for(
+        &self,
+        barrier: Barrier,
+        mut refuse: impl FnMut(&ext4_core::StorageRequest) -> bool,
+        mut complete: impl FnMut(
+            ext4_core::StorageRequest,
+        ) -> ext4_core::Result<ext4_core::StorageCompletion>,
+    ) -> Result<LowerTraffic, DriverError> {
+        let reactor = self.0;
+        let (ended, end) = mpsc::channel();
+        let waiting = memory::boxed_try_with(|| Ok(WaitingOperation { barrier, ended }))?;
+        let index = reactor.reserve_active_slot(ExecutionClass::Ordinary)?;
+        reactor.install_admitted_at(
+            index,
+            AdmittedOperation::new(waiting, OperationAdmission::Device),
+        );
+        let mut traffic = LowerTraffic::default();
+        loop {
+            let dispatched = self.dispatch(&mut traffic, &mut refuse, &mut complete)?;
+            if let Ok(outcome) = end.try_recv() {
+                return outcome.map(|()| traffic);
+            }
+            if !reactor.maintain_journal() && !dispatched {
+                return Err(DriverError::InternalInvariantViolation);
+            }
+        }
+    }
+
+    /// Runs every ready operation, replacing only lower storage submission.
+    /// # Errors
+    /// Returns a failure of the replacement transport after retiring the affected operation.
+    fn dispatch(
+        &self,
+        traffic: &mut LowerTraffic,
+        refuse: &mut impl FnMut(&ext4_core::StorageRequest) -> bool,
+        complete: &mut impl FnMut(
+            ext4_core::StorageRequest,
+        ) -> ext4_core::Result<ext4_core::StorageCompletion>,
+    ) -> Result<bool, DriverError> {
+        let reactor = self.0;
+        let mut transport_error = None;
+        let progressed = reactor.dispatch_ready_operations(|index, transition| {
+            let OperationTransition::SubmitLower {
+                request, suspended, ..
+            } = transition
+            else {
+                reactor.apply_transition(index, transition);
+                return;
+            };
+            match request {
+                ext4_core::StorageRequest::Write { .. } => {
+                    traffic.writes = traffic.writes.saturating_add(1);
+                }
+                ext4_core::StorageRequest::Flush { .. } => {
+                    traffic.flushes = traffic.flushes.saturating_add(1);
+                }
+                ext4_core::StorageRequest::Read { .. } => {}
+            }
+            if refuse(&request) {
+                reactor.resume_storage_failure(
+                    index,
+                    suspended,
+                    request,
+                    ext4_core::Error::DeviceIo,
+                    StorageFailureClass::DurabilityUnknown { completed: 0 },
+                );
+                return;
+            }
+            match complete(request) {
+                Ok(transfer) => reactor.set_ready_operation_event(
+                    index,
+                    suspended,
+                    CompletionEvent::Dispatch(DispatchEvent::StorageCompleted(transfer)),
+                ),
+                Err(error) => {
+                    transport_error = Some(error);
+                    drop(suspended);
+                    reactor.retire_operation(index);
+                }
+            }
+        });
+        match transport_error {
+            Some(error) => Err(error.into()),
+            None => Ok(progressed),
+        }
     }
 
     /// Drives one real operation, replacing only lower storage submission.
     /// # Errors
-    /// Returns a fixture transfer failure, unexpected concurrent slot, absent write or incomplete drain.
+    /// Returns a fixture transfer failure, an unexpected concurrent slot, a lower write, or a
+    /// change that is already durable.
     fn reclaim_one(
         &self,
         mut complete: impl FnMut(
@@ -1277,44 +1471,12 @@ impl MountedHostActor<'_> {
         {
             return Err(DriverError::InternalInvariantViolation);
         }
-        let mut writes = 0_u32;
-        let mut flushes = 0_u32;
-        let mut transport_error = None;
-        let progressed = reactor.dispatch_ready_operations(|index, transition| {
-            if let OperationTransition::SubmitLower {
-                request, suspended, ..
-            } = transition
-            {
-                match request {
-                    ext4_core::StorageRequest::Write { .. } => writes = writes.saturating_add(1),
-                    ext4_core::StorageRequest::Flush { .. } => flushes = flushes.saturating_add(1),
-                    ext4_core::StorageRequest::Read { .. } => {}
-                }
-                match complete(request) {
-                    Ok(transfer) => reactor.set_ready_operation_event(
-                        index,
-                        suspended,
-                        CompletionEvent::Dispatch(DispatchEvent::StorageCompleted(transfer)),
-                    ),
-                    Err(error) => {
-                        transport_error = Some(error);
-                        drop(suspended);
-                        reactor.retire_operation(index);
-                    }
-                }
-            } else {
-                reactor.apply_transition(index, transition);
-            }
-        });
-        if let Some(error) = transport_error {
-            return Err(error.into());
-        }
+        let mut traffic = LowerTraffic::default();
+        let progressed = self.dispatch(&mut traffic, &mut |_request| false, &mut complete)?;
         if !progressed
             || reactor.has_active()
-            || writes == 0
-            || flushes < 5
-            || !reactor.barrier_ready(Barrier::SnapshotDrain)?
-            || !reactor.barrier_ready(Barrier::SessionDrain)?
+            || traffic != LowerTraffic::default()
+            || reactor.barrier_ready(Barrier::SnapshotDrain)?
         {
             return Err(DriverError::InternalInvariantViolation);
         }

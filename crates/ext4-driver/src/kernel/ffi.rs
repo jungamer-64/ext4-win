@@ -195,13 +195,10 @@ pub(crate) unsafe fn KeQuerySystemTimePrecise(_time: wdk_sys::PLARGE_INTEGER) {
     panic!("kernel clock observation requires a loaded driver")
 }
 
-/// Rejects a request for the kernel monotonic clock in a host test.
+/// Measures elapsed time from an arbitrary origin, which is all that the kernel clock promises.
 ///
 /// # Safety
-/// The kernel call requires a writable counter output. The stub does not write it.
-///
-/// # Panics
-/// Always panics so the caller cannot mistake a fixture value for elapsed kernel time.
+/// The kernel call requires a writable counter output. The stand-in does not write it.
 #[cfg(test)]
 #[expect(
     unsafe_code,
@@ -211,13 +208,11 @@ pub(crate) unsafe fn KeQuerySystemTimePrecise(_time: wdk_sys::PLARGE_INTEGER) {
     non_snake_case,
     reason = "the host stand-in keeps the kernel export's identifier so `cfg(test)` substitutes it for the `wdk_sys` import by name"
 )]
-#[expect(
-    clippy::panic,
-    clippy::disallowed_macros,
-    reason = "host fixtures cannot synthesize kernel monotonic clock observations"
-)]
 pub(crate) unsafe fn KeQueryInterruptTimePrecise(_counter: *mut u64) -> u64 {
-    panic!("kernel monotonic clock observation requires a loaded driver")
+    static ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let elapsed = ORIGIN.get_or_init(std::time::Instant::now).elapsed();
+    // The kernel counts intervals of 100 ns.
+    u64::try_from(elapsed.as_nanos() / 100).unwrap_or(u64::MAX)
 }
 
 #[cfg(not(test))]
