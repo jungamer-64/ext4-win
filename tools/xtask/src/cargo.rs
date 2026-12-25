@@ -149,7 +149,7 @@ fn external_build_configuration(
             }
             key
         } else {
-            let (key, value) = line.split_once(" = ").ok_or_else(|| {
+            let (key, value) = split_record(line).ok_or_else(|| {
                 io::Error::other(format!("unrecognized Cargo configuration record: {line}"))
             })?;
             if value == "[" {
@@ -171,6 +171,30 @@ fn external_build_configuration(
         );
     }
     Ok(external)
+}
+
+/// Splits a record at its first ` = ` outside a quoted key segment, since a `cfg` expression
+/// used as a target name can contain the same text.
+fn split_record(line: &str) -> Option<(&str, &str)> {
+    line.match_indices(" = ")
+        .filter_map(|(end, separator)| {
+            let (key, rest) = line.split_at_checked(end)?;
+            Some((key, rest.strip_prefix(separator)?))
+        })
+        .find(|(key, _)| {
+            let mut open = None;
+            let mut escaped = false;
+            for character in key.chars() {
+                match open {
+                    None if matches!(character, '\'' | '"') => open = Some(character),
+                    Some('"') if escaped => escaped = false,
+                    Some('"') if character == '\\' => escaped = true,
+                    Some(quote) if character == quote => open = None,
+                    _ => {}
+                }
+            }
+            open.is_none()
+        })
 }
 
 /// Reports whether one dotted Cargo configuration key selects build behavior.
@@ -250,6 +274,22 @@ mod tests {
                 "target.\"cfg(windows)\".rustflags",
             ]
         );
+        Ok(())
+    }
+
+    /// Target names that contain ` = ` remain one key in either quoting style.
+    #[test]
+    fn quoted_target_expressions_keep_their_key() -> TaskResult<()> {
+        for key in [
+            r#"target.'cfg(all(target_os = "windows", target_env = "msvc"))'.rustflags"#,
+            r#"target."cfg(target_os = \"windows\")".rustflags"#,
+        ] {
+            for origin in [REPOSITORY, "/home/.cargo/config.toml"] {
+                let report = format!("{key} = [\n    \"-C\", # {origin}\n]\n");
+                let expected = (origin != REPOSITORY).then_some(key);
+                assert_eq!(external(&report)?, Vec::from_iter(expected));
+            }
+        }
         Ok(())
     }
 
