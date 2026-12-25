@@ -16,7 +16,6 @@
 #define EXT4WIN_CATCH_EXPECTED_EXCEPTIONS 1
 #define STATUS_SUCCESS 0
 #define STATUS_INVALID_PARAMETER (-1)
-#define STATUS_INTERNAL_ERROR (-2)
 #define STATUS_UNSUCCESSFUL (-3)
 #define NT_SUCCESS(status) ((status) >= 0)
 #define VOID void
@@ -216,17 +215,14 @@ int main(void)
     assert(ext4win_stream_cc_project_sizes(&stream.Header) == STATUS_UNSUCCESSFUL);
     assert(stream.CacheProjectionPending && cache_calls == 3 && cache_file.references == 0);
     cache_raises = FALSE;
-    reference_missing = TRUE;
-    assert(ext4win_stream_cc_project_sizes(&stream.Header) == STATUS_INTERNAL_ERROR);
-    reference_missing = FALSE;
     reference_raises = TRUE;
     assert(ext4win_stream_cc_project_sizes(&stream.Header) == STATUS_UNSUCCESSFUL);
     reference_raises = FALSE;
-    assert(stream.CacheProjectionPending && cache_calls == 3 && reference_calls == 5);
+    assert(stream.CacheProjectionPending && cache_calls == 3 && reference_calls == 4);
     cache_result = STATUS_SUCCESS;
     assert(ext4win_stream_cc_project_sizes(&stream.Header) == STATUS_SUCCESS);
     assert(!stream.CacheProjectionPending && cache_sizes.FileSize.QuadPart == 16384);
-    assert(cache_calls == 4 && reference_calls == 6);
+    assert(cache_calls == 4 && reference_calls == 5);
 
     /* The commit stores exactly the selected value. A section release enters Cc only when Rust
      * answers for that value, and a refused or failed projection stays pending. */
@@ -234,7 +230,7 @@ int main(void)
     assert(pending() == RETAINED);
     assert(ext4win_stream_project_released_sizes(&stream) == STATUS_SUCCESS);
     assert(release_asked == RETAINED && pending() == RETAINED);
-    assert(cache_calls == 4 && reference_calls == 6 && cache_sizes.FileSize.QuadPart == 16384);
+    assert(cache_calls == 4 && reference_calls == 5 && cache_sizes.FileSize.QuadPart == 16384);
     assert(commit(TRUE, 5, PROJECTED, 6, 12288, 12000, 4096) == STATUS_SUCCESS);
     cache_result = STATUS_UNSUCCESSFUL;
     assert(ext4win_stream_project_released_sizes(&stream) == STATUS_UNSUCCESSFUL);
@@ -247,16 +243,23 @@ int main(void)
     /* Cache initialization projects any pending value, including one a release must leave. */
     assert(commit(TRUE, 6, RETAINED, 7, 8192, 7000, 4096) == STATUS_SUCCESS);
     assert(ext4win_stream_project_cache_sizes(&stream) == STATUS_SUCCESS);
-    assert(pending() == SETTLED && cache_calls == 7 && reference_calls == 9);
+    assert(pending() == SETTLED && cache_calls == 7 && reference_calls == 8);
     assert(cache_sizes.FileSize.QuadPart == 7000 && cache_file.references == 0);
+
+    /* A map that Cc tears down after the observation leaves no size to correct. */
+    assert(commit(TRUE, 7, PROJECTED, 8, 12288, 9000, 4096) == STATUS_SUCCESS);
+    reference_missing = TRUE;
+    assert(ext4win_stream_cc_project_sizes(&stream.Header) == STATUS_SUCCESS);
+    reference_missing = FALSE;
+    assert(pending() == SETTLED && cache_calls == 7 && reference_calls == 9);
 
     /* Without a cache map there is no Cc observer to bring forward. */
     stream.SectionObjects.SharedCacheMap = NULL;
-    assert(commit(TRUE, 7, PROJECTED, 8, 32768, 24576, 8192) == STATUS_SUCCESS);
+    assert(commit(TRUE, 8, PROJECTED, 9, 32768, 24576, 8192) == STATUS_SUCCESS);
     assert(!stream.CacheProjectionPending);
     assert(ext4win_stream_cc_project_sizes(&stream.Header) == STATUS_SUCCESS);
     assert(cache_calls == 7 && reference_calls == 9);
-    observe(TRUE, 8, 32768, 24576, 8192);
+    observe(TRUE, 9, 32768, 24576, 8192);
 
     assert(ext4win_stream_cc_project_sizes(NULL) == STATUS_INVALID_PARAMETER);
     assert(ext4win_stream_observe_projection(NULL, &release_asked) == STATUS_INVALID_PARAMETER);

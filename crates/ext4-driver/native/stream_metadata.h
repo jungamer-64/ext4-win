@@ -44,7 +44,9 @@ ext4win_stream_project_cache_sizes(_In_ PEXT4WIN_STREAM_CONTEXT stream)
     file_object = NULL;
     __try {
         file_object = CcGetFileObjectFromSectionPtrsRef(&stream->SectionObjects);
-        status = (file_object == NULL) ? STATUS_INTERNAL_ERROR : CcSetFileSizesEx(file_object, &sizes);
+        /* Cc tears its map down without MainResource, so the map observed above can be gone.
+         * The next map starts from the header sizes, which leaves nothing to project. */
+        status = (file_object == NULL) ? STATUS_SUCCESS : CcSetFileSizesEx(file_object, &sizes);
     }
     __except (EXT4WIN_CATCH_EXPECTED_EXCEPTIONS) {
         status = GetExceptionCode();
