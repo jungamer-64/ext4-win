@@ -1370,6 +1370,8 @@ fn source_listing(repository_root: &Path) -> TaskResult<Vec<u8>> {
             "--",
             "crates",
             "tools",
+            // xtask compiles the input limits and journal seed of the fuzz harness.
+            "fuzz",
             ".cargo",
             "Cargo.toml",
             "Cargo.lock",
@@ -1885,6 +1887,48 @@ mod tests {
             Some("21.1.0")
         );
         assert!(required_version_line(report, "host:").is_err());
+    }
+
+    /// A staged tree compiles only when every module that a source names by path is staged too.
+    #[test]
+    fn source_listing_covers_modules_named_by_path() -> TaskResult<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()?;
+        let listing = source_listing(&root)?;
+        let paths = source_snapshot_paths(&listing)?;
+        let listed: BTreeSet<_> = paths
+            .iter()
+            .filter_map(|path| root.join(path).canonicalize().ok())
+            .collect();
+        let mut modules = 0_usize;
+        for source in &listed {
+            if source.extension().is_none_or(|extension| extension != "rs") {
+                continue;
+            }
+            let directory = source
+                .parent()
+                .ok_or_else(|| io::Error::other("source has no directory"))?;
+            for line in fs::read_to_string(source)?.lines() {
+                let Some(path) = line
+                    .trim_start()
+                    .strip_prefix("#[path = \"")
+                    .and_then(|rest| rest.strip_suffix("\"]"))
+                else {
+                    continue;
+                };
+                let module = directory.join(path).canonicalize()?;
+                assert!(
+                    listed.contains(&module),
+                    "{} names the unlisted module {}",
+                    source.display(),
+                    module.display()
+                );
+                modules = modules.saturating_add(1);
+            }
+        }
+        assert_ne!(modules, 0, "no source names a module by path");
+        Ok(())
     }
 
     /// Compares the selected Git inputs to the original buffered record framing.
