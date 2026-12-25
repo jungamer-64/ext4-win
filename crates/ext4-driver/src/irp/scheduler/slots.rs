@@ -56,18 +56,28 @@ impl SlotTable {
         self.occupied == 0
     }
 
-    /// Selects the lowest free index without borrowing capacity from another lane.
-    pub(super) fn first_free(&self, range: Range<usize>) -> Option<usize> {
+    /// Unoccupied indices of one lane, in the membership word's bit order.
+    fn free_mask(&self, range: Range<usize>) -> Option<u64> {
         if range.is_empty() {
             return None;
         }
         let upper = MAX_OPERATIONS.checked_sub(range.end)?;
         let lane = (u64::MAX << range.start) & (u64::MAX >> upper);
-        let free = lane & !self.occupied;
+        Some(lane & !self.occupied)
+    }
+
+    /// Selects the lowest free index without borrowing capacity from another lane.
+    pub(super) fn first_free(&self, range: Range<usize>) -> Option<usize> {
+        let free = self.free_mask(range)?;
         if free == 0 {
             return None;
         }
         usize::try_from(free.trailing_zeros()).ok()
+    }
+
+    /// Counts the free indices of one lane.
+    pub(super) fn free(&self, range: Range<usize>) -> u32 {
+        self.free_mask(range).map_or(0, u64::count_ones)
     }
 
     /// A failed generation increment leaves the free index unpublished.

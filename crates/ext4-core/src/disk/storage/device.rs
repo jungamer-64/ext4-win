@@ -59,6 +59,12 @@ impl<'transcript> OperationDevice<'transcript> {
         }
     }
 
+    /// Lets later misses of a suspended pass travel with the read it waits for, within the
+    /// bounds of [`StorageTranscript::admit_read_ahead`].
+    pub(crate) fn admit_read_ahead(&mut self) -> bool {
+        self.transcript.admit_read_ahead()
+    }
+
     /// Total addressable device length.
     pub(crate) const fn len(&self) -> DeviceLength {
         self.transcript.len()

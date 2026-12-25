@@ -449,6 +449,19 @@ impl OplockContinuation for ReadRequestOperation {
 }
 
 impl MountedVolumeOperation for ReadRequestOperation {
+    fn mounted_transfers(&mut self) -> Option<&mut dyn ext4_core::TransferGroup> {
+        match &mut self.state {
+            ReadOperationState::Running { read, .. } => Some(read),
+            ReadOperationState::CheckingOplock { .. }
+            | ReadOperationState::OplockDelegated { .. }
+            | ReadOperationState::OplockReady { .. }
+            | ReadOperationState::Cached { .. }
+            | ReadOperationState::FlushingRanges { .. }
+            | ReadOperationState::Purging { .. }
+            | ReadOperationState::Terminal => None,
+        }
+    }
+
     fn advance_mounted(
         mut self: Box<Self>,
         mut event: CompletionEvent,

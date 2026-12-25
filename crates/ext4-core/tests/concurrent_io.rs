@@ -46,6 +46,8 @@ mod journal;
 mod mmp;
 #[path = "concurrent_io/namespace.rs"]
 mod namespace;
+#[path = "concurrent_io/read_ahead.rs"]
+mod read_ahead;
 #[path = "concurrent_io/recovery.rs"]
 mod recovery;
 #[path = "concurrent_io/relocation.rs"]

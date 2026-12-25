@@ -53,6 +53,19 @@ impl ExecutionClass {
     }
 }
 
+/// Ordinary slots that read groups leave to new requests. Many large reads can run at once,
+/// while the commit lane and checkpoint bound the writes.
+const READ_GROUP_HEADROOM: u32 = 22;
+
+/// Physical effect shared by every member of one transfer group.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum GroupEffect {
+    /// Fills private buffers and can be abandoned after the group returns.
+    Read,
+    /// Changes media, so the group consumes its parent's cancellation.
+    Write,
+}
+
 /// Native admission polls yield between attempts and never consume effect authority.
 /// Three thousand ten-millisecond deferrals bound one admission's retry policy.
 #[derive(Debug)]
@@ -287,7 +300,7 @@ pub(crate) enum Phase {
     /// One retry timer is armed.
     Retry,
     /// The actor retains the logical operation until every lower owner returns.
-    JoiningWrites,
+    JoiningTransfers,
     /// Lower IRP registration/call is executing.
     Registering,
     /// A completion envelope owns the lower lifetime.
@@ -478,10 +491,15 @@ impl Scheduler {
             .reserve(class.slots(), class != ExecutionClass::Finalization)
     }
 
-    /// Reserves one physical owner of a write group. It has no handle or cancellation
+    /// Reserves one physical owner of a transfer group. It has no handle or cancellation
     /// authority. Only ordinary capacity may be used, including on the paging path.
-    pub(super) fn reserve_group_write(&mut self) -> Option<SlotId> {
+    pub(super) fn reserve_group_transfer(&mut self, effect: GroupEffect) -> Option<SlotId> {
         if self.draining {
+            return None;
+        }
+        if effect == GroupEffect::Read
+            && self.slots.free(ExecutionClass::Ordinary.slots()) <= READ_GROUP_HEADROOM
+        {
             return None;
         }
         self.slots.reserve(ExecutionClass::Ordinary.slots(), false)
@@ -804,7 +822,9 @@ impl Scheduler {
             Phase::Oplock => CancelDisposition::CancelOplock,
             Phase::Retry => CancelDisposition::AwaitRetry,
             Phase::Registering | Phase::Actor => CancelDisposition::AwaitRegistration,
-            Phase::Passive | Phase::Verifying | Phase::JoiningWrites => CancelDisposition::Ignored,
+            Phase::Passive | Phase::Verifying | Phase::JoiningTransfers => {
+                CancelDisposition::Ignored
+            }
         }
     }
 
@@ -1178,9 +1198,9 @@ mod tests {
     use crate::memory::DriverVec;
 
     use super::{
-        Admission, AdmissionStart, Barrier, CancelDisposition, ExecutionClass, HandleId,
-        HandleOperationLane, IntentRequest, MAX_OPERATIONS, Phase, Scheduler, SlotId,
-        WaitCondition,
+        Admission, AdmissionStart, Barrier, CancelDisposition, ExecutionClass, GroupEffect,
+        HandleId, HandleOperationLane, IntentRequest, MAX_OPERATIONS, Phase, READ_GROUP_HEADROOM,
+        Scheduler, SlotId, WaitCondition,
     };
 
     /// Extracts required fixture state while preserving assertion-based test failure.
@@ -1240,13 +1260,17 @@ mod tests {
     }
 
     #[test]
-    fn group_writes_take_only_ordinary_capacity() {
+    fn group_transfers_take_only_ordinary_capacity() {
         let mut scheduler = initialized_scheduler();
         let vacancy = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
         while scheduler.reserve(ExecutionClass::Ordinary).is_some() {}
-        assert!(scheduler.reserve_group_write().is_none());
+        assert!(
+            scheduler
+                .reserve_group_transfer(GroupEffect::Write)
+                .is_none()
+        );
         assert!(scheduler.complete(vacancy));
-        let child = require_some!(scheduler.reserve_group_write());
+        let child = require_some!(scheduler.reserve_group_transfer(GroupEffect::Write));
         assert!(!scheduler.available(ExecutionClass::Ordinary));
         assert!(scheduler.ownership_available());
         assert!(scheduler.available(ExecutionClass::Finalization));
@@ -1256,7 +1280,49 @@ mod tests {
         ));
         assert!(scheduler.complete(child));
         scheduler.begin_drain();
-        assert!(scheduler.reserve_group_write().is_none());
+        assert!(
+            scheduler
+                .reserve_group_transfer(GroupEffect::Write)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn read_groups_leave_ordinary_capacity_to_new_requests() {
+        let mut scheduler = initialized_scheduler();
+        while scheduler
+            .reserve_group_transfer(GroupEffect::Read)
+            .is_some()
+        {}
+        let mut admitted = 0_u32;
+        while scheduler.reserve(ExecutionClass::Ordinary).is_some() {
+            admitted = admitted.saturating_add(1);
+        }
+        assert_eq!(admitted, READ_GROUP_HEADROOM);
+    }
+
+    /// Cancellation of a joined read waits for its group instead of being lost with it.
+    #[test]
+    fn joined_transfers_keep_an_unconsumed_cancellation() {
+        for (consume, expected) in [(false, true), (true, false)] {
+            let mut scheduler = initialized_scheduler();
+            let parent = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
+            if consume {
+                assert!(!scheduler.consume_cancel_before_effect(parent.index(), false));
+            }
+            assert!(scheduler.set_phase(parent, Phase::JoiningTransfers));
+            assert!(matches!(
+                scheduler.request_cancel(parent.index()),
+                CancelDisposition::Ignored
+            ));
+            assert!(
+                scheduler.reclaim_phase(parent, |phase| matches!(phase, Phase::JoiningTransfers))
+            );
+            assert_eq!(
+                scheduler.cancellation_is_pending(parent.index(), false),
+                expected
+            );
+        }
     }
 
     #[test]

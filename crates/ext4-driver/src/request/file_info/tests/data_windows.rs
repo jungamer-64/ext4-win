@@ -100,6 +100,49 @@ fn direct_read_resumes_after_its_copied_prefix() {
     assert!(scratch.bytes.is_empty());
 }
 
+/// Later windows are prepared behind the suspended one, within one transfer group.
+#[test]
+fn direct_read_looks_ahead_only_past_its_suspended_window() {
+    let suspended = super::DriverError::Core(ext4_core::Error::OperationSuspended);
+    let full = super::MAX_DATA_TRANSFER_WINDOW_BYTES;
+    let Some(total) = core::num::NonZeroUsize::new(full * 12 + 1) else {
+        return;
+    };
+    let mut scratch = super::DirectReadScratch::new();
+    let stopped = scratch.resume(total, |window, _| {
+        if window.offset() == full * 2 {
+            Err(suspended)
+        } else {
+            Ok(window.length())
+        }
+    });
+    assert_eq!(stopped, Err(suspended));
+
+    let mut visited = alloc::vec::Vec::new();
+    let mut look_ahead = |scratch: &mut super::DirectReadScratch, limit: usize| {
+        visited.clear();
+        let result = scratch.look_ahead(total, |window, storage| {
+            assert_eq!(storage.len(), window.length());
+            visited.push(window.offset() / full);
+            visited.len() < limit
+        });
+        assert_eq!(result, Ok(()));
+        visited.clone()
+    };
+    assert_eq!(
+        look_ahead(&mut scratch, usize::MAX),
+        (3..3 + ext4_core::MAX_GROUP_TRANSFERS - 1).collect::<alloc::vec::Vec<_>>()
+    );
+    assert_eq!(look_ahead(&mut scratch, 2), [3, 4]);
+    assert_eq!(scratch.delivered, full * 2);
+
+    // The request ends before the group is full.
+    scratch.delivered = full * 10;
+    assert_eq!(look_ahead(&mut scratch, usize::MAX), [11, 12]);
+    scratch.delivered = full * 12;
+    assert!(look_ahead(&mut scratch, usize::MAX).is_empty());
+}
+
 /// A short window ends the read at its exact byte without becoming resumable progress.
 #[test]
 fn direct_read_stops_at_a_short_window() {

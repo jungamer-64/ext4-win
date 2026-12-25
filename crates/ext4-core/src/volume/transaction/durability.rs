@@ -4,6 +4,7 @@
 
 use super::*;
 
+use crate::disk::storage::{MAX_TRANSFER_PEERS, TransferGroup, TransferPeer};
 use crate::volume::ordered_tail::OrderedTail;
 
 mod prepare;
@@ -231,12 +232,6 @@ impl<Next> StorageRequestSequence<Next> {
     }
 }
 
-/// Most writes of one group that the lower stack may own at the same time.
-pub const MAX_GROUP_WRITES: usize = 8;
-
-/// Writes that may leave the sequence before the first one of their group returns.
-const MAX_WRITE_PEERS: usize = MAX_GROUP_WRITES - 1;
-
 /// Disjoint writes on the filesystem device may share a precommit or home
 /// barrier. A commit record has a separate continuation and cannot join.
 #[derive(Debug)]
@@ -258,10 +253,6 @@ enum Peer {
     Joined(Result<()>),
 }
 
-/// Place of one issued peer in its group, returned with that peer's completion.
-#[derive(Debug)]
-pub struct WritePeer(usize);
-
 impl From<crate::PendingStorageTransfer<StorageRequestSequence<HomeBlockDurability>>>
     for PendingWrites<HomeBlockDurability>
 {
@@ -282,25 +273,7 @@ impl From<crate::PendingStorageTransfer<StorageRequestSequence<JournalPayloadDur
     }
 }
 
-/// Admission and completion of the writes following the first of a group, independent
-/// of which durability phase resumes when every transfer succeeds.
-pub trait WriteGroup {
-    /// Counts the next writes that can join and allocates their places. They, the first
-    /// write and one another are disjoint and cover whole device sectors. A failed
-    /// allocation admits none, leaving the group to its first write.
-    #[must_use]
-    fn reserve_peers(&mut self, sector_bytes: u32) -> usize;
-    /// Moves the next independent write out of the sequence. The host reserves its lower
-    /// owner beforehand, because an issued write must reach a completion.
-    fn issue_peer(&mut self, sector_bytes: u32) -> Option<(WritePeer, crate::StorageRequest)>;
-    /// Consumes one peer's result. An invalid return poisons this group.
-    fn join_peer(&mut self, peer: WritePeer, completion: crate::StorageCompletion);
-    /// Whether no issued peer is still owned by the lower stack.
-    #[must_use]
-    fn peers_returned(&self) -> bool;
-}
-
-impl<Next> WriteGroup for PendingWrites<Next> {
+impl<Next> TransferGroup for PendingWrites<Next> {
     fn reserve_peers(&mut self, sector_bytes: u32) -> usize {
         let count = self.independent_peers(sector_bytes);
         if self.peers.try_reserve_exact(count).is_err() {
@@ -309,20 +282,20 @@ impl<Next> WriteGroup for PendingWrites<Next> {
         count
     }
 
-    fn issue_peer(&mut self, sector_bytes: u32) -> Option<(WritePeer, crate::StorageRequest)> {
+    fn issue_peer(&mut self, sector_bytes: u32) -> Option<(TransferPeer, crate::StorageRequest)> {
         if self.independent_peers(sector_bytes) == 0 {
             return None;
         }
         let identity = crate::StorageRequestIdentity::from_request(
             self.sequence.remaining.as_slice().first()?,
         );
-        let place = WritePeer(self.peers.len());
+        let place = TransferPeer(self.peers.len());
         self.peers.try_push(Peer::InFlight(identity)).ok()?;
         Some((place, self.sequence.remaining.next()?))
     }
 
     /// Duplicate completions invalidate the entire continuation.
-    fn join_peer(&mut self, peer: WritePeer, completion: crate::StorageCompletion) {
+    fn join_peer(&mut self, peer: TransferPeer, completion: crate::StorageCompletion) {
         if let Some(place) = self.peers.get_mut(peer.0) {
             *place = Peer::Joined(match place {
                 Peer::InFlight(expected) => expected.complete(completion),
@@ -364,7 +337,7 @@ impl<Next> PendingWrites<Next> {
             .iter()
             .map(crate::StorageRequestIdentity::from_request)
             .enumerate()
-            .take(MAX_WRITE_PEERS.saturating_sub(self.peers.len()))
+            .take(MAX_TRANSFER_PEERS.saturating_sub(self.peers.len()))
             .take_while(|(index, candidate)| {
                 let issued = self.peers.iter().filter_map(|peer| match peer {
                     Peer::InFlight(identity) => Some(*identity),
@@ -927,7 +900,7 @@ mod storage_request_sequence_tests {
     /// The next phase must remain sealed on missing, short or foreign completions.
     #[test]
     fn disjoint_writes_join_before_a_barrier() -> Result<()> {
-        use super::{MAX_WRITE_PEERS, PendingWrites, WriteGroup, WritePeer};
+        use super::{MAX_TRANSFER_PEERS, PendingWrites, TransferGroup, TransferPeer};
         let write = |offset| StorageRequest::Write {
             target: StorageTarget::Filesystem,
             offset: ByteOffset::new(offset),
@@ -968,12 +941,12 @@ mod storage_request_sequence_tests {
         }
         let many = [2048, 4096, 6144, 8192, 10_240, 12_288, 14_336, 16_384];
         let (request, mut full) = group(&many)?;
-        assert_eq!(full.reserve_peers(512), MAX_WRITE_PEERS);
+        assert_eq!(full.reserve_peers(512), MAX_TRANSFER_PEERS);
         let mut issued = vec![];
         while let Some(peer) = full.issue_peer(512) {
             issued.push(peer);
         }
-        assert_eq!(issued.len(), MAX_WRITE_PEERS);
+        assert_eq!(issued.len(), MAX_TRANSFER_PEERS);
         while let Some((peer, transfer)) = issued.pop() {
             assert!(!full.peers_returned());
             full.join_peer(peer, success(transfer));
@@ -1020,9 +993,9 @@ mod storage_request_sequence_tests {
             assert!(group.complete(success(request)).is_err());
         }
         let (request, mut repeated) = group(&[2048])?;
-        let (WritePeer(place), transfer) = repeated.issue_peer(512).ok_or(Error::DeviceIo)?;
-        repeated.join_peer(WritePeer(place), success(transfer));
-        repeated.join_peer(WritePeer(place), success(write(2048)));
+        let (TransferPeer(place), transfer) = repeated.issue_peer(512).ok_or(Error::DeviceIo)?;
+        repeated.join_peer(TransferPeer(place), success(transfer));
+        repeated.join_peer(TransferPeer(place), success(write(2048)));
         assert!(repeated.complete(success(request)).is_err());
         Ok(())
     }
@@ -1035,7 +1008,7 @@ mod storage_request_sequence_tests {
     /// Fails if a peer crosses a device boundary or the fence disappears on refusal.
     #[test]
     fn precommit_group_stops_at_fences_and_device_changes() -> Result<()> {
-        use super::{PendingWrites, WriteGroup};
+        use super::{PendingWrites, TransferGroup};
         let write = |target, offset| StorageRequest::Write {
             target,
             offset: ByteOffset::new(offset),

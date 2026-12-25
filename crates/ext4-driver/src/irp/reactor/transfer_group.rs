@@ -2,8 +2,9 @@
 //! attribution and publication authority never move into a child.
 
 use super::*;
+use crate::irp::scheduler::GroupEffect;
 use crate::memory::DriverVec;
-use ext4_core::{StorageCompletion, WritePeer};
+use ext4_core::{StorageCompletion, TransferPeer};
 
 /// Identifies the completion that will resume the original state machine.
 #[derive(Debug)]
@@ -11,12 +12,12 @@ enum Member {
     /// Its completion resumes the parent once every peer has returned.
     First,
     /// Its completion returns to this place in the parent's group.
-    Peer(WritePeer),
+    Peer(TransferPeer),
 }
 
 /// One lower lifetime, including verification and retry, under a parked parent.
 #[derive(Debug)]
-pub(crate) struct WriteChild {
+pub(crate) struct TransferChild {
     /// Identity cannot be reused until the group has drained.
     parent: SlotId,
     /// Assignment fixed before either request is submitted.
@@ -25,9 +26,9 @@ pub(crate) struct WriteChild {
     failure: Option<StorageFailureClass>,
 }
 
-impl CompletionOperation for WriteChild {
+impl CompletionOperation for TransferChild {
     #[cfg(not(test))]
-    fn write_parent(&self) -> Option<SlotId> {
+    fn transfer_parent(&self) -> Option<SlotId> {
         Some(self.parent)
     }
 
@@ -47,7 +48,7 @@ impl CompletionOperation for WriteChild {
         let CompletionEvent::Dispatch(DispatchEvent::StorageCompleted(completion)) = event else {
             KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
         };
-        OperationTransition::ReturnWrite {
+        OperationTransition::ReturnTransfer {
             child: self,
             completion,
         }
@@ -62,12 +63,12 @@ pub(super) struct Join {
     first: Option<StorageCompletion>,
 }
 
-/// Slot and completion envelope owner of one lower write.
+/// Slot and completion envelope owner of one lower transfer.
 struct Owner {
     /// Ordinary execution slot without native cancellation authority.
     slot: SlotId,
     /// Lower owner allocated before any command leaves the parent.
-    child: Box<WriteChild>,
+    child: Box<TransferChild>,
 }
 
 /// Fallible reservations precede splitting. A full reactor still makes serial progress.
@@ -81,29 +82,29 @@ struct Owners {
 }
 
 impl CompletionReactor {
-    fn reserve_owner(&self, parent: SlotId) -> Option<Owner> {
+    fn reserve_owner(&self, parent: SlotId, effect: GroupEffect) -> Option<Owner> {
         let child = crate::memory::boxed_try_with(|| {
-            Ok(WriteChild {
+            Ok(TransferChild {
                 parent,
                 member: Member::First,
                 failure: None,
             })
         })
         .ok()?;
-        let slot = self.with_scheduler(Scheduler::reserve_group_write)?;
+        let slot = self.with_scheduler(|scheduler| scheduler.reserve_group_transfer(effect))?;
         Some(Owner { slot, child })
     }
 
     /// Takes as many owners as are available, or none when no peer could be issued.
-    fn reserve_writes(&self, parent: SlotId, peers: usize) -> Option<Owners> {
+    fn reserve_group(&self, parent: SlotId, peers: usize, effect: GroupEffect) -> Option<Owners> {
         if peers == 0 {
             return None;
         }
         let mut reserved = DriverVec::try_with_capacity(peers).ok()?;
         let issued = DriverVec::try_with_capacity(peers).ok()?;
-        let first = self.reserve_owner(parent)?;
+        let first = self.reserve_owner(parent, effect)?;
         while reserved.len() < peers
-            && let Some(owner) = self.reserve_owner(parent)
+            && let Some(owner) = self.reserve_owner(parent, effect)
         {
             if reserved.push_reserved_owned(owner).is_err() {
                 KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
@@ -127,8 +128,9 @@ impl CompletionReactor {
         }
     }
 
-    /// Use ordinary single-transfer submission unless independent writes and
-    /// their child lifetimes are available. The parent consumes cancellation once.
+    /// Use ordinary single-transfer submission unless independent transfers and their child
+    /// lifetimes are available. A group cannot be interrupted once submitted. Writes consume
+    /// cancellation with their first effect; reads leave it pending for the next submission.
     pub(super) fn submit_mounted(
         &self,
         index: usize,
@@ -137,11 +139,20 @@ impl CompletionReactor {
         mut operation: SuspendedOperation,
     ) {
         let sector = devices.filesystem_sector_size().as_u32();
-        if let Some(writes) = operation.parallel_writes()
+        let effect = match request {
+            StorageRequest::Read { .. } => GroupEffect::Read,
+            StorageRequest::Write { .. } | StorageRequest::Flush { .. } => GroupEffect::Write,
+        };
+        if let Some(group) = operation.parallel_transfers()
             && let Some(parent) = self.with_scheduler(|scheduler| scheduler.identity(index))
-            && let Some(mut owners) = self.reserve_writes(parent, writes.reserve_peers(sector))
+            && let Some(mut owners) =
+                self.reserve_group(parent, group.reserve_peers(sector), effect)
         {
-            if self.consume_cancellation_before_effect(index) {
+            let cancelled = match effect {
+                GroupEffect::Read => self.cancellation_is_pending(index),
+                GroupEffect::Write => self.consume_cancellation_before_effect(index),
+            };
+            if cancelled {
                 self.release_owner(&owners.first);
                 for owner in owners.peers.iter() {
                     self.release_owner(owner);
@@ -154,7 +165,7 @@ impl CompletionReactor {
                 return;
             }
             for mut owner in owners.peers {
-                let Some((peer, transfer)) = writes.issue_peer(sector) else {
+                let Some((peer, transfer)) = group.issue_peer(sector) else {
                     KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
                 };
                 owner.child.member = Member::Peer(peer);
@@ -168,17 +179,18 @@ impl CompletionReactor {
             }
             self.publish_slot(
                 parent,
-                Phase::JoiningWrites,
-                SlotPayload::JoiningWrites(Join {
+                Phase::JoiningTransfers,
+                SlotPayload::JoiningTransfers(Join {
                     operation,
                     first: None,
                 }),
             );
-            for (owner, write) in core::iter::once((owners.first, request)).chain(owners.issued) {
+            for (owner, transfer) in core::iter::once((owners.first, request)).chain(owners.issued)
+            {
                 self.submit_storage(
                     owner.slot.index(),
                     devices,
-                    write,
+                    transfer,
                     owner.child,
                     StorageSubmission::Mounted(EffectCancellation::ContinueClosing),
                 );
@@ -196,10 +208,10 @@ impl CompletionReactor {
 
     /// Completion of every physical lifetime is delivered by the sole actor. The parent
     /// observes the first member's outcome only after the last member has returned.
-    pub(super) fn return_write(
+    pub(super) fn return_transfer(
         &self,
         index: usize,
-        child: WriteChild,
+        child: TransferChild,
         completion: StorageCompletion,
     ) {
         let parent = child.parent;
@@ -210,13 +222,13 @@ impl CompletionReactor {
             if !slots.scheduler.complete(id) {
                 KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
             }
-            let SlotPayload::JoiningWrites(join) = &mut slots.slot_mut(parent).payload else {
+            let SlotPayload::JoiningTransfers(join) = &mut slots.slot_mut(parent).payload else {
                 KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
             };
             if let Some(failure) = child.failure {
                 self.with_target(|target| join.operation.record_storage_failure(failure, target));
             }
-            let Some(writes) = join.operation.parallel_writes() else {
+            let Some(group) = join.operation.parallel_transfers() else {
                 KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
             };
             match child.member {
@@ -225,19 +237,19 @@ impl CompletionReactor {
                         KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
                     }
                 }
-                Member::Peer(peer) => writes.join_peer(peer, completion),
+                Member::Peer(peer) => group.join_peer(peer, completion),
             }
-            if !writes.peers_returned() {
+            if !group.peers_returned() {
                 return None;
             }
             let first = join.first.take()?;
             if !slots
                 .scheduler
-                .reclaim_phase(parent, |phase| matches!(phase, Phase::JoiningWrites))
+                .reclaim_phase(parent, |phase| matches!(phase, Phase::JoiningTransfers))
             {
                 KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
             }
-            let SlotPayload::JoiningWrites(join) =
+            let SlotPayload::JoiningTransfers(join) =
                 core::mem::replace(&mut slots.slot_mut(parent).payload, SlotPayload::Empty)
             else {
                 KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();

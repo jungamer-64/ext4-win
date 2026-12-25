@@ -1857,7 +1857,7 @@ impl MutationRequestOperation {
 }
 
 impl MountedVolumeOperation for MutationRequestOperation {
-    fn mounted_writes(&mut self) -> Option<&mut dyn ext4_core::WriteGroup> {
+    fn mounted_transfers(&mut self) -> Option<&mut dyn ext4_core::TransferGroup> {
         match &mut self.state {
             MutationOperationState::CheckpointIo {
                 phase: CheckpointIoPhase::HomeWrite { pending },

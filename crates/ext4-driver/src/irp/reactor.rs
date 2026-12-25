@@ -16,8 +16,8 @@ mod tests;
 #[cfg(test)]
 pub(crate) use tests::{cancel_before_native_work, with_mounted_host_actor};
 mod timers;
+mod transfer_group;
 mod wake;
-mod write_group;
 pub(crate) use wake::ReactorWake;
 
 use cancellation::publish_cancel;
@@ -177,13 +177,13 @@ impl AdmittedOperation {
 /// receiver is an owned continuation, not a `Future`; the reactor never probes it for readiness.
 pub(crate) trait CompletionOperation: fmt::Debug + Send + 'static {
     /// A phase that can issue further transfers while keeping its continuation sealed.
-    fn parallel_writes(&mut self) -> Option<&mut dyn ext4_core::WriteGroup> {
+    fn parallel_transfers(&mut self) -> Option<&mut dyn ext4_core::TransferGroup> {
         None
     }
 
     /// Physical requests of a joined operation retain the original attribution.
     #[cfg(not(test))]
-    fn write_parent(&self) -> Option<SlotId> {
+    fn transfer_parent(&self) -> Option<SlotId> {
         None
     }
 
@@ -377,8 +377,8 @@ pub(crate) trait ControlDeviceOperation: fmt::Debug + Send + 'static {
 
 /// Operation payload valid only for a mounted-volume device.
 pub(crate) trait MountedVolumeOperation: fmt::Debug + Send + 'static {
-    /// Only ordered data and home writes can supply this capability.
-    fn mounted_writes(&mut self) -> Option<&mut dyn ext4_core::WriteGroup> {
+    /// Ordered data and home writes and committed reads supply this capability.
+    fn mounted_transfers(&mut self) -> Option<&mut dyn ext4_core::TransferGroup> {
         None
     }
 
@@ -419,8 +419,8 @@ pub(crate) trait MountedVolumeOperation: fmt::Debug + Send + 'static {
 /// The reactor borrows the binding for exactly one callback. Suspended requests retain
 /// their own leases and cannot carry this borrow into a worker or lower-device completion.
 impl<T: MountedVolumeOperation> CompletionOperation for T {
-    fn parallel_writes(&mut self) -> Option<&mut dyn ext4_core::WriteGroup> {
-        self.mounted_writes()
+    fn parallel_transfers(&mut self) -> Option<&mut dyn ext4_core::TransferGroup> {
+        self.mounted_transfers()
     }
 
     fn append_candidate(&self) -> Option<&ext4_core::ReservedMutation> {
@@ -494,10 +494,10 @@ pub(crate) enum PublicationOutcome {
 /// One consuming action emitted by an event-driven operation.
 #[derive(Debug)]
 pub(crate) enum OperationTransition {
-    /// Return one child to the parent that owns every write identity of the group.
-    ReturnWrite {
-        /// Parent generation and the exact position in its write set.
-        child: Box<write_group::WriteChild>,
+    /// Return one child to the parent that owns every transfer identity of the group.
+    ReturnTransfer {
+        /// Parent generation and the exact position in its transfer set.
+        child: Box<transfer_group::TransferChild>,
         /// The lower result after any permitted zero-progress retries.
         completion: ext4_core::StorageCompletion,
     },
@@ -742,7 +742,7 @@ impl ReactorState {
 /// WDK-shell payload ownership paired with the pointer-free scheduler slot at the same index.
 enum SlotPayload {
     /// The parent owns the operation, logical grants and physical accounting.
-    JoiningWrites(write_group::Join),
+    JoiningTransfers(transfer_group::Join),
 
     /// One operation waiting for a complete monotonic observation interval.
     Observation(Box<dyn CompletionOperation>),
@@ -791,7 +791,7 @@ impl fmt::Debug for SlotPayload {
             Self::Empty => formatter.write_str("Empty"),
             Self::OrderedMutation(_) => formatter.write_str("OrderedMutation"),
             Self::Waiting(_) => formatter.write_str("Waiting"),
-            Self::JoiningWrites(_) => formatter.write_str("JoiningWrites"),
+            Self::JoiningTransfers(_) => formatter.write_str("JoiningTransfers"),
             Self::Ready { .. } => formatter.write_str("Ready"),
             #[cfg(not(test))]
             Self::Verification { .. } => formatter.write_str("ReadyVerification"),
@@ -1753,8 +1753,8 @@ impl CompletionReactor {
                 } => {
                     self.submit_trim(index, devices, request, suspended);
                 }
-                OperationTransition::ReturnWrite { child, completion } => {
-                    self.return_write(index, *child, completion);
+                OperationTransition::ReturnTransfer { child, completion } => {
+                    self.return_transfer(index, *child, completion);
                 }
                 OperationTransition::SubmitLower {
                     devices,

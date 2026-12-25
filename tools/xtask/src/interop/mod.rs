@@ -1845,7 +1845,7 @@ where
 ///
 /// Returns an error for mount/resolve/commit typestate failure or host image I/O failure.
 fn drive_core_commit_without_checkpoint(image: &Path, label: &[u8]) -> TaskResult<()> {
-    use ext4_core::WriteGroup as _;
+    use ext4_core::TransferGroup as _;
 
     let mut storage = FileStorageAdapter::open_internal(image)?;
     let completed = mount_internal_core(

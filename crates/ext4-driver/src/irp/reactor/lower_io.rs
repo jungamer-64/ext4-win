@@ -522,7 +522,7 @@ impl CompletionReactor {
             let accounting = prepared
                 .suspended()
                 .operation
-                .write_parent()
+                .transfer_parent()
                 .map_or(index, SlotId::index);
             let destination = StorageCompletionRoute {
                 reactor: NonNull::from(self),

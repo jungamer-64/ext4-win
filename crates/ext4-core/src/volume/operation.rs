@@ -18,7 +18,7 @@ use crate::volume::view::EpochReadView;
 use alloc::vec::Vec;
 
 use super::transaction::{MutationResolution, MutationResolvePass};
-use crate::disk::storage::{StorageTarget, StorageTranscript};
+use crate::disk::storage::{StorageTarget, StorageTranscript, TransferGroup, TransferPeer};
 
 /// One consuming transition of a committed-epoch read operation.
 #[derive(Debug)]
@@ -257,6 +257,16 @@ impl core::fmt::Debug for EpochReadPass<'_, '_, '_> {
 }
 
 impl EpochReadPass<'_, '_, '_> {
+    /// Lets the next reads of this pass prepare transfers that travel with the one it already
+    /// waits for. Returns false when the pass waits for none or no further transfer fits.
+    ///
+    /// A prepared transfer that fails also fails the operation, so read ahead only in ranges
+    /// the operation requires. Results obtained after a suspension belong to a discarded pass;
+    /// the caller must still end the pass with [`Error::OperationSuspended`].
+    pub fn admit_read_ahead(&mut self) -> bool {
+        self.view.device.admit_read_ahead()
+    }
+
     /// Reads from an owner-confirmed retained file without opening a namespace identity.
     /// # Errors
     /// Rejects a foreign or obsolete owner or propagates tracker, inode, or storage failures.
@@ -550,6 +560,26 @@ pub struct EpochReadOperation {
     observed: ReadObservations,
     /// Provenance against which this reader last retired raw whole-block metadata.
     metadata_stamp: Option<super::CacheReadStamp>,
+}
+
+/// Accompanies the read that [`ReadTransition::SubmitLower`] returned with the transfers its
+/// pass prepared ahead. The operation resumes only with that first read's completion.
+impl TransferGroup for EpochReadOperation {
+    fn reserve_peers(&mut self, sector_bytes: u32) -> usize {
+        self.filesystem.reserve_peers(sector_bytes)
+    }
+
+    fn issue_peer(&mut self, sector_bytes: u32) -> Option<(TransferPeer, crate::StorageRequest)> {
+        self.filesystem.issue_peer(sector_bytes)
+    }
+
+    fn join_peer(&mut self, peer: TransferPeer, completion: crate::StorageCompletion) {
+        self.filesystem.join_peer(peer, completion);
+    }
+
+    fn peers_returned(&self) -> bool {
+        self.filesystem.peers_returned()
+    }
 }
 
 impl EpochReadOperation {

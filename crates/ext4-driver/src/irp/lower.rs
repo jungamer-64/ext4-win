@@ -596,12 +596,12 @@ pub(crate) unsafe trait LowerCompletionRoute<O>:
     unsafe fn publish(self, envelope: NonNull<LowerCompletionEnvelope<O, Self>>);
 }
 
-/// A reactor retains enough idle stacks for one full group of independent storage writes.
+/// A reactor retains enough idle stacks for one full group of independent storage transfers.
 /// Only the actor takes and returns them. Control requests never enter this reserve.
 #[derive(Default)]
 pub(crate) struct StorageIrps {
     /// Exclusive owners, with no transfer buffers, MDLs or cancellation registrations.
-    idle: [Cell<Option<PrivateIrp>>; ext4_core::MAX_GROUP_WRITES],
+    idle: [Cell<Option<PrivateIrp>>; ext4_core::MAX_GROUP_TRANSFERS],
 }
 
 impl StorageIrps {
@@ -1806,7 +1806,7 @@ mod tests {
     fn storage_reserve_bounds_idle_depth_matched_stacks() -> Result<(), DriverError> {
         let reserve = super::StorageIrps::default();
         let mut stacks = crate::memory::DriverVec::new();
-        for _ in 0..=ext4_core::MAX_GROUP_WRITES {
+        for _ in 0..=ext4_core::MAX_GROUP_TRANSFERS {
             stacks
                 .try_push_owned(super::PrivateIrp::acquire(3, Some(&reserve))?)
                 .map_err(|error| error.into_parts().0)?;
@@ -1814,7 +1814,7 @@ mod tests {
         while let Some(stack) = stacks.pop() {
             stack.recycle(&reserve);
         }
-        for _ in 0..ext4_core::MAX_GROUP_WRITES {
+        for _ in 0..ext4_core::MAX_GROUP_TRANSFERS {
             let stack = reserve
                 .take(3)
                 .ok_or(DriverError::InternalInvariantViolation)?;

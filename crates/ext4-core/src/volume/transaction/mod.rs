@@ -83,8 +83,8 @@ pub use durability::{
     CheckpointOperation, CheckpointPublication, CleanJournalDurability, CleanJournalRecordPhase,
     CommitDurability, CommitReadyMutation, CommitRecordPhase, DurableMutation,
     DurableRetainedMutation, HomeBlockCompletion, HomeBlockDurability, JournalPayloadDurability,
-    MAX_GROUP_WRITES, PendingCleanJournalDurability, PendingCommitDurability, PendingWrites,
-    PublishedMutation, StorageRequestSequence, StorageRequestSequenceStep, WriteGroup, WritePeer,
+    PendingCleanJournalDurability, PendingCommitDurability, PendingWrites, PublishedMutation,
+    StorageRequestSequence, StorageRequestSequenceStep,
 };
 mod images;
 use staging::{

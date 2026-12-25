@@ -506,6 +506,35 @@ impl DirectReadScratch {
         }
         Ok(self.delivered)
     }
+
+    /// Visits the windows after the one that suspended [`Self::resume`], so that their first
+    /// reads can travel with its read. Nothing reaches the caller and no progress is recorded.
+    /// The visit stops when `prepare` declines a window or at the size of one transfer group,
+    /// which also bounds the bytes that complete before the windows preceding them.
+    /// # Errors
+    /// Returns an invariant error if progress no longer describes a prefix of `total`.
+    fn look_ahead(
+        &mut self,
+        total: NonZeroUsize,
+        mut prepare: impl FnMut(DataTransferWindow, &mut [u8]) -> bool,
+    ) -> DriverResult<()> {
+        let mut windows = DataTransferWindows::after(total, self.delivered)?;
+        let _suspended = windows.next_window()?;
+        for _ in 1..ext4_core::MAX_GROUP_TRANSFERS {
+            let Some(window) = windows.next_window()? else {
+                break;
+            };
+            let storage = self
+                .bytes
+                .as_mut_slice()
+                .get_mut(..window.length())
+                .ok_or(DriverError::InternalInvariantViolation)?;
+            if !prepare(window, storage) {
+                break;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Driver-visible values prepared before a write mutation issues lower I/O.
@@ -1175,7 +1204,7 @@ fn read_regular_file_direct(
     };
 
     let total = NonZeroUsize::new(range.length()).ok_or(DriverError::InternalInvariantViolation)?;
-    let bytes_read = scratch.resume(total, |window, chunk| {
+    let resumed = scratch.resume(total, |window, chunk| {
         let offset = range.start().checked_add_len(window.offset())?;
         let transferred = backing.read_window(read, offset, chunk)?.as_usize();
         let source = chunk
@@ -1183,7 +1212,22 @@ fn read_regular_file_direct(
             .ok_or(DriverError::InternalInvariantViolation)?;
         request.copy_read_output(window.offset(), source)?;
         Ok(transferred)
-    })?;
+    });
+    if resumed == Err(DriverError::Core(ext4_core::Error::OperationSuspended)) {
+        // The rest of the request needs these windows too. Any other outcome is left for the
+        // pass that reaches the window in order.
+        scratch.look_ahead(total, |window, chunk| {
+            read.admit_read_ahead()
+                && range
+                    .start()
+                    .checked_add_len(window.offset())
+                    .is_ok_and(|offset| match backing.read_window(read, offset, chunk) {
+                        Ok(filled) => filled.as_usize() == window.length(),
+                        Err(error) => error == ext4_core::Error::OperationSuspended,
+                    })
+        })?;
+    }
+    let bytes_read = resumed?;
     if let RegularFileDataAuthority::Handle = authority {
         require_handle_read_progress(bytes_read)?;
         request.with_active(|active| {
