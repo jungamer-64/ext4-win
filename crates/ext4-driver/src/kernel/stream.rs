@@ -225,6 +225,9 @@ pub(crate) enum SizeProjection {
     /// reactor would otherwise wait for the main resource without a sealed permit excluding its
     /// owners, and such an owner may be awaiting the reactor.
     Unchanged,
+    /// This directory or symbolic link never has a Cache Manager map or a section, so no gate
+    /// covers it. New sizes commit under the header mutex alone.
+    Uncached,
 }
 
 /// Header publication currently carried by a node stream.
@@ -245,6 +248,8 @@ enum HeaderCommit {
     ResizeByReactor,
     /// New sizes commit without MainResource; the requester retaining it projects them.
     ResizeByRequester,
+    /// New sizes commit without MainResource; no Cache Manager map will ever observe them.
+    ResizeUncached,
 }
 
 impl HeaderCommit {
@@ -267,6 +272,7 @@ impl HeaderCommit {
         match projection {
             SizeProjection::Reactor => Ok(Self::ResizeByReactor),
             SizeProjection::Requester => Ok(Self::ResizeByRequester),
+            SizeProjection::Uncached => Ok(Self::ResizeUncached),
             SizeProjection::Unchanged => Err(DriverError::InternalInvariantViolation),
         }
     }
@@ -1182,9 +1188,10 @@ impl NodeStream {
     /// is therefore returned as [`StreamMetadataPublication::CacheProjectionFailed`], not `Err`.
     /// Callers may invoke this only after ext4 durability and visibility publication for `epoch`.
     /// `projection` must come from the gate that covers a size change of this stream, or be
-    /// [`SizeProjection::Unchanged`] when no gate covers it. The volume reactor serializes
-    /// publications; the native commit applies only while the header still carries the observed
-    /// publication, so a concurrent publisher cannot interleave with this selection.
+    /// [`SizeProjection::Unchanged`] when no gate covers it. A stream that can never be cached
+    /// uses [`SizeProjection::Uncached`] instead. The volume reactor serializes publications; the
+    /// native commit applies only while the header still carries the observed publication, so a
+    /// concurrent publisher cannot interleave with this selection.
     /// # Errors
     ///
     /// Returns an invariant error only when no native header commit occurred, such as a malformed
@@ -1227,6 +1234,7 @@ impl NodeStream {
             let pending = if commit.resizes() {
                 // The main-resource owner excludes every other transition of this state: this
                 // reactor, or the requester that retains the resource until its IRP completes.
+                // An uncached stream has no transition, because no commit leaves one pending.
                 self.pending_projection()?
                     .after_resize(current.sizes, sizes)
             } else {
@@ -3319,6 +3327,14 @@ mod tests {
         assert_eq!(
             HeaderCommit::select(published, 5, grown, SizeProjection::Requester),
             Ok(HeaderCommit::ResizeByRequester)
+        );
+        assert_eq!(
+            HeaderCommit::select(published, 5, grown, SizeProjection::Uncached),
+            Ok(HeaderCommit::ResizeUncached)
+        );
+        assert_eq!(
+            HeaderCommit::select(published, 5, baseline, SizeProjection::Uncached),
+            Ok(HeaderCommit::Metadata)
         );
         Ok(())
     }

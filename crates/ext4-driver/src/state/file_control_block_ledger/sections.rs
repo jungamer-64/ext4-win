@@ -793,8 +793,9 @@ impl FileControlBlockLedger {
     /// Retires freed allocations before any fallible native projection, preserving their exact
     /// pointer lifetimes. Live streams are retained through short leases while the ledger
     /// resource is released for each native Cc/MM call. Each size change is projected by the
-    /// thread its retained gate selects; an update without a gate must leave the native cache
-    /// dimensions unchanged, and the stream rejects it before its header commits otherwise.
+    /// thread its retained gate selects; a regular file without a gate must keep its native cache
+    /// dimensions, and the stream rejects it before its header commits otherwise. Directories
+    /// and symbolic links have no cache to project, so their new sizes need no gate.
     /// # Errors
     ///
     /// A lease or header failure stops the walk. A cache projection failure counts the committed
@@ -832,11 +833,14 @@ impl FileControlBlockLedger {
             let Some(lease) = lease else {
                 continue;
             };
-            let projection = prepared
-                .size_changes
-                .as_ref()
-                .and_then(|changes| changes.size_projection(update.node()))
-                .unwrap_or(SizeProjection::Unchanged);
+            let projection = match update.node() {
+                NodeId::File(_) => prepared
+                    .size_changes
+                    .as_ref()
+                    .and_then(|changes| changes.size_projection(update.node()))
+                    .unwrap_or(SizeProjection::Unchanged),
+                NodeId::Directory(_) | NodeId::Symlink(_) => SizeProjection::Uncached,
+            };
             match lease.publish(*update, epoch, projection) {
                 Ok(StreamMetadataPublication::Complete) => {
                     published_streams = published_streams.checked_add(1).unwrap_or_else(|| {

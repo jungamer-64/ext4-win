@@ -1722,6 +1722,41 @@ fn unmapped_growth_commits_with_one_reservation_and_publishes_after_durability()
     })
 }
 
+/// Directories have no section gate, so an open one must still accept the size that a new entry
+/// block commits. Its header otherwise stops the volume after a durable create.
+#[test]
+fn open_directory_publishes_the_growth_of_its_entry_blocks() -> DriverResult<()> {
+    let mut disk = Device::retained_fixture()?;
+    let mut native = wdk_sys::DEVICE_OBJECT {
+        SectorSize: 512,
+        Flags: wdk_sys::DO_DIRECT_IO,
+        ..Default::default()
+    };
+    let mounted = binding(&mut disk, &mut native)?;
+    crate::irp::reactor::with_mounted_host_actor(mounted, |actor| {
+        actor.with_access(|access| {
+            let root = NodeId::Directory(DirectoryNodeId::ROOT);
+            let opened = open_recipient(access, &mut disk, root)?;
+            let initial = opened.stream().stream_sizes()?.file_size();
+            // Each name fills about a quarter of a kibibyte of the entry block.
+            for index in 0..32 {
+                let name = std::format!("{index:0>250}");
+                create(access, &mut disk, &Ext4Name::new(name.as_bytes())?, b"")?;
+                if opened.stream().stream_sizes()?.file_size() != initial {
+                    break;
+                }
+            }
+            let published = opened.stream().stream_sizes()?.file_size();
+            assert!(published > initial);
+            let committed = read(access, &mut disk, |pass, _actor| {
+                Ok(pass.load_node_metadata(root)?.size().bytes())
+            })?;
+            assert_eq!(u64::try_from(published), Ok(committed));
+            Ok(())
+        })
+    })
+}
+
 /// A completed link can satisfy a fresh query without any disk metadata.
 /// Moving it to another directory must revoke both the spelling and parent.
 #[test]
