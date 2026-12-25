@@ -1924,7 +1924,8 @@ impl StreamContext {
                     // SAFETY: This stream and its exclusively owned MainResource retain the native
                     // section-object set through the SEH-protected flush.
                     ext4win_cc_flush(self.header.as_ptr())
-                })
+                })?;
+                self.drain_paging()
             })();
             self.trace
                 .record_result(OperationalPath::CacheFlush, &result);
@@ -2303,32 +2304,60 @@ impl StreamContext {
         Ok(allowed != 0)
     }
 
+    /// Waits for the lazy and modified-page writers that already claimed pages of this stream.
+    ///
+    /// A Cc flush skips pages that such a writer has claimed, and the writer holds
+    /// PagingIoResource until its write completes. The caller holds MainResource exclusively,
+    /// which precedes PagingIoResource and keeps new cached writes out.
+    /// # Errors
+    /// Returns an invariant violation if the paging resource cannot be acquired.
+    #[cfg(not(test))]
+    #[expect(
+        unsafe_code,
+        reason = "the retained paging resource is acquired in the passive scope that owns MainResource"
+    )]
+    fn drain_paging(&self) -> DriverResult<()> {
+        let paging = unsafe {
+            // SAFETY: MainResource precedes paging, and this stream retains the resource storage.
+            self.paging_resource()?.acquire_exclusive()
+        }
+        .map_err(|_| DriverError::InternalInvariantViolation)?;
+        drop(paging);
+        Ok(())
+    }
+
     /// Flushes and invalidates resident data/cache sections under exclusive MainResource.
     ///
     /// Cc reports a page it could not invalidate with the informational
-    /// `STATUS_CACHE_PAGE_LOCKED`, which is a failed invalidation, not coherent success; the caller
-    /// selects the operation-specific conflict for it.
+    /// `STATUS_CACHE_PAGE_LOCKED`, which is a failed invalidation, not coherent success. A
+    /// background writer holds its pages only until its write completes, so the purge runs again
+    /// after those writers drain. The caller selects the operation-specific conflict for a page
+    /// that is still locked then.
     /// # Errors
-    /// Returns `conflict` for a locked page or the exact native failure status.
+    /// Returns `conflict` for a page locked by another holder or the exact native failure status.
     #[cfg(not(test))]
     #[expect(
         unsafe_code,
         reason = "section purging calls the Cache Manager on native section pointers through the SEH-protected boundary"
     )]
     fn purge_sections(&self, conflict: DriverError) -> DriverResult<()> {
-        if self.section_residency() & 3 == 0 {
-            return Ok(());
+        if self.section_residency() & 3 != 0 {
+            let purge = || unsafe {
+                // SAFETY: The caller retains MainResource; preparation or ordinary exclusion permits
+                // paging reentry through this SEH call.
+                ext4win_cc_purge_sections(self.header.as_ptr())
+            };
+            let mut status = purge();
+            if status == wdk_sys::STATUS_CACHE_PAGE_LOCKED {
+                self.drain_paging()?;
+                status = purge();
+            }
+            if status == wdk_sys::STATUS_CACHE_PAGE_LOCKED {
+                return Err(conflict);
+            }
+            cache_status(status)?;
         }
-        let status = unsafe {
-            // SAFETY: The caller retains MainResource; preparation or ordinary exclusion permits
-            // paging reentry through this SEH call.
-            ext4win_cc_purge_sections(self.header.as_ptr())
-        };
-        if status == wdk_sys::STATUS_CACHE_PAGE_LOCKED {
-            Err(conflict)
-        } else {
-            cache_status(status)
-        }
+        Ok(())
     }
 
     /// Releases this FILE_OBJECT's private cache map without destroying shared stream sections.
