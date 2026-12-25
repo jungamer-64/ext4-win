@@ -6,7 +6,7 @@ use std::{
     io::{self, Read, Seek, SeekFrom, Write},
     path::Path,
     process::{Command, ExitCode},
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::Instant,
 };
 
 /// Executes one explicit fixture operation and reports its terminal outcome.
@@ -36,10 +36,10 @@ fn execute(arguments: Vec<String>) -> io::Result<()> {
         [command, program, arguments @ ..] if command == "timed-command" => {
             timed_command(program, arguments)
         }
-        [command, image] if command == "live-random-files" => random_files(Path::new(image)),
+        [command, root] if command == "live-random-files" => random_files(Path::new(root)),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "ext4-fixture <populate-mounted ROOT COUNT NAME_BYTES|encryption-namespace IMAGE PATH...|live-directory MOUNT_ROOT|live-random-files IMAGE|timed-command PROGRAM ARGUMENT...>",
+            "ext4-fixture <populate-mounted ROOT COUNT NAME_BYTES|encryption-namespace IMAGE PATH...|live-directory MOUNT_ROOT|live-random-files MOUNT_ROOT|timed-command PROGRAM ARGUMENT...>",
         )),
     }
 }
@@ -59,121 +59,61 @@ fn timed_command(program: &str, arguments: &[String]) -> io::Result<()> {
     Ok(())
 }
 
-/// Creates distinct inodes and sparse multi-leaf extent trees using the independent disk oracle.
+/// Creates distinct inodes and sparse multi-leaf extent trees through the mounted filesystem.
 /// # Errors
-/// Returns host file, debugfs, filesystem-check or temporary-file cleanup failures.
-fn random_files(image: &Path) -> io::Result<()> {
-    let instant = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(io::Error::other)?
-        .as_nanos();
-    let directory =
-        env::temp_dir().join(format!("ext4win-random-{}-{instant}", std::process::id()));
-    fs::create_dir(&directory)?;
-    let result = (|| {
-        let regular = directory.join("regular");
-        let single = directory.join("single");
-        let fragmented = directory.join("fragmented");
-        let requests = directory.join("requests");
-        let payload: Vec<_> = (0_usize..4096)
-            .map(|position| u8::try_from(position % 251).map_err(io::Error::other))
-            .collect::<io::Result<_>>()?;
-        let mut file = File::create(&regular)?;
-        for _ in 0..16 {
-            file.write_all(&payload)?;
+/// Returns creation, write or ownership failures. The caller discards the image after partial
+/// population.
+fn random_files(root: &Path) -> io::Result<()> {
+    let root = root.join("live-ci").join("random-io");
+    let payload: Vec<_> = (0_usize..4096)
+        .map(|position| u8::try_from(position % 251).map_err(io::Error::other))
+        .collect::<io::Result<_>>()?;
+    fs::create_dir(&root)?;
+    for (name, count, blocks, stride) in [
+        ("files", 8192, 16, 4096),
+        ("single", 1, 512, 4096),
+        // The hole after every block keeps each one in its own extent, and 512 extents exceed
+        // one extent-tree leaf.
+        ("fragmented", 64, 512, 8192),
+    ] {
+        let directory = root.join(name);
+        fs::create_dir(&directory)?;
+        for index in 0..count {
+            let file = File::create_new(directory.join(format!("file-{index:05}")))?;
+            write_blocks(file, &payload, blocks, stride)?;
         }
-        file.sync_all()?;
-        let mut file = File::create(&single)?;
-        for _ in 0..512 {
-            file.write_all(&payload)?;
-        }
-        file.sync_all()?;
-        let mut file = File::create(&fragmented)?;
-        for block in 0_u64..512 {
-            file.seek(SeekFrom::Start(
-                block
-                    .checked_mul(8192)
-                    .ok_or_else(|| io::Error::other("fixture offset overflow"))?,
-            ))?;
-            file.write_all(&payload)?;
-        }
-        file.set_len(4_194_304)?;
-        file.sync_all()?;
-        let mut writer = io::BufWriter::new(File::create(&requests)?);
-        writeln!(writer, "mkdir /live-ci/random-io")?;
-        writeln!(writer, "set_inode_field /live-ci/random-io mode 040755")?;
-        writeln!(writer, "set_inode_field /live-ci/random-io uid 1000")?;
-        writeln!(writer, "set_inode_field /live-ci/random-io gid 100")?;
-        for (name, count, source) in [
-            ("files", 8192, &regular),
-            ("single", 1, &single),
-            ("fragmented", 64, &fragmented),
-        ] {
-            writeln!(writer, "mkdir /live-ci/random-io/{name}")?;
-            writeln!(
-                writer,
-                "set_inode_field /live-ci/random-io/{name} mode 040755"
-            )?;
-            writeln!(writer, "set_inode_field /live-ci/random-io/{name} uid 1000")?;
-            writeln!(writer, "set_inode_field /live-ci/random-io/{name} gid 100")?;
-            let source = source
-                .to_str()
-                .ok_or_else(|| io::Error::other("non-UTF-8 fixture path"))?;
-            if source.contains(['"', '\n', '\r']) {
-                return Err(io::Error::other("unsafe debugfs source path"));
-            }
-            for index in 0..count {
-                writeln!(
-                    writer,
-                    "write \"{source}\" /live-ci/random-io/{name}/file-{index:05}"
-                )?;
-                writeln!(
-                    writer,
-                    "set_inode_field /live-ci/random-io/{name}/file-{index:05} mode 0100644"
-                )?;
-                writeln!(
-                    writer,
-                    "set_inode_field /live-ci/random-io/{name}/file-{index:05} uid 1000"
-                )?;
-                writeln!(
-                    writer,
-                    "set_inode_field /live-ci/random-io/{name}/file-{index:05} gid 100"
-                )?;
-            }
-        }
-        writer.flush()?;
-        drop(writer);
-        let output = Command::new("debugfs")
-            .args(["-w", "-f"])
-            .arg(&requests)
-            .arg(image)
-            .output()?;
-        if !output.status.success()
-            || String::from_utf8_lossy(&output.stderr)
-                .lines()
-                .any(|line| !line.is_empty() && !line.starts_with("debugfs "))
-        {
-            return Err(io::Error::other(
-                String::from_utf8_lossy(&output.stderr).into_owned(),
-            ));
-        }
-        let status = Command::new("e2fsck").arg("-fyD").arg(image).status()?;
-        if !matches!(status.code(), Some(0 | 1)) {
-            return Err(io::Error::other(format!(
-                "random fixture check failed: {status}"
-            )));
-        }
-        Ok(())
-    })();
-    let cleanup = fs::remove_dir_all(&directory);
-    match (result, cleanup) {
-        (Ok(()), Ok(())) => Ok(()),
-        (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
-        (Err(operation), Err(cleanup)) => Err(io::Error::other(format!(
-            "fixture: {operation}; cleanup: {cleanup}"
-        ))),
     }
+    // The Windows requester maps to this identity, whatever umask the caller runs under.
+    // Flushing here keeps the writeback of the whole dataset out of the later unmount.
+    for (program, options) in [
+        ("chown", ["-R", "1000:100"].as_slice()),
+        ("chmod", ["-R", "u=rwX,go=rX"].as_slice()),
+        ("sync", ["-f"].as_slice()),
+    ] {
+        let status = Command::new(program).args(options).arg(&root).status()?;
+        if !status.success() {
+            return Err(io::Error::other(format!("{program} failed: {status}")));
+        }
+    }
+    Ok(())
 }
+
+/// Writes the payload once per stride and ends the file after the last stride.
+/// # Errors
+/// Returns offset overflow, seek, write or size failures.
+fn write_blocks(mut file: File, payload: &[u8], blocks: u64, stride: u64) -> io::Result<()> {
+    let offset = |block: u64| {
+        block
+            .checked_mul(stride)
+            .ok_or_else(|| io::Error::other("fixture offset overflow"))
+    };
+    for block in 0..blocks {
+        file.seek(SeekFrom::Start(offset(block)?))?;
+        file.write_all(payload)?;
+    }
+    file.set_len(offset(blocks)?)
+}
+
 /// Creates a mounted directory through Linux native hard-link operations, preserving kernel HTree construction.
 /// Width is a minimum byte length; zero keeps generated names without padding.
 /// # Errors
@@ -288,6 +228,21 @@ fn live_directory(root: &Path) -> io::Result<()> {
 )]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    /// Random transfers address blocks by stride, so each one starts a stride and the rest is
+    /// a hole up to the declared end.
+    #[test]
+    fn strided_blocks_leave_zero_filled_holes() -> io::Result<()> {
+        let path = env::temp_dir().join(format!("ext4win-stride-{}", std::process::id()));
+        let content = File::create(&path)
+            .and_then(|file| write_blocks(file, b"abcd", 2, 8))
+            .and_then(|()| fs::read(&path));
+        fs::remove_file(&path)?;
+        assert_eq!(content?, b"abcd\0\0\0\0abcd\0\0\0\0");
+        Ok(())
+    }
+
     /// Mounted profiles preserve native generated names and independently requested padding.
     #[test]
     fn mounted_name_profiles() -> io::Result<()> {

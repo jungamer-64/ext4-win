@@ -931,10 +931,10 @@ chown 1000:100 shared/own"#,
             mount,
         ])?;
     }
-    wsl_words(&["--exec", "umount", mount])?;
     if matches!(workload, LiveWorkload::FileIo(_)) {
-        wsl_words(&["--exec", helper, "live-random-files", target])?;
+        wsl_words(&["--exec", helper, "live-random-files", mount])?;
     }
+    wsl_words(&["--exec", "umount", mount])?;
     wsl_words(&["--exec", "e2fsck", "-fn", target])?;
     let report = wsl_words(&["--exec", "debugfs", "-R", "stats -h", target])?;
     require_clean_superblock(&report)?;
