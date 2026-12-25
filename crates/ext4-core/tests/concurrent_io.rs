@@ -38,6 +38,8 @@ mod fast_commit;
 mod fixture;
 #[path = "concurrent_io/format_validation.rs"]
 mod format_validation;
+#[path = "concurrent_io/group_commit.rs"]
+mod group_commit;
 #[path = "concurrent_io/inline_data.rs"]
 mod inline_data;
 #[path = "concurrent_io/journal.rs"]

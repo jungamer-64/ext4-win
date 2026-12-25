@@ -1,0 +1,624 @@
+//! Transactions shared by many accepted mutations, and what a crash leaves of them.
+
+use super::journal::{JOURNAL_SUPER, be32, put};
+use super::*;
+
+/// Bytes of one fixture block.
+const BLOCK: usize = 4096;
+
+/// Moves the log of the fixture into inode 8, using independently encoded fields.
+/// # Errors
+/// Returns a malformed fixture field, a fragmented log allocation or a failed mount.
+fn internal_journal() -> Result<Fixture> {
+    let mut fixture = Fixture::new()?;
+    let blocks = be32(&fixture.disk.journal, JOURNAL_SUPER + 0x10)?;
+    let bytes = usize::try_from(blocks)
+        .ok()
+        .and_then(|blocks| blocks.checked_mul(BLOCK))
+        .ok_or(Error::DeviceRange)?;
+    let owner = fixture.mutate(|pass| {
+        let root = pass.directory(DirectoryNodeId::ROOT)?;
+        let file = pass.create_file(root, &Ext4Name::new(b"log-space")?, file_metadata()?)?;
+        pass.write_file_range(file, FileOffset::ZERO, &vec![0; bytes])?;
+        Ok(file.id())
+    })?;
+    let source = fixture_inode_offset(&fixture.disk, NodeId::File(owner))?;
+    let table = usize::try_from(fixture_u32(&fixture.disk.filesystem, 4104)?)
+        .map_err(|_| Error::DeviceRange)?;
+    let target = table
+        .checked_mul(BLOCK)
+        .and_then(|start| start.checked_add(7 * 256))
+        .ok_or(Error::DeviceRange)?;
+    let field = |base: usize, offset: usize| base.checked_add(offset).ok_or(Error::DeviceRange);
+    let filesystem = &mut fixture.disk.filesystem;
+    // Mode, size, links, sectors and extent root move; the former owner keeps an empty root.
+    for (offset, length) in [(0, 2), (4, 4), (26, 2), (28, 4), (40, 60)] {
+        let start = field(source, offset)?;
+        let copied = filesystem
+            .get(start..field(start, length)?)
+            .ok_or(Error::DeviceRange)?
+            .to_vec();
+        put(filesystem, field(target, offset)?, &copied)?;
+    }
+    for (offset, value) in [
+        (4, [0; 4]),
+        (28, [0; 4]),
+        (40, [0x0a, 0xf3, 0, 0]),
+        (44, [4, 0, 0, 0]),
+    ] {
+        put(filesystem, field(source, offset)?, &value)?;
+    }
+    // The root must be a leaf with one extent, so that logical block zero is its first block.
+    assert_eq!(fixture_u32(filesystem, field(target, 40)?)?, 0x0001_f30a);
+    let start = usize::try_from(fixture_u32(filesystem, field(target, 60)?)?)
+        .ok()
+        .and_then(|block| block.checked_mul(BLOCK))
+        .ok_or(Error::DeviceRange)?;
+    let mut superblock = fixture
+        .disk
+        .journal
+        .get(JOURNAL_SUPER..JOURNAL_SUPER + 1024)
+        .ok_or(Error::DeviceRange)?
+        .to_vec();
+    // The log now starts right after its own superblock.
+    put(&mut superblock, 0x14, &1_u32.to_be_bytes())?;
+    put(&mut superblock, 0xfc, &[0; 4])?;
+    let checksum = fixture_crc32c(u32::MAX, &superblock);
+    put(&mut superblock, 0xfc, &checksum.to_be_bytes())?;
+    put(filesystem, start, &superblock)?;
+    put(filesystem, 1024 + 0xd0, &[0; 16])?;
+    put(filesystem, 1024 + 0xe0, &8_u32.to_le_bytes())?;
+    put(filesystem, 1024 + 0xe4, &[0; 4])?;
+    // The checksum covers its upper half only if the extra inode fields exist.
+    put(filesystem, field(target, 128)?, &32_u16.to_le_bytes())?;
+    seal_superblock(filesystem)?;
+    fixture.disk.encode_inode_number(8, 0x0008_0000, None)?;
+    fixture
+        .disk
+        .encode_inode(NodeId::File(owner), 0x0008_0000, None)?;
+    fixture.disk.journal = Vec::new();
+    fixture.remount()?;
+    Ok(fixture)
+}
+
+/// Refreshes the checksum over the primary superblock.
+/// # Errors
+/// Returns a truncated image.
+fn seal_superblock(filesystem: &mut [u8]) -> Result<()> {
+    let checksum = fixture_crc32c(
+        u32::MAX,
+        filesystem.get(1024..2044).ok_or(Error::DeviceRange)?,
+    );
+    put(filesystem, 2044, &checksum.to_le_bytes())
+}
+
+/// Owner and mode of every file that these tests create.
+/// # Errors
+/// Returns an invalid mode.
+fn file_metadata() -> Result<NewFileMetadata> {
+    Ok(NewFileMetadata::new(
+        namespace_owner(),
+        Ext4Permissions::new(0o644)?,
+    ))
+}
+
+/// Creates one file with ordered data in the running transaction.
+/// # Errors
+/// Returns acceptance failure.
+fn create(fixture: &mut Fixture, name: &[u8], data: &[u8]) -> Result<FileNodeId> {
+    fixture.edit(|pass| {
+        let root = pass.directory(DirectoryNodeId::ROOT)?;
+        let file = pass.create_file(root, &Ext4Name::new(name)?, file_metadata()?)?;
+        pass.write_file_range(file, FileOffset::ZERO, data)?;
+        Ok(file.id())
+    })
+}
+
+/// Removes one file in the running transaction.
+/// # Errors
+/// Returns acceptance failure.
+fn unlink(fixture: &mut Fixture, name: &[u8]) -> Result<()> {
+    fixture.edit(|pass| {
+        let root = pass.directory(DirectoryNodeId::ROOT)?;
+        pass.unlink_file(root, &Ext4Name::new(name)?)
+    })
+}
+
+/// Drives one journal step, giving `crash` the media that a power loss at each transfer can
+/// leave: every completed transfer, or only the flushed ones and the transfer just submitted.
+struct CrashObserver<'a> {
+    /// Media with every completed transfer.
+    disk: &'a mut Disk,
+    /// Media at the last flush of each device.
+    stable: Disk,
+}
+
+/// Copies the media without its counters.
+fn copy_media(disk: &Disk) -> Disk {
+    let mut copy = Disk::fixture();
+    copy.filesystem.clone_from(&disk.filesystem);
+    copy.journal.clone_from(&disk.journal);
+    copy
+}
+
+impl CrashObserver<'_> {
+    /// Completes one transfer after showing the media of a crash during it.
+    /// # Errors
+    /// Returns a failed observation or transfer.
+    fn complete(
+        &mut self,
+        request: StorageRequest,
+        crash: &mut dyn FnMut(Disk) -> Result<()>,
+    ) -> Result<StorageCompletion> {
+        crash(copy_media(self.disk))?;
+        match &request {
+            StorageRequest::Write {
+                target,
+                offset,
+                buffer,
+            } => {
+                let mut alone = copy_media(&self.stable);
+                let image = match target {
+                    StorageTarget::Filesystem => &mut alone.filesystem,
+                    StorageTarget::ExternalJournal => &mut alone.journal,
+                };
+                let start = usize::try_from(offset.get()).map_err(|_| Error::DeviceRange)?;
+                put(image, start, buffer)?;
+                crash(alone)?;
+            }
+            StorageRequest::Flush {
+                target: StorageTarget::Filesystem,
+            } => self.stable.filesystem.clone_from(&self.disk.filesystem),
+            StorageRequest::Flush {
+                target: StorageTarget::ExternalJournal,
+            } => self.stable.journal.clone_from(&self.disk.journal),
+            StorageRequest::Read { .. } => return Err(Error::DeviceIo),
+        }
+        self.disk.complete(request)
+    }
+
+    /// Runs a batch of transfers to its next protocol state.
+    /// # Errors
+    /// Returns a failed observation or transfer.
+    fn sequence<N>(
+        &mut self,
+        mut sequence: StorageRequestSequence<N>,
+        crash: &mut dyn FnMut(Disk) -> Result<()>,
+    ) -> Result<N> {
+        loop {
+            match sequence.advance() {
+                StorageRequestSequenceStep::Submit { request, suspended } => {
+                    sequence = suspended.complete(self.complete(request, crash)?)?;
+                }
+                StorageRequestSequenceStep::Finished(next) => return Ok(next),
+            }
+        }
+    }
+
+    /// Runs a single transfer to its next protocol state.
+    /// # Errors
+    /// Returns a failed observation or transfer.
+    fn transfer<N>(
+        &mut self,
+        (request, pending): (StorageRequest, PendingStorageTransfer<N>),
+        crash: &mut dyn FnMut(Disk) -> Result<()>,
+    ) -> Result<N> {
+        pending.complete(self.complete(request, crash)?)
+    }
+}
+
+/// Performs every journal step of a goal and shows each crash during it. Returns the media that
+/// a crash after the last flush leaves.
+/// # Errors
+/// Returns a failed observation, transfer or publication.
+fn reach_observing(
+    fixture: &mut Fixture,
+    goal: JournalGoal,
+    stable: Disk,
+    crash: &mut dyn FnMut(Disk) -> Result<()>,
+) -> Result<Disk> {
+    let mut observer = CrashObserver {
+        disk: &mut fixture.disk,
+        stable,
+    };
+    loop {
+        match fixture.coordinator.advance_journal(goal, &fixture.epoch)? {
+            JournalWork::Reached => return Ok(observer.stable),
+            JournalWork::Busy => return Err(Error::ClusterReferenceConflict),
+            JournalWork::Commit(transaction) => {
+                let payload = observer.sequence(transaction, crash)?;
+                let record = observer.transfer(payload.submit(), crash)?;
+                let durability = observer.transfer(record.submit(), crash)?;
+                let (flush, pending) = durability.submit();
+                pending
+                    .complete(observer.complete(flush, crash)?)?
+                    .publish(&mut fixture.coordinator)?;
+            }
+            JournalWork::Checkpoint(checkpoint) => {
+                let home = observer.sequence(checkpoint, crash)?;
+                let publication = match observer.transfer(home.submit(), crash)? {
+                    HomeBlockCompletion::Checkpointed(publication) => publication,
+                    HomeBlockCompletion::Retire(record) => {
+                        let durability = observer.transfer(record.submit(), crash)?;
+                        let (flush, pending) = durability.submit();
+                        pending.complete(observer.complete(flush, crash)?)?
+                    }
+                };
+                fixture.epoch = publication
+                    .publish(&mut fixture.coordinator, &fixture.epoch)
+                    .map_err(|(error, _publication)| error)?;
+                fixture.cache.publish(&fixture.epoch);
+            }
+        }
+    }
+}
+
+/// Contents of the numbered test files; `None` is an absent name.
+type Contents = [Option<u8>; 5];
+
+/// Slot edits of one transaction, and whether a checkpoint follows it.
+type Batch = (&'static [(u8, Option<u8>)], bool);
+
+/// Name of one numbered test file.
+const fn slot_name(slot: u8) -> [u8; 5] {
+    [b's', b'l', b'o', b't', b'0'.wrapping_add(slot)]
+}
+
+/// Mounts crashed media and reads every numbered file, each of which must be uniform.
+/// # Errors
+/// Returns mount or read failure.
+fn recovered(disk: Disk, origin: &Fixture) -> Result<Contents> {
+    let mut disk = disk;
+    let (profile, epoch, coordinator, _mmp) = disk.mount(MountAccess::ReadWrite)?.into_parts();
+    let mut fixture = Fixture {
+        cache: MetadataCache::try_new(&epoch)?,
+        disk,
+        profile,
+        epoch,
+        coordinator,
+        crypto: Box::try_new(PlainCrypto).map_err(|_| Error::OutOfMemory)?,
+        a: origin.a,
+        b: origin.b,
+    };
+    let mut contents = Contents::default();
+    for (slot, content) in (0..).zip(&mut contents) {
+        let name = Ext4Name::new(&slot_name(slot))?;
+        let ChildLookup::Found(child) =
+            fixture.read(|pass| pass.lookup_child(DirectoryNodeId::ROOT, &name))?
+        else {
+            continue;
+        };
+        let NodeId::File(file) = *child.node() else {
+            return Err(Error::WrongInodeKind);
+        };
+        let mut data = vec![0; BLOCK];
+        assert_eq!(
+            fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut data))?,
+            ReadBytes::from_usize(BLOCK)
+        );
+        let first = data.first().copied();
+        assert!(data.iter().all(|byte| Some(*byte) == first));
+        *content = first;
+    }
+    Ok(contents)
+}
+
+#[test]
+fn a_crash_recovers_whole_transactions_and_nothing_after_the_flushed_one() -> Result<()> {
+    for internal in [false, true] {
+        let mut fixture = if internal {
+            internal_journal()?
+        } else {
+            Fixture::new()?
+        };
+        let reader = Fixture::new()?;
+        let mut stable = copy_media(&fixture.disk);
+        let mut durable = Contents::default();
+        // `None` removes a slot. Later batches reuse names, inodes and blocks of earlier ones.
+        let batches: [Batch; 4] = [
+            (&[(0, Some(1)), (1, Some(2)), (2, Some(3))], false),
+            (&[(1, None), (3, Some(4)), (1, Some(5))], true),
+            (&[(0, None), (2, None), (4, Some(6)), (4, None)], false),
+            (&[(0, Some(7)), (2, Some(8)), (4, Some(9))], true),
+        ];
+        for (edits, checkpoint) in batches {
+            let mut next = durable;
+            for &(slot, content) in edits {
+                match content {
+                    Some(value) => {
+                        create(&mut fixture, &slot_name(slot), &[value; BLOCK])?;
+                    }
+                    None => unlink(&mut fixture, &slot_name(slot))?,
+                }
+                *next
+                    .get_mut(usize::from(slot))
+                    .ok_or(Error::ArithmeticOverflow)? = content;
+                // Acceptance alone reaches no journal block.
+                assert_eq!(recovered(copy_media(&fixture.disk), &reader)?, durable);
+            }
+            let mut crashes = 0_usize;
+            let goal = JournalGoal::Committed(fixture.epoch.sequence());
+            stable = reach_observing(&mut fixture, goal, stable, &mut |disk| {
+                let found = recovered(disk, &reader)?;
+                assert!(found == durable || found == next, "{found:?}");
+                crashes = crashes.saturating_add(1);
+                Ok(())
+            })?;
+            assert!(crashes > 4);
+            durable = next;
+            assert_eq!(recovered(copy_media(&stable), &reader)?, durable);
+            if checkpoint {
+                let goal = JournalGoal::Checkpointed(fixture.epoch.sequence());
+                stable = reach_observing(&mut fixture, goal, stable, &mut |disk| {
+                    assert_eq!(recovered(disk, &reader)?, durable);
+                    Ok(())
+                })?;
+                assert!(fixture.coordinator.publication_is_idle());
+                assert_eq!(recovered(copy_media(&stable), &reader)?, durable);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn many_small_changes_share_one_set_of_journal_flushes() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let effects = fixture.disk.storage_effects;
+    for index in 0..100_u32 {
+        fixture.edit(|pass| {
+            let root = pass.directory(DirectoryNodeId::ROOT)?;
+            let name = Ext4Name::new(&index.to_le_bytes().map(|byte| byte | 0x80))?;
+            pass.create_file(root, &name, file_metadata()?).map(drop)
+        })?;
+    }
+    assert_eq!(fixture.disk.storage_effects, effects);
+    fixture.commit()?;
+    let commit = fixture
+        .disk
+        .storage_effects
+        .checked_sub(effects)
+        .ok_or(Error::ArithmeticOverflow)?;
+    // Data fence, log writes, log fence, commit record and its flush.
+    assert!(commit <= 8, "{commit}");
+    let entries = fixture.epoch.sequence();
+    fixture.remount()?;
+    assert!(entries > fixture.epoch.sequence());
+    for index in 0..100_u32 {
+        let name = Ext4Name::new(&index.to_le_bytes().map(|byte| byte | 0x80))?;
+        assert!(matches!(
+            fixture.read(|pass| pass.lookup_child(DirectoryNodeId::ROOT, &name))?,
+            ChildLookup::Found(_)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn freed_space_is_reused_only_after_replay_can_no_longer_restore_its_old_image() -> Result<()> {
+    for internal in [false, true] {
+        let mut fixture = if internal {
+            internal_journal()?
+        } else {
+            Fixture::new()?
+        };
+        // Data journaling logs an image of the only block that will become free.
+        let victim = fixture.a;
+        fixture
+            .disk
+            .encode_inode(NodeId::File(victim), 0x0008_4000, None)?;
+        // Without reserved blocks the filler below can take every free block.
+        put(&mut fixture.disk.filesystem, 1024 + 8, &[0; 4])?;
+        seal_superblock(&mut fixture.disk.filesystem)?;
+        fixture.remount()?;
+        for index in 0..32 {
+            let free = usize::try_from(fixture.epoch.geometry().free_cluster_count().as_u64())
+                .map_err(|_| Error::DeviceRange)?;
+            let mut blocks = free;
+            while blocks != 0 {
+                let data = vec![0x11; blocks.checked_mul(BLOCK).ok_or(Error::DeviceRange)?];
+                match create(&mut fixture, &[b'f', index | 0x80], &data) {
+                    Err(Error::NoSpace) => blocks /= 2,
+                    result => {
+                        result?;
+                        break;
+                    }
+                }
+            }
+        }
+        fixture.checkpoint()?;
+        assert_eq!(fixture.epoch.geometry().free_cluster_count().as_u64(), 0);
+
+        fixture.edit(|pass| {
+            let file = pass.file(victim)?;
+            pass.write_file_range(file, FileOffset::ZERO, &[0x22; BLOCK])
+        })?;
+        fixture.commit()?;
+        unlink(&mut fixture, b"concurrent-a")?;
+        assert_eq!(fixture.epoch.geometry().free_cluster_count().as_u64(), 1);
+        for committed in [false, true] {
+            if committed {
+                fixture.commit()?;
+            }
+            assert!(fixture.epoch.has_pending_releases());
+            assert_eq!(
+                create(&mut fixture, b"successor", &[0x33; BLOCK]),
+                Err(Error::NoSpace)
+            );
+        }
+        fixture.checkpoint()?;
+        assert!(!fixture.epoch.has_pending_releases());
+        let successor = create(&mut fixture, b"successor", &[0x33; BLOCK])?;
+        fixture.commit()?;
+        fixture.remount()?;
+        let mut data = vec![0; BLOCK];
+        fixture.read(|pass| pass.read_file(successor, FileOffset::ZERO, &mut data))?;
+        assert!(data.iter().all(|byte| *byte == 0x33));
+    }
+    Ok(())
+}
+
+#[test]
+fn journal_goals_finish_while_changes_keep_arriving() -> Result<()> {
+    for mut fixture in [Fixture::new()?, internal_journal()?] {
+        let mut next = 0_u8;
+        let mut arrive = |fixture: &mut Fixture| {
+            next = next.wrapping_add(1);
+            create(fixture, &[b'n', next | 0x80], &[next; BLOCK]).map(drop)
+        };
+        arrive(&mut fixture)?;
+        for checkpoint in [false, true, true] {
+            let target = fixture.epoch.sequence();
+            let goal = if checkpoint {
+                JournalGoal::Checkpointed(target)
+            } else {
+                JournalGoal::Committed(target)
+            };
+            let mut steps = 0_usize;
+            loop {
+                let work = fixture.coordinator.advance_journal(goal, &fixture.epoch)?;
+                arrive(&mut fixture)?;
+                match work {
+                    JournalWork::Reached => break,
+                    JournalWork::Busy => return Err(Error::ClusterReferenceConflict),
+                    JournalWork::Commit(transaction) => fixture
+                        .disk
+                        .log(transaction)?
+                        .publish(&mut fixture.coordinator)?,
+                    JournalWork::Checkpoint(checkpoint) => {
+                        let publication = fixture.disk.write_homes(checkpoint)?;
+                        fixture.epoch = publication
+                            .publish(&mut fixture.coordinator, &fixture.epoch)
+                            .map_err(|(error, _publication)| error)?;
+                        fixture.cache.publish(&fixture.epoch);
+                    }
+                }
+                steps = steps.saturating_add(1);
+            }
+            // An external log holds one transaction, so its commit can first need a checkpoint.
+            assert!(steps <= 3, "{steps}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_cold_mutation_finishes_while_unrelated_changes_are_accepted() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let root = DirectoryNodeId::ROOT;
+    let (nested, busy) = fixture.mutate(|pass| {
+        let parent = pass.directory(root)?;
+        let metadata = NewDirectoryMetadata::new(namespace_owner(), Ext4Permissions::new(0o755)?);
+        let nested = pass.create_directory(parent, &Ext4Name::new(b"nested")?, metadata)?;
+        let busy = pass.create_file(parent, &Ext4Name::new(b"busy")?, file_metadata()?)?;
+        Ok((nested.id(), busy.id()))
+    })?;
+    fixture.remount()?;
+    let ticket = fixture.coordinator.admit_mutation()?;
+    let mut operation = MutationResolveOperation::new(&fixture.profile);
+    let mut event = StorageEvent::Admitted;
+    let mut reads = 0_usize;
+    let resolved = loop {
+        let mut ready = operation.accept(event)?;
+        let result = (|| {
+            let mut pass = ready.begin_pass(
+                fixture
+                    .coordinator
+                    .mutation_context(fixture.cache.access(&fixture.epoch))?,
+                Ext4Timestamp::from_seconds(2),
+                fixture.crypto.as_mut(),
+            )?;
+            let parent = pass.directory(nested)?;
+            pass.create_file(parent, &Ext4Name::new(b"child")?, file_metadata()?)?;
+            pass.resolve(ticket, &fixture.coordinator)
+        })();
+        match ready.finish(result) {
+            MutationResolveTransition::SubmitLower { request, suspended } => {
+                let completion = fixture.disk.complete(request)?;
+                // Another mutation publishes an epoch during every read.
+                fixture.edit(|pass| {
+                    let file = pass.file(busy)?;
+                    pass.write_file_range(file, FileOffset::ZERO, b"changed")
+                })?;
+                operation = suspended;
+                event = StorageEvent::StorageCompleted(completion);
+                reads = reads.saturating_add(1);
+                assert!(reads < 32);
+            }
+            MutationResolveTransition::Complete(result) => break result?,
+        }
+    };
+    assert!(reads > 1);
+    let MutationResolution::Changed(resolved) = resolved else {
+        return Err(Error::DeviceIo);
+    };
+    let reserved = fixture.reserve(resolved)?;
+    fixture.apply(reserved)?;
+    fixture.remount()?;
+    let name = Ext4Name::new(b"child")?;
+    assert!(matches!(
+        fixture.read(|pass| pass.lookup_child(nested, &name))?,
+        ChildLookup::Found(_)
+    ));
+    Ok(())
+}
+
+#[test]
+fn a_full_transaction_keeps_the_written_mutation_for_the_next_one() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let file = fixture.a;
+    // Journaled data makes the image count follow the write size.
+    fixture
+        .disk
+        .encode_inode(NodeId::File(file), 0x0008_4000, None)?;
+    fixture.remount()?;
+    let mut offset = FileOffset::ZERO;
+    let full = loop {
+        let ticket = fixture.coordinator.admit_mutation()?;
+        let (resolved, ()) = fixture.disk.resolve_change(
+            &fixture.profile,
+            &fixture.epoch,
+            &fixture.coordinator,
+            ticket,
+            &mut PlainCrypto,
+            |pass| {
+                let file = pass.file(file)?;
+                pass.write_file_range(file, offset, &vec![0x44; 32 * BLOCK])
+            },
+        )?;
+        offset = FileOffset::from_bytes(
+            offset
+                .bytes()
+                .checked_add(32 * 4096)
+                .ok_or(Error::ArithmeticOverflow)?,
+        );
+        let reserved = fixture.reserve(resolved)?;
+        let (writes, lease) = fixture.prepare_writes(reserved, None)?;
+        let written = fixture.disk.sequence(writes)?;
+        match written.accept(lease, &mut fixture.coordinator, &fixture.epoch)? {
+            Acceptance::Accepted(accepted) => {
+                fixture.epoch = accepted.epoch;
+                fixture.cache.publish(&fixture.epoch);
+            }
+            Acceptance::Full { mutation, lease } => break (mutation, lease),
+        }
+    };
+    // Size alone asked for a commit before the transaction became full.
+    let goal = fixture
+        .coordinator
+        .journal_pressure(&fixture.epoch)?
+        .ok_or(Error::DeviceIo)?;
+    assert_eq!(goal, JournalGoal::Committed(fixture.epoch.sequence()));
+    let (mutation, lease) = full;
+    fixture.join(mutation, lease)?;
+    assert!(fixture.coordinator.has_reached(goal));
+    fixture.commit()?;
+    fixture.remount()?;
+    assert_eq!(
+        fixture
+            .read(|pass| Ok(pass.load_file(file)?.size()))?
+            .bytes(),
+        offset.bytes()
+    );
+    Ok(())
+}
