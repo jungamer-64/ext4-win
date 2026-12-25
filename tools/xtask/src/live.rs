@@ -54,7 +54,7 @@ pub(crate) fn prepare_live_vhdx(root: &Path, _id: &OsStr) -> TaskResult<()> {
 /// # Errors
 /// Always returns Unsupported outside Windows.
 #[cfg(not(windows))]
-pub(crate) fn benchmark_multi_file(root: &Path) -> TaskResult<()> {
+pub(crate) fn benchmark_multi_file(root: &Path, _case: &OsStr) -> TaskResult<()> {
     check_live_driver_host(root)
 }
 /// # Errors

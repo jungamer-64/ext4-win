@@ -2,8 +2,9 @@
 
 use crate::process::combine_verification_and_cleanup;
 use core::time::Duration;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
+    ffi::OsStr,
     fs::{self, File, OpenOptions},
     io,
     os::windows::fs::{FileExt, OpenOptionsExt},
@@ -26,9 +27,97 @@ enum Handles {
     /// Include open and explicit close in each operation.
     Reopened,
 }
+/// Independently populated file set exercised by one trace.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(super) enum Dataset {
+    /// One contiguous inode shared by every worker.
+    Single,
+    /// 1,024 contiguous inodes.
+    Files1024,
+    /// 8,192 contiguous inodes.
+    Files8192,
+    /// 64 sparse inodes with external extent nodes.
+    Fragmented,
+}
+impl Dataset {
+    /// Active inode count and whether their extents are sparse.
+    const fn geometry(self) -> (usize, bool) {
+        match self {
+            Self::Single => (1, false),
+            Self::Files1024 => (1024, false),
+            Self::Files8192 => (8192, false),
+            Self::Fragmented => (64, true),
+        }
+    }
+}
+/// Independently schedulable part of the file I/O measurements. Hosted jobs have a time
+/// limit that the complete matrix can exceed, so each part owns its session.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(super) enum Case {
+    /// Namespace churn and offline Cargo builds.
+    Development,
+    /// Random transfers against one dataset with one completion policy.
+    Random(Dataset, TransferMode),
+}
+impl Case {
+    /// Every part under its command-line name.
+    const NAMES: [(&'static str, Self); 9] = [
+        ("development", Self::Development),
+        (
+            "single-cached",
+            Self::Random(Dataset::Single, TransferMode::Cached),
+        ),
+        (
+            "single-direct",
+            Self::Random(Dataset::Single, TransferMode::Direct),
+        ),
+        (
+            "files-1024-cached",
+            Self::Random(Dataset::Files1024, TransferMode::Cached),
+        ),
+        (
+            "files-1024-direct",
+            Self::Random(Dataset::Files1024, TransferMode::Direct),
+        ),
+        (
+            "files-8192-cached",
+            Self::Random(Dataset::Files8192, TransferMode::Cached),
+        ),
+        (
+            "files-8192-direct",
+            Self::Random(Dataset::Files8192, TransferMode::Direct),
+        ),
+        (
+            "fragmented-cached",
+            Self::Random(Dataset::Fragmented, TransferMode::Cached),
+        ),
+        (
+            "fragmented-direct",
+            Self::Random(Dataset::Fragmented, TransferMode::Direct),
+        ),
+    ];
+    /// Selects one part by its exact name.
+    /// # Errors
+    /// Rejects any other spelling and lists the accepted names.
+    pub(super) fn parse(name: &OsStr) -> io::Result<Self> {
+        Self::NAMES
+            .iter()
+            .find(|(known, _)| name == *known)
+            .map(|(_, case)| *case)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "file I/O benchmark case must be one of {}",
+                        Self::NAMES.map(|(known, _)| known).join(", ")
+                    ),
+                )
+            })
+    }
+}
 /// Cache admission and acknowledgement semantics selected at native open.
-#[derive(Clone, Copy, Debug, Serialize)]
-enum TransferMode {
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(super) enum TransferMode {
     /// Completion acknowledges Cache Manager acceptance; flush is measured separately.
     Cached,
     /// Bypass the cache and request write-through completion.
@@ -496,133 +585,130 @@ pub(super) fn percentile(samples: &[u64], percent: usize) -> io::Result<f64> {
         * 1_000_000.0)
 }
 
-/// Runs all profiles and persists each successful repetition before starting the next one.
+/// Runs every profile of one dataset and completion policy, persisting each successful
+/// repetition before starting the next one.
 /// # Errors
 /// Returns worker, data integrity, report serialization or report publication failures.
-pub(super) fn run(root: &Path, output: &Path, artifact: &str) -> io::Result<()> {
+pub(super) fn run(
+    root: &Path,
+    output: &Path,
+    artifact: &str,
+    dataset: Dataset,
+    mode: TransferMode,
+) -> io::Result<()> {
+    let (files, fragmented) = dataset.geometry();
     let mut measurements = Vec::new();
-    for (files, fragmented) in [(1, false), (1024, false), (8192, false), (64, true)] {
-        for workers in [1_usize, 8, 32] {
-            for handles in [Handles::Retained, Handles::Reopened] {
-                for mode in [TransferMode::Cached, TransferMode::Direct] {
-                    for workload in [Workload::Read, Workload::Write, Workload::Mixed] {
-                        let profile = Profile {
-                            files,
-                            workers,
-                            handles,
-                            mode,
-                            workload,
-                            fragmented,
-                        };
-                        for repetition in 0..5 {
-                            let barriers = TraceBarriers {
-                                start: Barrier::new(workers),
-                                finish: Barrier::new(workers),
-                                flushed: Barrier::new(workers),
-                            };
-                            let results = thread::scope(|scope| {
-                                let mut tasks = Vec::new();
-                                tasks.try_reserve_exact(workers).map_err(io::Error::other)?;
-                                let mut failure = None;
-                                for id in 0..workers {
-                                    let (admit, admission) = mpsc::sync_channel(1);
-                                    let barriers = &barriers;
-                                    match thread::Builder::new().spawn_scoped(scope, move || {
-                                        if admission.recv().map_err(io::Error::other)? {
-                                            worker(root, profile, id, barriers)
-                                        } else {
-                                            Err(io::Error::other("trace admission failed"))
-                                        }
-                                    }) {
-                                        Ok(task) => tasks.push((admit, task)),
-                                        Err(error) => {
-                                            failure = Some(error);
-                                            break;
-                                        }
-                                    }
+    for workers in [1_usize, 8, 32] {
+        for handles in [Handles::Retained, Handles::Reopened] {
+            for workload in [Workload::Read, Workload::Write, Workload::Mixed] {
+                let profile = Profile {
+                    files,
+                    workers,
+                    handles,
+                    mode,
+                    workload,
+                    fragmented,
+                };
+                for repetition in 0..5 {
+                    let barriers = TraceBarriers {
+                        start: Barrier::new(workers),
+                        finish: Barrier::new(workers),
+                        flushed: Barrier::new(workers),
+                    };
+                    let results = thread::scope(|scope| {
+                        let mut tasks = Vec::new();
+                        tasks.try_reserve_exact(workers).map_err(io::Error::other)?;
+                        let mut failure = None;
+                        for id in 0..workers {
+                            let (admit, admission) = mpsc::sync_channel(1);
+                            let barriers = &barriers;
+                            match thread::Builder::new().spawn_scoped(scope, move || {
+                                if admission.recv().map_err(io::Error::other)? {
+                                    worker(root, profile, id, barriers)
+                                } else {
+                                    Err(io::Error::other("trace admission failed"))
                                 }
-                                // A partial spawn never admits any barrier participant. Every
-                                // successfully created thread is signalled and joined on failure.
-                                for (admit, _) in &tasks {
-                                    if let Err(error) = admit.send(failure.is_none()) {
-                                        failure = Some(io::Error::other(error));
-                                    }
+                            }) {
+                                Ok(task) => tasks.push((admit, task)),
+                                Err(error) => {
+                                    failure = Some(error);
+                                    break;
                                 }
-                                let results = tasks
-                                    .into_iter()
-                                    .map(|(_, task)| {
-                                        task.join()
-                                            .map_err(|_| {
-                                                io::Error::other("random I/O worker panicked")
-                                            })
-                                            .and_then(|result| result)
-                                    })
-                                    .collect::<Vec<_>>();
-                                failure.map_or(Ok(results), Err)
-                            })?;
-                            let mut first = None;
-                            let mut last = None;
-                            let mut samples = Vec::new();
-                            let mut flush_first = None;
-                            let mut flush_last = None;
-                            for result in results {
-                                let result = result?;
-                                first = Some(first.map_or(result.window.0, |value: Instant| {
-                                    value.min(result.window.0)
-                                }));
-                                last = Some(last.map_or(result.window.1, |value: Instant| {
-                                    value.max(result.window.1)
-                                }));
-                                samples.extend(result.latencies);
-                                flush_first = Some(
-                                    flush_first.map_or(result.flush_window.0, |value: Instant| {
-                                        value.min(result.flush_window.0)
-                                    }),
-                                );
-                                flush_last = Some(
-                                    flush_last.map_or(result.flush_window.1, |value: Instant| {
-                                        value.max(result.flush_window.1)
-                                    }),
-                                );
                             }
-                            #[expect(
-                                clippy::disallowed_methods,
-                                reason = "`u64` latencies order totally, so comparison cannot panic; the in-place unstable sort adds no allocation"
-                            )]
-                            samples.sort_unstable();
-                            let elapsed = last
-                                .zip(first)
-                                .map(|(last, first)| last.duration_since(first).as_secs_f64())
-                                .ok_or_else(|| io::Error::other("empty worker set"))?;
-                            measurements.push(Measurement {
-                                profile,
-                                repetition,
-                                iops: f64::from(
-                                    u32::try_from(samples.len()).map_err(io::Error::other)?,
-                                ) / elapsed,
-                                p50_us: percentile(&samples, 50)?,
-                                p95_us: percentile(&samples, 95)?,
-                                p99_us: percentile(&samples, 99)?,
-                                flush_ms: flush_last
-                                    .zip(flush_first)
-                                    .map(|(last, first)| {
-                                        last.duration_since(first).as_secs_f64() * 1000.0
-                                    })
-                                    .ok_or_else(|| io::Error::other("empty flush window"))?,
-                                durability_ms: flush_last
-                                    .zip(first)
-                                    .map(|(last, first)| {
-                                        last.duration_since(first).as_secs_f64() * 1000.0
-                                    })
-                                    .ok_or_else(|| io::Error::other("empty durability window"))?,
-                            });
-                            let report = serde_json::json!({ "artifact_id": artifact, "transfer_bytes": TRANSFER, "operations_per_worker": OPERATIONS, "measurements": measurements });
-                            fs::write(output, serde_json::to_vec_pretty(&report)?)?;
-                            println!(
-                                "random I/O files={files} workers={workers} repetition={repetition}: complete"
-                            );
                         }
+                        // A partial spawn never admits any barrier participant. Every
+                        // successfully created thread is signalled and joined on failure.
+                        for (admit, _) in &tasks {
+                            if let Err(error) = admit.send(failure.is_none()) {
+                                failure = Some(io::Error::other(error));
+                            }
+                        }
+                        let results = tasks
+                            .into_iter()
+                            .map(|(_, task)| {
+                                task.join()
+                                    .map_err(|_| io::Error::other("random I/O worker panicked"))
+                                    .and_then(|result| result)
+                            })
+                            .collect::<Vec<_>>();
+                        failure.map_or(Ok(results), Err)
+                    })?;
+                    let mut first = None;
+                    let mut last = None;
+                    let mut samples = Vec::new();
+                    let mut flush_first = None;
+                    let mut flush_last = None;
+                    for result in results {
+                        let result = result?;
+                        first =
+                            Some(first.map_or(result.window.0, |value: Instant| {
+                                value.min(result.window.0)
+                            }));
+                        last =
+                            Some(last.map_or(result.window.1, |value: Instant| {
+                                value.max(result.window.1)
+                            }));
+                        samples.extend(result.latencies);
+                        flush_first =
+                            Some(flush_first.map_or(result.flush_window.0, |value: Instant| {
+                                value.min(result.flush_window.0)
+                            }));
+                        flush_last =
+                            Some(flush_last.map_or(result.flush_window.1, |value: Instant| {
+                                value.max(result.flush_window.1)
+                            }));
                     }
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "`u64` latencies order totally, so comparison cannot panic; the in-place unstable sort adds no allocation"
+                    )]
+                    samples.sort_unstable();
+                    let elapsed = last
+                        .zip(first)
+                        .map(|(last, first)| last.duration_since(first).as_secs_f64())
+                        .ok_or_else(|| io::Error::other("empty worker set"))?;
+                    measurements.push(Measurement {
+                        profile,
+                        repetition,
+                        iops: f64::from(u32::try_from(samples.len()).map_err(io::Error::other)?)
+                            / elapsed,
+                        p50_us: percentile(&samples, 50)?,
+                        p95_us: percentile(&samples, 95)?,
+                        p99_us: percentile(&samples, 99)?,
+                        flush_ms: flush_last
+                            .zip(flush_first)
+                            .map(|(last, first)| last.duration_since(first).as_secs_f64() * 1000.0)
+                            .ok_or_else(|| io::Error::other("empty flush window"))?,
+                        durability_ms: flush_last
+                            .zip(first)
+                            .map(|(last, first)| last.duration_since(first).as_secs_f64() * 1000.0)
+                            .ok_or_else(|| io::Error::other("empty durability window"))?,
+                    });
+                    let report = serde_json::json!({ "artifact_id": artifact, "transfer_bytes": TRANSFER, "operations_per_worker": OPERATIONS, "measurements": measurements });
+                    fs::write(output, serde_json::to_vec_pretty(&report)?)?;
+                    println!(
+                        "random I/O files={files} workers={workers} repetition={repetition}: complete"
+                    );
                 }
             }
         }
@@ -645,6 +731,21 @@ pub(super) fn run(root: &Path, output: &Path, artifact: &str) -> io::Result<()> 
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn case_names_select_distinct_parts() -> io::Result<()> {
+        for (index, (name, case)) in Case::NAMES.iter().enumerate() {
+            assert_eq!(Case::parse(OsStr::new(name))?, *case);
+            assert!(
+                Case::NAMES
+                    .iter()
+                    .skip(index.saturating_add(1))
+                    .all(|(other, part)| other != name && part != case)
+            );
+        }
+        assert!(Case::parse(OsStr::new("single")).is_err());
+        Ok(())
+    }
 
     #[test]
     fn single_inode_control_has_disjoint_ranges_at_every_concurrency() -> io::Result<()> {

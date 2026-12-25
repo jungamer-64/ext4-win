@@ -149,3 +149,135 @@ jobs:
           path: target/mount-benchmark-evidence/**
           if-no-files-found: warn
           retention-days: 14
+
+  file-io:
+    name: file I/O ${{ matrix.case }} (WDK 28000)
+    strategy:
+      fail-fast: false
+      # One runner cannot finish the complete matrix within the hosted job limit.
+      matrix:
+        case:
+          - development
+          - single-cached
+          - single-direct
+          - files-1024-cached
+          - files-1024-direct
+          - files-8192-cached
+          - files-8192-direct
+          - fragmented-cached
+          - fragmented-direct
+    # A running measurement completes; a newer revision replaces one that is still waiting,
+    # so frequent pushes cannot occupy every hosted runner.
+    concurrency:
+      group: benchmark-file-io-${{ matrix.case }}-${{ github.ref }}
+      cancel-in-progress: false
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 360
+    steps:
+      - name: Checkout
+        timeout-minutes: 5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Provision Windows driver host
+        timeout-minutes: 70
+        uses: ./.github/actions/windows-driver-host
+
+      - name: Measure file I/O
+        timeout-minutes: 250
+        env:
+          FILE_IO_CASE: ${{ matrix.case }}
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path target -Force | Out-Null
+          ./.github/scripts/invoke-cargo-with-log.ps1 -LogPath target/file-io-benchmark.log -CargoArguments @('xtask', 'benchmark-multi-file', $env:FILE_IO_CASE)
+          exit $LASTEXITCODE
+
+      - name: Reconcile interrupted file I/O session
+        if: always()
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          if (Test-Path -LiteralPath target/live-vhdx-sessions -PathType Container) {
+            foreach ($session in Get-ChildItem -LiteralPath target/live-vhdx-sessions -Directory) {
+              cargo xtask cleanup-live-vhdx-session $session.Name
+              if ($LASTEXITCODE -ne 0) { throw "File I/O session cleanup failed for $($session.Name)" }
+            }
+          }
+
+      - name: Summarize file I/O
+        timeout-minutes: 2
+        env:
+          FILE_IO_CASE: ${{ matrix.case }}
+        shell: pwsh
+        run: |
+          ./.github/scripts/summarize-file-io.ps1 -Sessions target/live-vhdx-sessions -Case $env:FILE_IO_CASE |
+            Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+      - name: Upload file I/O evidence
+        if: always()
+        timeout-minutes: 5
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ext4-win-live-file-io-${{ matrix.case }}
+          path: |
+            target/file-io-benchmark.log
+            target/live-vhdx-sessions/*/random-io.json
+            target/live-vhdx-sessions/*/development-io.jsonl
+            target/live-vhdx-sessions/*/record-*.json
+            target/live-vhdx-sessions/*/verifier-*.txt
+          if-no-files-found: warn
+          retention-days: 14
+
+  core-random-read:
+    name: core random reads
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install
+
+      - name: Install e2fsprogs
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes e2fsprogs
+
+      - name: Create fragmented image
+        run: |
+          sh .github/scripts/create-random-read-fixture.sh "$RUNNER_TEMP/random-read"
+          mkdir -p target
+
+      - name: Measure core random reads
+        shell: bash
+        env:
+          EXT4_RANDOM_READ_FILE: big
+        run: |
+          export EXT4_RANDOM_READ_IMAGE="$RUNNER_TEMP/random-read/frag.img"
+          export EXT4_RANDOM_READ_ORACLE="$RUNNER_TEMP/random-read/big.bin"
+          for bytes in 4096 65536; do
+            EXT4_RANDOM_READ_BYTES=$bytes cargo test --locked -p ext4-core --release \
+              --test random_read -- --ignored --nocapture | tee -a target/random-read.log
+          done
+          # The harness also succeeds when no test is selected.
+          test "$(grep -c 'lower_requests=' target/random-read.log)" -eq 2
+          {
+            echo '### Core random reads over a fragmented file'
+            echo '```text'
+            grep -o 'reads=.*' target/random-read.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload core random-read evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ext4-core-random-read
+          path: target/random-read.log
+          if-no-files-found: warn
+          retention-days: 14

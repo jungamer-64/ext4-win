@@ -29,7 +29,7 @@ Cargo commands for a canonical gate.
 | `cargo xtask verify-live-vhdx-boot-verifier <session-id>` | A dedicated guest booted with the required I/O and Deadlock Detection rules for the test driver, with the same preparation and evidence requirements | Exercises the same workload with all required rules active from driver initialization. |
 | `cargo xtask benchmark-mount <fixture-dir>` | A host that passes the live preflight | Measures kernel mount phases and synchronous file open on a sparsely populated volume, retained-handle remount, and a volume requiring journal replay. |
 | `cargo xtask benchmark-build <session-id>` | An NTFS checkout on a host that passes the live preflight with automount and a free drive letter, and a fresh 32-digit lowercase hexadecimal ID | Compares clean and unchanged Windows driver builds on NTFS and on a disposable ext4 volume opened through ext4win and through WSL. |
-| `cargo xtask benchmark-multi-file` | A host that passes the live preflight | Measures native random reads and writes on independently populated disposable storage, retaining artifact-bound latency and flush evidence. |
+| `cargo xtask benchmark-multi-file <case>` | A host that passes the live preflight | Measures one [case](tools/xtask/src/live/benchmark.rs) of native file I/O on independently populated disposable storage, retaining artifact-bound latency and flush evidence. |
 | `cargo xtask cleanup-live-vhdx-session <session-id>` | Dedicated elevated Windows host | Reconciles an interrupted session and removes only resources whose recorded identities still match. |
 
 Repository tasks run Cargo only under repository-owned build configuration. They
@@ -112,19 +112,32 @@ case measures a fresh attachment without requiring eviction of Windows or
 storage-device caches. The recovery case restores the committed journal before
 each attachment.
 
+## File I/O
+
+The [benchmark workflow](.github/workflows/benchmark.yml) runs every `benchmark-multi-file`
+case in its own job without gating a revision. The `development` case measures
+namespace operations and a small offline Cargo build. Each other case measures
+random transfers on one file set, either through the cache or with unbuffered
+write-through I/O. Driver Verifier is active throughout. When revisions arrive faster
+than a case completes, only the newest waiting revision is measured. The
+`ext4-win-live-file-io-<case>` artifacts hold the individual runs; an interrupted run
+keeps its completed repetitions but publishes no summary.
+
 ## Random-read measurement
 
 The ignored [random-read test](crates/ext4-core/tests/random_read.rs) mounts a
 clean image read-only through the production completion protocol and reads a
 root-directory file at fixed pseudo-random offsets. It reports lower request
 count, bytes, resolve passes and host wall time, and compares every read with
-`EXT4_RANDOM_READ_ORACLE` when that names a copy of the file. A fragmented file
-can be produced with e2fsprogs by writing filler files, deleting alternate
-ones, and then writing the measured file into the holes.
+`EXT4_RANDOM_READ_ORACLE` when that names a copy of the file. The
+[fixture script](.github/scripts/create-random-read-fixture.sh) creates a fragmented
+file and its host copy with e2fsprogs. The benchmark workflow uses it to measure 4 KiB
+and 64 KiB reads.
 
 ```console
-EXT4_RANDOM_READ_IMAGE=/abs/frag.img EXT4_RANDOM_READ_FILE=big \
-EXT4_RANDOM_READ_ORACLE=/abs/big.bin EXT4_RANDOM_READ_BYTES=65536 \
+sh .github/scripts/create-random-read-fixture.sh /abs/random-read
+EXT4_RANDOM_READ_IMAGE=/abs/random-read/frag.img EXT4_RANDOM_READ_FILE=big \
+EXT4_RANDOM_READ_ORACLE=/abs/random-read/big.bin EXT4_RANDOM_READ_BYTES=65536 \
 cargo test -p ext4-core --release --test random_read -- --ignored --nocapture
 ```
 

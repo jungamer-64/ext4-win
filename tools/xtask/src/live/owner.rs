@@ -39,8 +39,8 @@ mod workloads;
 enum LiveWorkload {
     /// Existing filesystem and driver assurance scenario.
     Assurance,
-    /// Independent random-I/O dataset and repeated native measurements.
-    RandomIo,
+    /// Independent random-I/O dataset and the selected part of the native measurements.
+    FileIo(benchmark::Case),
     /// Cargo's target triple directory is the partition's Windows mount point.
     DriverBuild,
     /// Repeated native mount timing, using the captured fixture for the selected scenario.
@@ -621,7 +621,7 @@ fn create_storage(session: &mut Session<LiveState>, workload: LiveWorkload) -> T
     let bytes = match workload {
         LiveWorkload::Assurance
         | LiveWorkload::MountBenchmark(MountBenchmarkWorkload::Recovery) => 268_435_456_u64,
-        LiveWorkload::RandomIo | LiveWorkload::DriverBuild => 2_147_483_648,
+        LiveWorkload::FileIo(_) | LiveWorkload::DriverBuild => 2_147_483_648,
         LiveWorkload::MountBenchmark(MountBenchmarkWorkload::Sparse) => 4_294_967_296,
     };
     windows::management(
@@ -929,7 +929,7 @@ chown 1000:100 shared/own"#,
         ])?;
     }
     wsl_words(&["--exec", "umount", mount])?;
-    if matches!(workload, LiveWorkload::RandomIo) {
+    if matches!(workload, LiveWorkload::FileIo(_)) {
         wsl_words(&["--exec", helper, "live-random-files", target])?;
     }
     wsl_words(&["--exec", "e2fsck", "-fn", target])?;
@@ -1932,19 +1932,24 @@ fn exercise_driver(
     }
     configure_identity(session)?;
     let payload = exercise_io(root, session, &mount)?;
-    if matches!(session.state().workload, LiveWorkload::RandomIo) {
+    if let LiveWorkload::FileIo(case) = session.state().workload {
         session.publish(Phase::Intent(Operation::FilesystemIo))?;
-        workloads::run(
-            root,
-            &mount.join("live-ci/random-io"),
-            &session.directory().join("development-io.jsonl"),
-            &artifact,
-        )?;
-        benchmark::run(
-            &mount.join("live-ci/random-io"),
-            &session.directory().join("random-io.json"),
-            &artifact,
-        )?;
+        let files = mount.join("live-ci/random-io");
+        match case {
+            benchmark::Case::Development => workloads::run(
+                root,
+                &files,
+                &session.directory().join("development-io.jsonl"),
+                &artifact,
+            )?,
+            benchmark::Case::Random(dataset, mode) => benchmark::run(
+                &files,
+                &session.directory().join("random-io.json"),
+                &artifact,
+                dataset,
+                mode,
+            )?,
+        }
         session.publish(Phase::Observed(Operation::FilesystemIo))?;
     }
     let observation =
@@ -2093,12 +2098,13 @@ pub(crate) fn cleanup_live_vhdx_session(root: &Path, id: &OsStr) -> TaskResult<(
     cleanup(root, &mut session)
 }
 
-/// Measures an exact signed artifact on independently populated disposable storage.
+/// Measures one named part on an exact signed artifact and independently populated storage.
 /// # Errors
-/// Returns build, workload, integrity or mandatory joined cleanup failures.
-pub(crate) fn benchmark_multi_file(root: &Path) -> TaskResult<()> {
+/// Returns an unknown part, or build, workload, integrity or mandatory joined cleanup failures.
+pub(crate) fn benchmark_multi_file(root: &Path, case: &OsStr) -> TaskResult<()> {
+    let case = benchmark::Case::parse(case)?;
     let id = SessionId::create(root)?;
-    prepare_session(root, LiveWorkload::RandomIo, id.clone())?;
+    prepare_session(root, LiveWorkload::FileIo(case), id.clone())?;
     verify_live_vhdx(root, OsStr::new(id.as_str()), VerifierPlan::Runtime)
 }
 
