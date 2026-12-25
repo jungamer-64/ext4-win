@@ -100,7 +100,6 @@ impl MetadataMutation<'_, '_> {
     /// Returns an error when any cluster is not currently allocated, a bitmap cannot be staged, or
     /// free-cluster counters overflow.
     fn free_clusters(&mut self, start: ClusterAddress, end: ClusterAddress) -> Result<()> {
-        self.released_storage = true;
         self.allocation_cursor = None;
         let mut cluster = start;
         while cluster < end {

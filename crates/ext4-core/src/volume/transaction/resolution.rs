@@ -161,7 +161,6 @@ impl MetadataMutation<'_, '_> {
         Ok(MutationResolution::Changed(ResolvedMutation {
             primary: self.primary,
             completion_durability: self.completion_durability,
-            released_storage: self.released_storage,
             observed,
             key_version,
             outputs: MutationOutputs::resolved(node_metadata_updates, self.retained_node),

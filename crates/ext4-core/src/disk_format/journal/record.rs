@@ -252,7 +252,7 @@ impl JournalData {
     pub(super) fn encode_descriptor_block(
         &self,
         sequence: JournalSequence,
-        journal_blocks: &[JournalBlock],
+        journal_blocks: &[impl Postimage],
         data_blocks: &[Vec<u8>],
         block_size: BlockSize,
     ) -> Result<Vec<u8>> {
@@ -292,7 +292,7 @@ impl JournalData {
         block: &mut [u8],
         offset: usize,
         sequence: JournalSequence,
-        metadata: &JournalBlock,
+        metadata: &impl Postimage,
         data: &[u8],
         flags: u32,
     ) -> Result<usize> {

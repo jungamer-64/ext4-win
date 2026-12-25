@@ -440,8 +440,6 @@ struct MetadataMutation<'storage, 'epoch> {
     zero_retirement_ranges: Vec<InodeAllocationClusterRange>,
     /// Completion cannot acknowledge physical zeroes before their home checkpoint.
     completion_durability: MutationCompletionDurability,
-    /// Physical ownership changes survive cancellation of a net cluster delta.
-    released_storage: bool,
     /// Updated with the group descriptors before reservation.
     primary: SuperblockUpdate,
     /// Committed directory relations used by this mutation and its post-commit publications.
@@ -484,8 +482,6 @@ pub struct ResolvedMutation {
     primary: SuperblockUpdate,
     /// Observable durability required before the mutation can be acknowledged.
     completion_durability: MutationCompletionDurability,
-    /// Physical ownership changes survive cancellation of a net cluster delta.
-    released_storage: bool,
     /// Resource set and versions observed by this resolve pass.
     observed: ObservedResourceVersionSet,
     /// Read dependency, revalidated at reservation and commit without serializing disjoint files.
@@ -1141,7 +1137,6 @@ impl<'storage, 'epoch> MetadataMutation<'storage, 'epoch> {
             cluster_deltas: ClusterReferenceDeltas::new(),
             zero_retirement_ranges: Vec::new(),
             completion_durability: MutationCompletionDurability::JournalCommit,
-            released_storage: false,
             primary: SuperblockUpdate::EMPTY,
             directory_dependencies: Vec::new(),
             quota_edits: Vec::new(),

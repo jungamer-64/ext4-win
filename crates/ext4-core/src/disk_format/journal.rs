@@ -179,13 +179,13 @@ impl PlannedStorageWrite {
     }
 }
 
-/// The last home barrier either leaves one replayable transaction on disk or
+/// The last home barrier either leaves the checkpointed interval replayable on disk or
 /// releases the clean-marker write for explicit journal retirement.
 #[derive(Debug)]
 pub(crate) enum JournalRetirement {
     /// Only a session-owned internal journal can carry a durable tail forward.
     Retain(PreparedReplayableJournal),
-    /// External logs and session finalization require the durable empty marker.
+    /// An external log requires the durable empty marker.
     Clear {
         /// Owned write that removes the replay starting point.
         write: PlannedStorageWrite,
@@ -194,11 +194,18 @@ pub(crate) enum JournalRetirement {
     },
 }
 
-/// A preallocated cursor for appending after visibility, never proof of a home flush.
+/// Log cursor after a transaction whose commit record is not yet durable.
 #[derive(Debug)]
-pub(crate) struct AppendWindow {
-    /// The encoded start still names the first committed transaction.
-    journal: JournalData,
+pub(crate) struct PreparedLoggedJournal(JournalData);
+
+impl PreparedLoggedJournal {
+    /// Transfers the cursor once the commit record has reached storage.
+    pub(crate) fn into_logged(self) -> Journal<Logged> {
+        Journal {
+            data: self.0,
+            state: PhantomData,
+        }
+    }
 }
 
 /// Prepared internal cursor. The descriptor it still references must survive
@@ -216,8 +223,8 @@ impl PreparedReplayableJournal {
     }
 }
 
-/// Home writes are independent of the visibility gate. Their completion
-/// determines when the journal tail may be replaced.
+/// Home writes of every logged image. Their completion determines when the journal tail may
+/// be replaced.
 #[derive(Debug)]
 pub(crate) struct PreparedJournalCheckpoint {
     /// Preallocated filesystem home-block writes.
@@ -237,36 +244,52 @@ impl PreparedJournalCheckpoint {
 #[derive(Debug)]
 pub(crate) struct PreparedJournalCommit {
     /// Tail publication and journal payload requests, with any required intervening barrier.
-    precommit: Vec<StorageRequest>,
+    pub(crate) precommit: Vec<StorageRequest>,
     /// Commit-record write issued after precommit writes are durable.
-    commit_write: PlannedStorageWrite,
+    pub(crate) commit_write: PlannedStorageWrite,
     /// Journal device whose flush establishes commit durability.
-    journal_target: StorageTarget,
-    /// Immutable filesystem-block overlay, empty when no epoch precedes the checkpoint.
-    overlay: Vec<JournalBlock>,
-    /// Independent checkpoint work prepared before the first lower write.
-    checkpoint: PreparedJournalCheckpoint,
+    pub(crate) journal_target: StorageTarget,
+    /// Log state that the durable commit record establishes.
+    pub(crate) logged: PreparedLoggedJournal,
 }
 
-/// Whether readers can observe the durable commit before home writes complete.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum JournalOverlayPolicy<'a> {
-    /// Append without moving the first replayable descriptor. The predecessor
-    /// contributes home images only; they must not be logged again.
-    Extend(&'a [JournalBlock]),
-    /// Publish an immutable overlay independent of the owned home requests.
-    Publish,
-    /// No intermediate epoch: transfer the original images to the home requests.
-    CheckpointOnly,
+/// One transaction with its own checkpoint, for recovery and session boundaries that publish
+/// nothing between the commit and the home writes.
+#[derive(Debug)]
+pub(crate) struct PreparedCheckpointCommit {
+    /// Tail publication and journal payload requests, with any required intervening barrier.
+    pub(crate) precommit: Vec<StorageRequest>,
+    /// Commit-record write issued after precommit writes are durable.
+    pub(crate) commit_write: PlannedStorageWrite,
+    /// Filesystem home writes issued after the commit record is durable.
+    pub(crate) home_writes: Vec<StorageRequest>,
+    /// Clean marker written after the home writes are durable.
+    pub(crate) clean_write: PlannedStorageWrite,
+    /// Journal available after the clean marker is durable.
+    pub(crate) successor: PreparedCleanJournal,
 }
 
-/// Publication of the tail that locates a pending full commit.
+/// How a transaction becomes reachable from the durable replay origin.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum JournalTailPublication {
-    /// Only a checkpointed interval can remain reachable from the previous durable tail.
-    AdvanceCheckpoint,
-    /// The previous durable tail still reaches the full prefix that selects the fast-commit TID.
-    RelocateRecoveryTail,
+enum ReplayTail {
+    /// Earlier transactions still need replay, so the origin stays where it is.
+    Keep,
+    /// Every earlier transaction is checkpointed, so the origin moves to this one.
+    Advance,
+    /// The origin still reaches the full prefix that selects the fast-commit TID; it must move
+    /// durably before any log block is reused.
+    Relocate,
+}
+
+/// Transaction capacity of the ordinary log, independent of its cursor.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct JournalCapacity {
+    /// Width of every logged image.
+    block_size: BlockSize,
+    /// Tags that fit one descriptor block.
+    descriptor_tags: usize,
+    /// Ring blocks available to records.
+    usable_blocks: u32,
 }
 
 /// Transaction checksum profile selected by validated JBD2 features.
@@ -492,27 +515,6 @@ impl JournalCursor {
     }
 }
 
-impl PreparedJournalCommit {
-    /// Consumes the commit into its preallocated phase values.
-    pub(crate) fn into_parts(
-        self,
-    ) -> (
-        Vec<StorageRequest>,
-        PlannedStorageWrite,
-        StorageTarget,
-        Vec<JournalBlock>,
-        PreparedJournalCheckpoint,
-    ) {
-        (
-            self.precommit,
-            self.commit_write,
-            self.journal_target,
-            self.overlay,
-            self.checkpoint,
-        )
-    }
-}
-
 /// Immutable filesystem coordinates and blocks owned by a protocol outside the journal.
 /// Replay, commit and checkpoint share this restriction; a journal record cannot manufacture
 /// permission to replace the MMP owner's independently updated physical record.
@@ -603,6 +605,11 @@ pub(crate) enum ExternalJournalLoad {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Checkpointed;
 
+/// Committed transactions still need their homes written. The durable replay origin names the
+/// first of them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Logged;
+
 /// Journal encoding prepared for the successor cursor, before its final flush.
 #[derive(Debug)]
 pub(crate) struct PreparedCleanJournal(JournalData);
@@ -668,21 +675,16 @@ impl Journal<Checkpointed> {
         })
     }
 
-    /// Prepares a full JBD2 transaction, including the postimage overlay for publication.
+    /// Prepares the first transaction after a checkpoint.
     /// # Errors
-    /// Checks block width, replay interval, target identity and log capacity. Serializing
-    /// the requests and allocating the publication and checkpoint images can fail before I/O.
+    /// Checks block width, replay interval, target identity and log capacity. Serializing the
+    /// requests can also fail to allocate before I/O.
     pub(crate) fn prepare_commit(
         &self,
-        block_size: BlockSize,
-        blocks: Vec<JournalBlock>,
+        images: &[impl Postimage],
     ) -> Result<PreparedJournalCommit> {
-        self.data.prepare_full_commit(
-            block_size,
-            blocks,
-            JournalTailPublication::AdvanceCheckpoint,
-            JournalOverlayPolicy::Publish,
-        )
+        self.data
+            .prepare_logged_commit(images, ReplayTail::Advance)
     }
 
     /// Prepares a transaction that goes straight to checkpoint without a published overlay.
@@ -693,31 +695,19 @@ impl Journal<Checkpointed> {
         &self,
         block_size: BlockSize,
         blocks: Vec<JournalBlock>,
-    ) -> Result<PreparedJournalCommit> {
-        self.data.prepare_full_commit(
-            block_size,
-            blocks,
-            JournalTailPublication::AdvanceCheckpoint,
-            JournalOverlayPolicy::CheckpointOnly,
-        )
+    ) -> Result<PreparedCheckpointCommit> {
+        if block_size != self.data.geometry.block_size {
+            return Err(Error::InvalidWriteRange);
+        }
+        self.data
+            .prepare_checkpointed_commit(blocks, ReplayTail::Advance)
     }
 
-    /// Checks that the ring can hold the metadata payloads, their descriptors and a commit
-    /// block before any persistent effects begin.
-    ///
+    /// Transaction capacity that stays valid while commits and checkpoints advance the cursor.
     /// # Errors
-    /// Maps `TransactionTooLarge` to `UnsupportedJournal` for admission; other credit
-    /// calculation failures propagate unchanged.
-    pub(crate) fn require_metadata_capacity(
-        &self,
-        payloads: usize,
-        block_size: BlockSize,
-    ) -> Result<()> {
-        match self.data.journal_credits(payloads, block_size) {
-            Ok(_) => Ok(()),
-            Err(Error::TransactionTooLarge) => Err(Error::UnsupportedJournal),
-            Err(error) => Err(error),
-        }
+    /// Returns invalid descriptor or ring geometry.
+    pub(crate) fn capacity(&self) -> Result<JournalCapacity> {
+        self.data.capacity()
     }
 }
 

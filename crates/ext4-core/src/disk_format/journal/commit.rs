@@ -41,76 +41,110 @@ impl JournalData {
         Ok(PreparedCleanJournal(data))
     }
 
-    /// Prepares the commit, any published overlay, and the checkpoint before the first write.
+    /// Prepares one transaction that leaves its homes to a later checkpoint.
     /// # Errors
-    ///
     /// Returns an error when the tail is invalid, the transaction does not fit, serialization
-    /// fails, or any required owned image cannot be allocated.
-    pub(super) fn prepare_full_commit(
+    /// fails, or an owned write image cannot be allocated.
+    pub(super) fn prepare_logged_commit(
         &self,
-        block_size: BlockSize,
-        journal_blocks: Vec<JournalBlock>,
-        tail_publication: JournalTailPublication,
-        overlay_policy: JournalOverlayPolicy<'_>,
+        images: &[impl Postimage],
+        tail: ReplayTail,
     ) -> Result<PreparedJournalCommit> {
-        if block_size != self.geometry.block_size {
-            return Err(Error::InvalidWriteRange);
+        let log = self.prepare_log_writes(images, tail)?;
+        let base = self.try_clone()?;
+        let superblock = match log.published_tail {
+            Some(raw) => base.superblock.replayable(self.cursor, raw),
+            None => base.superblock,
+        };
+        Ok(PreparedJournalCommit {
+            precommit: log.precommit,
+            commit_write: log.commit_write,
+            journal_target: self.location.storage_target(),
+            logged: PreparedLoggedJournal(Self {
+                superblock,
+                cursor: log.next_cursor,
+                ..base
+            }),
+        })
+    }
+
+    /// Prepares one transaction together with its own home checkpoint and journal retirement.
+    /// # Errors
+    /// Returns the errors of a logged commit, or a failure to prepare the home writes or the
+    /// clean marker.
+    pub(super) fn prepare_checkpointed_commit(
+        &self,
+        images: Vec<JournalBlock>,
+        tail: ReplayTail,
+    ) -> Result<PreparedCheckpointCommit> {
+        let log = self.prepare_log_writes(&images, tail)?;
+        let (clean_write, successor) = self.prepare_retirement(log.next_cursor)?;
+        let size = self.geometry.block_size;
+        let mut homes = Vec::new();
+        homes
+            .try_reserve_exact(images.len())
+            .map_err(|_| Error::OutOfMemory)?;
+        for image in images {
+            homes.try_push(RangeWrite {
+                offset: size.offset_of(image.block())?,
+                bytes: image.into_bytes(),
+            })?;
         }
-        let prepared = self.prepare_transaction(block_size, &journal_blocks)?;
+        Ok(PreparedCheckpointCommit {
+            precommit: log.precommit,
+            commit_write: log.commit_write,
+            home_writes: home_requests(size, homes)?,
+            clean_write,
+            successor,
+        })
+    }
+
+    /// Prepares the clean marker write and the journal that it leaves behind.
+    /// # Errors
+    /// Returns encoding, location or allocation failures.
+    fn prepare_retirement(
+        &self,
+        cursor: JournalCursor,
+    ) -> Result<(PlannedStorageWrite, PreparedCleanJournal)> {
+        let (bytes, successor) = self.prepare_clean(cursor)?;
+        let write = PlannedStorageWrite::new(
+            self.location.storage_target(),
+            self.location.superblock_offset(self.geometry.block_size)?,
+            bytes,
+        );
+        Ok((write, successor))
+    }
+
+    /// Serializes the log writes of one transaction, preceded by the tail that locates it.
+    /// # Errors
+    /// Returns invalid tail geometry, insufficient space, serialization or allocation failures.
+    fn prepare_log_writes(
+        &self,
+        images: &[impl Postimage],
+        tail: ReplayTail,
+    ) -> Result<PreparedLogWrites> {
+        let block_size = self.geometry.block_size;
+        let prepared = self.prepare_transaction(block_size, images)?;
         let journal_target = self.location.storage_target();
         let mut precommit = Vec::new();
-        let retirement = match overlay_policy {
-            JournalOverlayPolicy::Extend(_) => {
-                // The first dirty marker is already durable. Publishing a newer
-                // start here would strand the uncheckpointed predecessor.
-                JournalRetirement::Retain(PreparedReplayableJournal(Self {
-                    cursor: prepared.next_cursor,
-                    ..self.try_clone()?
-                }))
-            }
-            JournalOverlayPolicy::Publish | JournalOverlayPolicy::CheckpointOnly => {
-                let dirty = self.superblock.encode_dirty(
-                    block_size,
-                    prepared.descriptor,
-                    prepared.sequence,
-                )?;
-                let retirement = if overlay_policy == JournalOverlayPolicy::Publish
-                    && journal_target == StorageTarget::Filesystem
-                {
-                    JournalRetirement::Retain(PreparedReplayableJournal(Self {
-                        location: self.location.try_clone()?,
-                        superblock: self
-                            .superblock
-                            .replayable(self.cursor, memory::copied_slice(&dirty)?),
-                        cursor: prepared.next_cursor,
-                        ..*self
-                    }))
-                } else {
-                    let (bytes, successor) = self.prepare_clean(prepared.next_cursor)?;
-                    JournalRetirement::Clear {
-                        write: PlannedStorageWrite::new(
-                            journal_target,
-                            self.location.superblock_offset(block_size)?,
-                            bytes,
-                        ),
-                        successor,
-                    }
-                };
-                precommit.try_push(StorageRequest::Write {
+        let published_tail = if tail == ReplayTail::Keep {
+            None
+        } else {
+            let dirty =
+                self.superblock
+                    .encode_dirty(block_size, prepared.descriptor, prepared.sequence)?;
+            precommit.try_push(StorageRequest::Write {
+                target: journal_target,
+                offset: self.location.superblock_offset(block_size)?,
+                buffer: memory::copied_slice(&dirty)?,
+            })?;
+            if tail == ReplayTail::Relocate || self.overwrites_replay_interval(&prepared)? {
+                // Move the replay origin durably before reusing any referenced block.
+                precommit.try_push(StorageRequest::Flush {
                     target: journal_target,
-                    offset: self.location.superblock_offset(block_size)?,
-                    buffer: dirty,
                 })?;
-                if tail_publication == JournalTailPublication::RelocateRecoveryTail
-                    || self.overwrites_replay_interval(&prepared)?
-                {
-                    // Move the replay origin durably before reusing any referenced block.
-                    precommit.try_push(StorageRequest::Flush {
-                        target: journal_target,
-                    })?;
-                }
-                retirement
             }
+            Some(dirty)
         };
         // Only finalized descriptor and escaped payload images share a transfer.
         // Logical ring wrap also ends the batch for a physically adjacent internal mapping.
@@ -138,71 +172,15 @@ impl JournalData {
         if cursor != prepared.commit {
             return Err(Error::JournalCorrupt);
         }
-        let commit_write = PlannedStorageWrite::new(
-            journal_target,
-            self.offset_of(cursor, block_size)?,
-            prepared.commit_block,
-        );
-
-        let mut journal_blocks = journal_blocks;
-        if let JournalOverlayPolicy::Extend(previous) = overlay_policy {
-            for image in previous {
-                if !journal_blocks.iter().any(|new| new.block == image.block) {
-                    journal_blocks.try_push(JournalBlock::new(
-                        image.block,
-                        memory::copied_slice(&image.bytes)?,
-                    ))?;
-                }
-            }
-        }
-        let mut homes = Vec::new();
-        homes
-            .try_reserve_exact(journal_blocks.len())
-            .map_err(|_| Error::OutOfMemory)?;
-        // The log already owns its escaped payloads. Only a visible intermediate epoch
-        // needs a second owner of each unescaped image alongside the home write.
-        let overlay = match overlay_policy {
-            JournalOverlayPolicy::Publish | JournalOverlayPolicy::Extend(_) => {
-                for metadata in &journal_blocks {
-                    homes.try_push(RangeWrite {
-                        offset: block_size.offset_of(metadata.block())?,
-                        bytes: memory::copied_slice(metadata.bytes())?,
-                    })?;
-                }
-                journal_blocks
-            }
-            JournalOverlayPolicy::CheckpointOnly => {
-                for metadata in journal_blocks {
-                    homes.try_push(RangeWrite {
-                        offset: block_size.offset_of(metadata.block())?,
-                        bytes: metadata.into_bytes(),
-                    })?;
-                }
-                Vec::new()
-            }
-        };
-
-        // prepare_transaction verified distinct full-block destinations. Only home
-        // writes can be reordered here: the durable log covers every partial checkpoint
-        // until the filesystem flush succeeds and the new cursor can be published.
-        crate::order::heap_sort_by(&mut homes, |left, right| left.offset.cmp(&right.offset))?;
-        let mut home_writes = Vec::new();
-        append_write_runs(
-            &mut home_writes,
-            StorageTarget::Filesystem,
-            block_size,
-            homes,
-        )?;
-
-        Ok(PreparedJournalCommit {
+        Ok(PreparedLogWrites {
             precommit,
-            commit_write,
-            journal_target,
-            overlay,
-            checkpoint: PreparedJournalCheckpoint {
-                home_writes,
-                retirement,
-            },
+            commit_write: PlannedStorageWrite::new(
+                journal_target,
+                self.offset_of(cursor, block_size)?,
+                prepared.commit_block,
+            ),
+            next_cursor: prepared.next_cursor,
+            published_tail,
         })
     }
 
@@ -250,25 +228,18 @@ impl JournalData {
     pub(super) fn prepare_transaction(
         &self,
         block_size: BlockSize,
-        journal_blocks: &[JournalBlock],
+        journal_blocks: &[impl Postimage],
     ) -> Result<PreparedJournalTransaction> {
         let credits = self.journal_credits(journal_blocks.len(), block_size)?;
         let block_bytes =
             usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?;
-        for (index, metadata) in journal_blocks.iter().enumerate() {
+        for metadata in journal_blocks {
             if metadata.bytes().len() != block_bytes {
                 return Err(Error::InvalidWriteRange);
             }
             self.validate_replay_target(metadata.block())?;
-            if journal_blocks
-                .get(..index)
-                .ok_or(Error::InvalidWriteRange)?
-                .iter()
-                .any(|prior| prior.block() == metadata.block())
-            {
-                return Err(Error::JournalCorrupt);
-            }
         }
+        require_distinct_homes(journal_blocks)?;
         let sequence = self.cursor.sequence;
         let descriptor = self.cursor.head;
         let log_capacity = credits
@@ -358,31 +329,20 @@ impl JournalData {
         payloads: usize,
         block_size: BlockSize,
     ) -> Result<JournalCredits> {
-        if payloads == 0 || block_size != self.geometry.block_size {
+        if block_size != self.geometry.block_size {
             return Err(Error::InvalidWriteRange);
         }
-        let descriptor_capacity = self.descriptor_tag_capacity()?;
-        let descriptors = payloads
-            .checked_add(
-                descriptor_capacity
-                    .checked_sub(1)
-                    .ok_or(Error::TransactionTooLarge)?,
-            )
-            .ok_or(Error::ArithmeticOverflow)?
-            .checked_div(descriptor_capacity)
-            .ok_or(Error::TransactionTooLarge)?;
-        let total_usize = descriptors
-            .checked_add(payloads)
-            .and_then(|value| value.checked_add(1))
-            .ok_or(Error::ArithmeticOverflow)?;
-        let total = u32::try_from(total_usize).map_err(|_| Error::TransactionTooLarge)?;
-        if total > self.usable_log_blocks()? {
-            return Err(Error::TransactionTooLarge);
-        }
-        Ok(JournalCredits {
-            descriptors,
-            payloads,
-            total,
+        self.capacity()?.credits(payloads)
+    }
+
+    /// Transaction capacity of this log, which no commit or checkpoint changes.
+    /// # Errors
+    /// Returns invalid descriptor or ring geometry.
+    pub(super) fn capacity(&self) -> Result<JournalCapacity> {
+        Ok(JournalCapacity {
+            block_size: self.geometry.block_size,
+            descriptor_tags: self.descriptor_tag_capacity()?,
+            usable_blocks: self.usable_log_blocks()?,
         })
     }
 
@@ -433,6 +393,18 @@ pub(super) struct PreparedJournalTransaction {
     commit_block: Vec<u8>,
 }
 
+/// Log writes of one transaction and the replay state that they establish.
+struct PreparedLogWrites {
+    /// Tail publication and payloads, with any required intervening barrier.
+    precommit: Vec<StorageRequest>,
+    /// Commit record written after the payload barrier.
+    commit_write: PlannedStorageWrite,
+    /// Append position after the commit record.
+    next_cursor: JournalCursor,
+    /// Superblock image of a tail moved by this transaction.
+    published_tail: Option<Vec<u8>>,
+}
+
 /// Exact log-space accounting for one full-commit transaction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct JournalCredits {
@@ -444,104 +416,172 @@ pub(super) struct JournalCredits {
     total: u32,
 }
 
-impl AppendWindow {
-    /// Bound recovery work even when repeated changes to the same destinations
-    /// keep the pending home image small. This includes descriptors and commits.
-    const REPLAY_BYTES: u32 = 1024 * 1024;
-    /// Limit on the union of uncheckpointed logical postimages per mount.
-    const IMAGE_BYTES: usize = 256 * 1024;
+impl JournalCapacity {
+    /// Computes the descriptors and ring blocks of one transaction.
+    /// # Errors
+    /// Rejects an empty transaction, one that exceeds the ring, or a descriptor without room for
+    /// a tag.
+    pub(super) fn credits(self, payloads: usize) -> Result<JournalCredits> {
+        if payloads == 0 {
+            return Err(Error::InvalidWriteRange);
+        }
+        if self.descriptor_tags == 0 {
+            return Err(Error::TransactionTooLarge);
+        }
+        let descriptors = payloads.div_ceil(self.descriptor_tags);
+        let total = descriptors
+            .checked_add(payloads)
+            .and_then(|blocks| blocks.checked_add(1))
+            .ok_or(Error::ArithmeticOverflow)?;
+        let total = u32::try_from(total).map_err(|_| Error::TransactionTooLarge)?;
+        if total > self.usable_blocks {
+            return Err(Error::TransactionTooLarge);
+        }
+        Ok(JournalCredits {
+            descriptors,
+            payloads,
+            total,
+        })
+    }
 
-    /// Only the live ring interval counts toward replay. A full ring has equal
-    /// endpoints, and an append must leave one unused block after its commit.
+    /// Whether one transaction can log this many images.
+    pub(crate) fn admits(self, payloads: usize) -> bool {
+        self.credits(payloads).is_ok()
+    }
+
+    /// Images that one transaction may gather from several mutations. A quarter of the ring
+    /// leaves room to log the next transactions while older ones still await their checkpoint.
+    /// # Errors
+    /// Rejects an unrepresentable block width.
+    pub(crate) fn shared_transaction_images(self) -> Result<usize> {
+        /// Bounds the memory and the commit latency of one transaction on a large journal.
+        const IMAGE_BYTES: u32 = 4 * 1024 * 1024;
+        let by_size = IMAGE_BYTES
+            .checked_div(self.block_size.bytes())
+            .ok_or(Error::InvalidSuperblock)?;
+        let by_ring = self.usable_blocks >> 2;
+        usize::try_from(by_size.min(by_ring)).map_err(|_| Error::ArithmeticOverflow)
+    }
+
+    /// Checks that the ring can hold the metadata payloads, their descriptors and a commit
+    /// block before any persistent effects begin.
+    ///
+    /// # Errors
+    /// Maps `TransactionTooLarge` to `UnsupportedJournal` for admission; other credit
+    /// calculation failures propagate unchanged.
+    pub(crate) fn require_metadata(self, payloads: usize) -> Result<()> {
+        match self.credits(payloads) {
+            Ok(_) => Ok(()),
+            Err(Error::TransactionTooLarge) => Err(Error::UnsupportedJournal),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+impl Journal<Logged> {
+    /// Bounds the recovery work after a crash, including descriptors and commit records.
+    const REPLAY_BYTES: u32 = 16 * 1024 * 1024;
+
+    /// Prepares the next transaction behind the current replay origin. `None` asks for a
+    /// checkpoint first: the log has no space left, or its format permits a single transaction.
+    /// # Errors
+    /// Returns invalid geometry, serialization or allocation failures.
+    pub(crate) fn extend(
+        &self,
+        images: &[impl Postimage],
+    ) -> Result<Option<PreparedJournalCommit>> {
+        let data = &self.data;
+        // An external log is retired after each checkpoint, and a reserved fast-commit area
+        // keeps the replay interval at one full transaction.
+        if data.location.storage_target() != StorageTarget::Filesystem
+            || data.geometry.fast_commits()?.is_some()
+            || data.journal_credits(images.len(), data.geometry.block_size)?.total
+                > self.remaining_blocks()?
+        {
+            return Ok(None);
+        }
+        data.prepare_logged_commit(images, ReplayTail::Keep)
+            .map(Some)
+    }
+
+    /// Only the live ring interval counts toward replay. An append must leave one unused block
+    /// after its commit record, so that recovery can observe the end of the log.
     /// # Errors
     /// Rejects inconsistent cursor geometry or an invalid block width.
-    fn remaining_log_blocks(journal: &JournalData) -> Result<u32> {
-        let free = journal.free_before_tail(journal.cursor.head)?;
-        let used = journal
+    fn remaining_blocks(&self) -> Result<u32> {
+        let data = &self.data;
+        let free = data.free_before_tail(data.cursor.head)?;
+        let used = data
             .usable_log_blocks()?
             .checked_sub(free)
             .ok_or(Error::JournalCorrupt)?;
         let limit = Self::REPLAY_BYTES
-            .checked_div(journal.geometry.block_size.bytes())
+            .checked_div(data.geometry.block_size.bytes())
             .ok_or(Error::InvalidSuperblock)?;
-        // A single transaction may exceed the grouping budget and proceed
-        // straight to checkpoint. It never receives additional append credits.
         Ok(free.saturating_sub(1).min(limit.saturating_sub(used)))
     }
 
+    /// Prepares the home writes of every logged image and the following tail disposition.
     /// # Errors
-    /// Rejects an unrepresentable or zero block width.
-    fn image_limit(size: BlockSize) -> Result<usize> {
-        let bytes = usize::try_from(size.bytes()).map_err(|_| Error::ArithmeticOverflow)?;
-        Self::IMAGE_BYTES
-            .checked_div(bytes)
-            .ok_or(Error::InvalidSuperblock)
-    }
-
-    /// Reserves append authority before the incoming transaction has any effects.
-    /// # Errors
-    /// Invalid ring geometry or an unrepresentable block size prevents preparation.
-    pub(crate) fn prepare(
-        retirement: &JournalRetirement,
-        images: usize,
-    ) -> Result<Option<alloc::boxed::Box<Self>>> {
-        let JournalRetirement::Retain(next) = retirement else {
-            return Ok(None);
-        };
-        let size = next.0.geometry.block_size;
-        if next.0.geometry.fast_commits()?.is_some()
-            || images > Self::image_limit(size)?
-            || Self::remaining_log_blocks(&next.0)? < next.0.journal_credits(1, size)?.total
-        {
-            return Ok(None);
-        }
-        // Failure of this optional reserve selects immediate checkpointing.
-        Ok(next
-            .0
-            .try_clone()
-            .and_then(|journal| memory::try_box(Self { journal }))
-            .ok())
-    }
-
-    /// The next commit must fit without retiring any record, including its
-    /// commit block. Leave a gap so recovery can observe the end of the log.
-    pub(crate) fn fits(&self, previous: &[JournalBlock], incoming: &[JournalBlock]) -> bool {
-        let size = self.journal.geometry.block_size;
-        let Ok(limit) = Self::image_limit(size) else {
-            return false;
-        };
-        if incoming.len() > limit {
-            return false;
-        }
-        let unchanged = previous
-            .iter()
-            .filter(|old| !incoming.iter().any(|new| new.block == old.block))
-            .count();
-        if unchanged.saturating_add(incoming.len()) > limit {
-            return false;
-        }
-        let Ok(credits) = self.journal.journal_credits(incoming.len(), size) else {
-            return false;
-        };
-        Self::remaining_log_blocks(&self.journal).is_ok_and(|remaining| credits.total <= remaining)
-    }
-
-    /// Serializes only the incoming delta while preparing the full home checkpoint.
-    /// # Errors
-    /// Rejects insufficient protected ring space or failed image preparation.
-    pub(crate) fn extend(
+    /// Returns coordinate, encoding or allocation failures before the first write.
+    pub(crate) fn prepare_checkpoint<'image, Image: Postimage + 'image>(
         &self,
-        previous: &[JournalBlock],
-        incoming: Vec<JournalBlock>,
-    ) -> Result<PreparedJournalCommit> {
-        if !self.fits(previous, &incoming) {
-            return Err(Error::TransactionTooLarge);
+        images: impl Iterator<Item = &'image Image>,
+    ) -> Result<PreparedJournalCheckpoint> {
+        let size = self.data.geometry.block_size;
+        let mut homes = Vec::new();
+        for image in images {
+            homes.try_push(RangeWrite {
+                offset: size.offset_of(image.block())?,
+                bytes: memory::copied_slice(image.bytes())?,
+            })?;
         }
-        self.journal.prepare_full_commit(
-            self.journal.geometry.block_size,
-            incoming,
-            JournalTailPublication::AdvanceCheckpoint,
-            JournalOverlayPolicy::Extend(previous),
-        )
+        let retirement = if self.data.location.storage_target() == StorageTarget::Filesystem {
+            JournalRetirement::Retain(PreparedReplayableJournal(self.data.try_clone()?))
+        } else {
+            let (write, successor) = self.data.prepare_retirement(self.data.cursor)?;
+            JournalRetirement::Clear { write, successor }
+        };
+        Ok(PreparedJournalCheckpoint {
+            home_writes: home_requests(size, homes)?,
+            retirement,
+        })
     }
+}
+
+/// Orders and joins home writes. The durable log covers every partial checkpoint, so only the
+/// following flush constrains their order.
+/// # Errors
+/// Returns ordering, coordinate or allocation failures.
+fn home_requests(block_size: BlockSize, mut homes: Vec<RangeWrite>) -> Result<Vec<StorageRequest>> {
+    crate::order::heap_sort_by(&mut homes, |left, right| left.offset.cmp(&right.offset))?;
+    let mut requests = Vec::new();
+    append_write_runs(
+        &mut requests,
+        StorageTarget::Filesystem,
+        block_size,
+        homes,
+    )?;
+    Ok(requests)
+}
+
+/// Rejects two images for one home. Images already in address order need no scratch list.
+/// # Errors
+/// Returns corruption for a repeated destination or allocation failure.
+fn require_distinct_homes(images: &[impl Postimage]) -> Result<()> {
+    if images.is_sorted_by(|left, right| left.block() < right.block()) {
+        return Ok(());
+    }
+    let mut blocks = Vec::new();
+    blocks
+        .try_reserve_exact(images.len())
+        .map_err(|_| Error::OutOfMemory)?;
+    for image in images {
+        blocks.try_push(image.block())?;
+    }
+    crate::order::heap_sort_by(&mut blocks, Ord::cmp)?;
+    if !blocks.is_sorted_by(|left, right| left < right) {
+        return Err(Error::JournalCorrupt);
+    }
+    Ok(())
 }

@@ -517,7 +517,6 @@ impl MetadataMutation<'_, '_> {
 
     /// Revokes every staged representation whose owning physical block has been released.
     pub(super) fn release_block_images(&mut self, blocks: &core::ops::Range<BlockAddress>) {
-        self.released_storage = true;
         self.file_writes
             .retain(|write| !blocks.contains(&write.block));
         self.directory_updates.discard(blocks);

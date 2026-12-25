@@ -61,13 +61,12 @@ impl DeltaCandidateJournal {
         self,
         block_size: BlockSize,
         blocks: Vec<JournalBlock>,
-    ) -> Result<PreparedJournalCommit> {
-        self.base.prepare_full_commit(
-            block_size,
-            blocks,
-            JournalTailPublication::RelocateRecoveryTail,
-            JournalOverlayPolicy::CheckpointOnly,
-        )
+    ) -> Result<PreparedCheckpointCommit> {
+        if block_size != self.base.geometry.block_size {
+            return Err(Error::InvalidWriteRange);
+        }
+        self.base
+            .prepare_checkpointed_commit(blocks, ReplayTail::Relocate)
     }
 }
 
