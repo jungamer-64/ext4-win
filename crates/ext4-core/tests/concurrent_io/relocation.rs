@@ -85,23 +85,10 @@ fn ordered_relocation_writes_one_full_destination_image_before_flush() -> Result
         resolved.completion_durability(),
         MutationCompletionDurability::HomeCheckpoint
     );
-    let prepared = resolved
-        .reserve(
-            fixture.coordinator.grant_intent(ticket),
-            &fixture.coordinator,
-        )?
-        .prepare_commit(
-            fixture
-                .coordinator
-                .acquire_commit(ticket)?
-                .ok_or(Error::ClusterReferenceConflict)?,
-            &mut fixture.coordinator,
-            &fixture.epoch,
-            &mut fixture.cache,
-        )?;
+    let reserved = fixture.reserve(resolved)?;
 
-    let StorageRequestSequenceStep::Submit { request, suspended } = prepared.start().advance()
-    else {
+    let (writes, lease) = fixture.prepare_writes(reserved, None)?;
+    let StorageRequestSequenceStep::Submit { request, suspended } = writes.advance() else {
         return Err(Error::DeviceIo);
     };
     let StorageRequest::Write {
@@ -115,25 +102,9 @@ fn ordered_relocation_writes_one_full_destination_image_before_flush() -> Result
     assert_eq!(written_offset.get(), offset);
     assert_eq!(buffer.as_slice(), expected);
     let writes = suspended.complete(fixture.disk.complete(request)?)?;
-    let next = fixture.disk.filesystem_fence(writes)?;
-    let payload = fixture.disk.sequence(next)?;
-    let commit = fixture.disk.transfer(payload.submit())?;
-    let durability = fixture.disk.transfer(commit.submit())?;
-    let (flush, pending) = durability.submit();
-    let durable = pending.complete(fixture.disk.complete(flush)?)?;
-    let (epoch, checkpoint) = durable
-        .publish(
-            fixture
-                .coordinator
-                .acquire_visibility(ticket)
-                .ok_or(Error::ClusterReferenceConflict)?,
-            &mut fixture.coordinator,
-        )
-        .map_err(|(error, _)| error)?
-        .into_parts();
-    fixture.cache.publish(&epoch);
-    fixture.epoch = epoch;
-    drop(checkpoint);
+    let written = fixture.disk.sequence(writes)?;
+    fixture.join(written, lease)?;
+    fixture.commit()?;
     fixture.remount()?;
 
     let mut actual = [0; 4096];
@@ -302,21 +273,12 @@ fn zero_retirement_does_not_modify_the_old_file_before_commit() -> Result<()> {
         resolved.completion_durability(),
         MutationCompletionDurability::HomeCheckpoint
     );
-    let prepared = resolved
-        .reserve(
-            fixture.coordinator.grant_intent(ticket),
-            &fixture.coordinator,
-        )?
-        .prepare_commit(
-            fixture
-                .coordinator
-                .acquire_commit(ticket)?
-                .ok_or(Error::ClusterReferenceConflict)?,
-            &mut fixture.coordinator,
-            &fixture.epoch,
-            &mut fixture.cache,
-        )?;
-    let payload = fixture.disk.sequence(prepared.start())?;
+    let reserved = fixture.reserve(resolved)?;
+    let (writes, lease) = fixture.prepare_writes(reserved, None)?;
+    let written = fixture.disk.sequence(writes)?;
+    fixture.join(written, lease)?;
+    let transaction = fixture.start_commit()?;
+    let payload = fixture.disk.sequence(transaction)?;
     assert_eq!(fixture.disk.filesystem.get(home), Some(&b'a'));
     drop(payload);
     fixture.remount()?;
@@ -455,24 +417,8 @@ fn zero_policy_checkpoints_an_external_xattr_retired_in_the_same_pass() -> Resul
         resolved.completion_durability(),
         MutationCompletionDurability::HomeCheckpoint
     );
-    let ready = resolved
-        .reserve(
-            fixture.coordinator.grant_intent(ticket),
-            &fixture.coordinator,
-        )?
-        .prepare_commit(
-            fixture
-                .coordinator
-                .acquire_commit(ticket)?
-                .ok_or(Error::ClusterReferenceConflict)?,
-            &mut fixture.coordinator,
-            &fixture.epoch,
-            &mut fixture.cache,
-        )?;
-    fixture.epoch =
-        fixture
-            .disk
-            .commit(&mut fixture.coordinator, &mut fixture.cache, ticket, ready)?;
+    let reserved = fixture.reserve(resolved)?;
+    fixture.apply(reserved)?;
     fixture.remount()?;
     assert_eq!(fixture.epoch.geometry().free_cluster_count(), free);
     assert!(
@@ -568,24 +514,8 @@ fn zero_deallocation_unlinks_a_fragmented_file_and_checkpoints_its_leaf() -> Res
         resolved.completion_durability(),
         MutationCompletionDurability::HomeCheckpoint
     );
-    let ready = resolved
-        .reserve(
-            fixture.coordinator.grant_intent(ticket),
-            &fixture.coordinator,
-        )?
-        .prepare_commit(
-            fixture
-                .coordinator
-                .acquire_commit(ticket)?
-                .ok_or(Error::ClusterReferenceConflict)?,
-            &mut fixture.coordinator,
-            &fixture.epoch,
-            &mut fixture.cache,
-        )?;
-    fixture.epoch =
-        fixture
-            .disk
-            .commit(&mut fixture.coordinator, &mut fixture.cache, ticket, ready)?;
+    let reserved = fixture.reserve(resolved)?;
+    fixture.apply(reserved)?;
     for remount in [false, true] {
         if remount {
             fixture.remount()?;

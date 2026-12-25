@@ -19,21 +19,8 @@ fn inline_growth_orders_one_padded_prefix_then_the_appended_bytes() -> Result<()
             pass.write_file_range(selected, FileOffset::from_bytes(1), &appended)
         },
     )?;
-    let prepared = resolved
-        .reserve(
-            fixture.coordinator.grant_intent(ticket),
-            &fixture.coordinator,
-        )?
-        .prepare_commit(
-            fixture
-                .coordinator
-                .acquire_commit(ticket)?
-                .ok_or(Error::ClusterReferenceConflict)?,
-            &mut fixture.coordinator,
-            &fixture.epoch,
-            &mut fixture.cache,
-        )?;
-    let mut writes = prepared.start();
+    let reserved = fixture.reserve(resolved)?;
+    let (mut writes, lease) = fixture.prepare_writes(reserved, None)?;
     let mut prefix = vec![0_u8; 4096];
     *prefix.first_mut().ok_or(Error::DeviceRange)? = b'a';
     let mut base = None;
@@ -62,25 +49,9 @@ fn inline_growth_orders_one_padded_prefix_then_the_appended_bytes() -> Result<()
         assert_eq!(buffer.as_slice(), expected);
         writes = suspended.complete(fixture.disk.complete(request)?)?;
     }
-    let payloads = fixture.disk.filesystem_fence(writes)?;
-    let payloads = fixture.disk.sequence(payloads)?;
-    let commit = fixture.disk.transfer(payloads.submit())?;
-    let durability = fixture.disk.transfer(commit.submit())?;
-    let (commit_flush, pending) = durability.submit();
-    let durable = pending.complete(fixture.disk.complete(commit_flush)?)?;
-    let (epoch, checkpoint) = durable
-        .publish(
-            fixture
-                .coordinator
-                .acquire_visibility(ticket)
-                .ok_or(Error::ClusterReferenceConflict)?,
-            &mut fixture.coordinator,
-        )
-        .map_err(|(error, _)| error)?
-        .into_parts();
-    fixture.cache.publish(&epoch);
-    fixture.epoch = epoch;
-    drop(checkpoint);
+    let written = fixture.disk.sequence(writes)?;
+    fixture.join(written, lease)?;
+    fixture.commit()?;
     fixture.remount()?;
     let mut actual = [0; 202];
     assert_eq!(
@@ -117,22 +88,9 @@ fn fresh_ordered_hole_emits_one_padded_block_before_journal_persistence() -> Res
                 Ok(())
             },
         )?;
-        let prepared = resolved
-            .reserve(
-                fixture.coordinator.grant_intent(ticket),
-                &fixture.coordinator,
-            )?
-            .prepare_commit(
-                fixture
-                    .coordinator
-                    .acquire_commit(ticket)?
-                    .ok_or(Error::ClusterReferenceConflict)?,
-                &mut fixture.coordinator,
-                &fixture.epoch,
-                &mut fixture.cache,
-            )?;
-        let StorageRequestSequenceStep::Submit { request, suspended } = prepared.start().advance()
-        else {
+        let reserved = fixture.reserve(resolved)?;
+        let (writes, lease) = fixture.prepare_writes(reserved, None)?;
+        let StorageRequestSequenceStep::Submit { request, suspended } = writes.advance() else {
             return Err(Error::DeviceIo);
         };
         let StorageRequest::Write {
@@ -175,24 +133,9 @@ fn fresh_ordered_hole_emits_one_padded_block_before_journal_persistence() -> Res
             *expected.get_mut(14).ok_or(Error::DeviceRange)? = b'Q';
             writes = suspended.complete(fixture.disk.complete(request)?)?;
         }
-        let payloads = fixture.disk.filesystem_fence(writes)?;
-        let payloads = fixture.disk.sequence(payloads)?;
-        let commit = fixture.disk.transfer(payloads.submit())?;
-        let durability = fixture.disk.transfer(commit.submit())?;
-        let (commit_flush, pending) = durability.submit();
-        let durable = pending.complete(fixture.disk.complete(commit_flush)?)?;
-        let (epoch, checkpoint) = durable
-            .publish(
-                fixture
-                    .coordinator
-                    .acquire_visibility(ticket)
-                    .ok_or(Error::ClusterReferenceConflict)?,
-                &mut fixture.coordinator,
-            )
-            .map_err(|(error, _)| error)?
-            .into_parts();
-        fixture.cache.publish(&epoch);
-        fixture.epoch = epoch;
+        let written = fixture.disk.sequence(writes)?;
+        fixture.join(written, lease)?;
+        fixture.commit()?;
 
         let mut actual = vec![0xff_u8; 4096];
         assert_eq!(
@@ -201,7 +144,6 @@ fn fresh_ordered_hole_emits_one_padded_block_before_journal_persistence() -> Res
         );
         assert_eq!(actual, expected);
         // Recover the durable journal without first writing the outstanding home metadata.
-        drop(checkpoint);
         fixture.remount()?;
         actual.fill(0xff);
         assert_eq!(
@@ -247,24 +189,15 @@ fn incomplete_data_or_journal_batch_cannot_publish_file_growth() -> Result<()> {
                 pass.write_file_range(selected, FileOffset::from_bytes(4096), &data)
             },
         )?;
-        let prepared = resolved
-            .reserve(
-                fixture.coordinator.grant_intent(ticket),
-                &fixture.coordinator,
-            )?
-            .prepare_commit(
-                fixture
-                    .coordinator
-                    .acquire_commit(ticket)?
-                    .ok_or(Error::ClusterReferenceConflict)?,
-                &mut fixture.coordinator,
-                &fixture.epoch,
-                &mut fixture.cache,
-            )?;
+        let reserved = fixture.reserve(resolved)?;
+        let (writes, lease) = fixture.prepare_writes(reserved, None)?;
         let request = match target {
-            StorageTarget::Filesystem => interrupt_batch(&mut fixture.disk, prepared.start())?,
+            StorageTarget::Filesystem => interrupt_batch(&mut fixture.disk, writes)?,
             StorageTarget::ExternalJournal => {
-                let payloads = fixture.disk.ordered_data(prepared.start(), |_, _| Ok(()))?;
+                let written = fixture.disk.ordered_data(writes, |_, _| Ok(()))?;
+                fixture.join(written, lease)?;
+                let transaction = fixture.start_commit()?;
+                let payloads = fixture.disk.filesystem_fence(transaction)?;
                 interrupt_batch(&mut fixture.disk, payloads)?
             }
         };
@@ -311,54 +244,37 @@ fn incomplete_data_or_journal_batch_cannot_publish_file_growth() -> Result<()> {
     Ok(())
 }
 
+/// Accepts a label change without giving it a transaction yet.
+/// # Errors
+/// Returns admission, resolution or acceptance failure.
+fn accept_label(fixture: &mut Fixture, label: &[u8]) -> Result<()> {
+    fixture.edit(|pass| pass.set_volume_label(Ext4VolumeLabel::new(label)?))
+}
+
 /// Writes the label transaction through its commit record, stopping before the durability flush.
-/// The caller can supply a completion for that exact barrier without publishing the epoch.
+/// The caller can supply a completion for that exact barrier.
 ///
 /// # Errors
-/// Returns admission, label resolution, commit preparation or pre-barrier transfer failures.
-fn label_commit_barrier(fixture: &mut Fixture) -> Result<(u64, ext4_core::CommitDurability)> {
-    let ticket = fixture.coordinator.admit_mutation()?;
-    let (resolved, ()) = fixture.disk.resolve_change(
-        &fixture.profile,
-        &fixture.epoch,
-        &fixture.coordinator,
-        ticket,
-        &mut PlainCrypto,
-        |pass| pass.set_volume_label(Ext4VolumeLabel::new(b"committed")?),
-    )?;
-    let prepared = resolved
-        .reserve(
-            fixture.coordinator.grant_intent(ticket),
-            &fixture.coordinator,
-        )?
-        .prepare_commit(
-            fixture
-                .coordinator
-                .acquire_commit(ticket)?
-                .ok_or(Error::ClusterReferenceConflict)?,
-            &mut fixture.coordinator,
-            &fixture.epoch,
-            &mut fixture.cache,
-        )?;
-    let payloads = fixture.disk.sequence(prepared.start())?;
+/// Returns acceptance, commit preparation or pre-barrier transfer failures.
+fn label_commit_barrier(fixture: &mut Fixture) -> Result<CommitDurability> {
+    accept_label(fixture, b"committed")?;
+    let transaction = fixture.start_commit()?;
+    let payloads = fixture.disk.sequence(transaction)?;
     let commit = fixture.disk.transfer(payloads.submit())?;
-    Ok((ticket, fixture.disk.transfer(commit.submit())?))
+    fixture.disk.transfer(commit.submit())
 }
 
 /// Completes the label transaction's durability flush but leaves publication to the caller.
 ///
 /// # Errors
 /// Propagates preparation and I/O errors, including rejection of the flush completion.
-pub(super) fn durable_label_change(
-    fixture: &mut Fixture,
-) -> Result<(u64, ext4_core::DurableMutation)> {
-    let (ticket, barrier) = label_commit_barrier(fixture)?;
-    let (request, pending) = barrier.submit();
-    Ok((ticket, pending.complete(fixture.disk.complete(request)?)?))
+pub(super) fn durable_label_change(fixture: &mut Fixture) -> Result<CommittedTransaction> {
+    let (request, pending) = label_commit_barrier(fixture)?.submit();
+    pending.complete(fixture.disk.complete(request)?)
 }
 
 #[test]
-fn dirty_primary_label_resolves_without_a_second_lower_read() -> Result<()> {
+fn accepted_primary_label_resolves_without_a_second_lower_read() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let home = *fixture
         .disk
@@ -366,20 +282,12 @@ fn dirty_primary_label_resolves_without_a_second_lower_read() -> Result<()> {
         .first_chunk::<4096>()
         .ok_or(Error::DeviceRange)?;
     let label = Ext4VolumeLabel::new(b"committed")?;
-    let (ticket, durable) = durable_label_change(&mut fixture)?;
-    let visibility = fixture
-        .coordinator
-        .acquire_visibility(ticket)
-        .ok_or(Error::ClusterReferenceConflict)?;
-    let (dirty, checkpoint) = durable
-        .publish(visibility, &mut fixture.coordinator)
-        .map_err(|(error, _durable)| error)?
-        .into_parts();
-    assert_eq!(dirty.identity().label(), label);
-    assert_eq!(fixture.disk.filesystem.first_chunk::<4096>(), Some(&home));
-
-    // A second resolution may use the published overlay, but cannot commit before checkpoint.
     let effects = fixture.disk.storage_effects;
+    accept_label(&mut fixture, b"committed")?;
+    assert_eq!(fixture.epoch.identity().label(), label);
+    assert_eq!(fixture.disk.storage_effects, effects);
+
+    // The accepted image alone satisfies the next resolution.
     let next = fixture.coordinator.admit_mutation()?;
     let mut ready =
         MutationResolveOperation::new(&fixture.profile).accept(StorageEvent::Admitted)?;
@@ -387,20 +295,21 @@ fn dirty_primary_label_resolves_without_a_second_lower_read() -> Result<()> {
     let mut crypto = PlainCrypto;
     let result = {
         let mut pass = ready.begin_pass(
-            fixture.coordinator.mutation_context(cache.access(&dirty))?,
+            fixture
+                .coordinator
+                .mutation_context(cache.access(&fixture.epoch))?,
             Ext4Timestamp::from_seconds(3),
             &mut crypto,
         )?;
-        pass.set_volume_label(Ext4VolumeLabel::new(b"not-committed")?)?;
+        pass.set_volume_label(Ext4VolumeLabel::new(b"not-accepted")?)?;
         pass.resolve(next, &fixture.coordinator)
     };
     let MutationResolveTransition::Complete(resolved) = ready.finish(result) else {
         return Err(Error::DeviceIo);
     };
     drop(resolved?);
-    assert!(fixture.coordinator.acquire_commit(next)?.is_none());
-    assert_eq!(fixture.disk.storage_effects, effects);
-    drop(checkpoint);
+    fixture.commit()?;
+    assert_eq!(fixture.disk.filesystem.first_chunk::<4096>(), Some(&home));
     fixture.remount()?;
     assert_eq!(fixture.epoch.identity().label(), label);
     Ok(())
@@ -410,7 +319,7 @@ fn dirty_primary_label_resolves_without_a_second_lower_read() -> Result<()> {
 fn failed_or_foreign_commit_flush_cannot_publish() -> Result<()> {
     for wrong_target in [false, true] {
         let mut fixture = Fixture::new()?;
-        let (_ticket, barrier) = label_commit_barrier(&mut fixture)?;
+        let barrier = label_commit_barrier(&mut fixture)?;
         let (request, pending) = barrier.submit();
         let completion = if wrong_target {
             let foreign = match request {
@@ -430,56 +339,60 @@ fn failed_or_foreign_commit_flush_cannot_publish() -> Result<()> {
             )
         };
         assert!(matches!(pending.complete(completion), Err(Error::DeviceIo)));
+        // The lost step keeps the lane, so no later change can pretend to be durable.
         assert!(!fixture.coordinator.publication_is_idle());
-        assert!(
-            fixture
-                .coordinator
-                .acquire_checkpoint(fixture.epoch.sequence())
-                .is_none()
-        );
+        let goal = JournalGoal::Committed(fixture.epoch.sequence());
+        assert!(!fixture.coordinator.has_reached(goal));
+        assert!(matches!(
+            fixture.coordinator.advance_journal(goal, &fixture.epoch)?,
+            JournalWork::Busy
+        ));
     }
     Ok(())
 }
 
 #[test]
-fn revoked_session_rejects_issued_commit_and_cached_reads() -> Result<()> {
+fn revoked_session_rejects_written_mutations_and_cached_reads() -> Result<()> {
     let mut fixture = Fixture::new()?;
+    let file = fixture.a;
     let ticket = fixture.coordinator.admit_mutation()?;
-    let (resolved, ()) = fixture.disk.resolve_change(
-        &fixture.profile,
-        &fixture.epoch,
-        &fixture.coordinator,
-        ticket,
-        &mut PlainCrypto,
-        |pass| pass.set_volume_label(Ext4VolumeLabel::new(b"uncommitted")?),
-    )?;
-    let reserved = resolved.reserve(
-        fixture.coordinator.grant_intent(ticket),
-        &fixture.coordinator,
-    )?;
-    let commit = fixture
-        .coordinator
-        .acquire_commit(ticket)?
-        .ok_or(Error::ClusterReferenceConflict)?;
+    let mut overwrite = || {
+        fixture
+            .disk
+            .resolve_change(
+                &fixture.profile,
+                &fixture.epoch,
+                &fixture.coordinator,
+                ticket,
+                &mut PlainCrypto,
+                |pass| {
+                    let file = pass.file(file)?;
+                    pass.write_file_range(file, FileOffset::ZERO, b"c")
+                },
+            )
+            .map(|(resolved, ())| resolved)
+    };
+    let (first, second) = (overwrite()?, overwrite()?);
+    let unwritten = fixture.reserve(first)?;
+    let reserved = fixture.reserve(second)?;
+    let (writes, lease) = fixture.prepare_writes(reserved, None)?;
+    let written = fixture.disk.sequence(writes)?;
     let effects = fixture.disk.storage_effects;
+    let sequence = fixture.epoch.sequence();
     fixture.coordinator.revoke_media_ownership();
     assert!(matches!(
-        reserved.prepare_commit(
-            commit,
-            &mut fixture.coordinator,
-            &fixture.epoch,
-            &mut fixture.cache
-        ),
+        fixture.prepare_writes(unwritten, None),
         Err(Error::MmpOwnershipLost)
     ));
+    assert!(matches!(
+        fixture.join(written, lease),
+        Err(Error::MmpOwnershipLost)
+    ));
+    assert_eq!(fixture.epoch.sequence(), sequence);
     assert_eq!(
         fixture.coordinator.admit_mutation(),
         Err(Error::MmpOwnershipLost)
     );
-    assert!(matches!(
-        fixture.coordinator.acquire_commit(ticket),
-        Err(Error::MmpOwnershipLost)
-    ));
     assert!(matches!(
         fixture
             .coordinator
@@ -491,233 +404,119 @@ fn revoked_session_rejects_issued_commit_and_cached_reads() -> Result<()> {
 }
 
 #[test]
-fn revoked_session_retains_durable_commit_for_fresh_mount_recovery() -> Result<()> {
+fn revoked_session_starts_no_commit_of_accepted_changes() -> Result<()> {
     let mut fixture = Fixture::new()?;
-    let (ticket, durable) = durable_label_change(&mut fixture)?;
-    let visibility = fixture
-        .coordinator
-        .acquire_visibility(ticket)
-        .ok_or(Error::ClusterReferenceConflict)?;
+    accept_label(&mut fixture, b"accepted")?;
     let effects = fixture.disk.storage_effects;
     fixture.coordinator.revoke_media_ownership();
-    let (error, durable) = durable
-        .publish(visibility, &mut fixture.coordinator)
-        .err()
-        .ok_or(Error::DeviceIo)?;
-    assert_eq!(error, Error::MmpOwnershipLost);
-    assert!(fixture.coordinator.acquire_visibility(ticket).is_none());
+    assert_eq!(fixture.commit(), Err(Error::MmpOwnershipLost));
+    assert!(!fixture.coordinator.publication_is_idle());
     assert_eq!(fixture.disk.storage_effects, effects);
-    drop(durable);
-    let (_, epoch, _, _mmp) = fixture.disk.mount(MountAccess::ReadWrite)?.into_parts();
+    fixture.remount()?;
+    assert_ne!(
+        fixture.epoch.identity().label(),
+        Ext4VolumeLabel::new(b"accepted")?
+    );
+    Ok(())
+}
+
+#[test]
+fn revoked_session_leaves_a_durable_commit_to_mount_recovery() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let durable = durable_label_change(&mut fixture)?;
+    let effects = fixture.disk.storage_effects;
+    fixture.coordinator.revoke_media_ownership();
     assert_eq!(
-        epoch.identity().label(),
+        durable.publish(&mut fixture.coordinator),
+        Err(Error::MmpOwnershipLost)
+    );
+    assert!(
+        !fixture
+            .coordinator
+            .has_reached(JournalGoal::Committed(fixture.epoch.sequence()))
+    );
+    assert_eq!(fixture.disk.storage_effects, effects);
+    fixture.remount()?;
+    assert_eq!(
+        fixture.epoch.identity().label(),
         Ext4VolumeLabel::new(b"committed")?
     );
     Ok(())
 }
 
 #[test]
-fn revoked_session_rejects_an_issued_checkpoint_grant() -> Result<()> {
+fn revoked_session_starts_no_checkpoint_of_committed_changes() -> Result<()> {
     let mut fixture = Fixture::new()?;
-    let (ticket, durable) = durable_label_change(&mut fixture)?;
-    let visibility = fixture
-        .coordinator
-        .acquire_visibility(ticket)
-        .ok_or(Error::ClusterReferenceConflict)?;
-    let (epoch, checkpoint) = durable
-        .publish(visibility, &mut fixture.coordinator)
-        .map_err(|(error, _durable)| error)?
-        .into_parts();
-    let lease = fixture
-        .coordinator
-        .acquire_checkpoint(epoch.sequence())
-        .ok_or(Error::ClusterReferenceConflict)?;
+    accept_label(&mut fixture, b"committed")?;
+    fixture.commit()?;
     let effects = fixture.disk.storage_effects;
     fixture.coordinator.revoke_media_ownership();
-    let (error, checkpoint) = checkpoint
-        .start(lease, &fixture.coordinator)
-        .err()
-        .ok_or(Error::DeviceIo)?;
-    assert_eq!(error, Error::MmpOwnershipLost);
-    assert!(
-        fixture
-            .coordinator
-            .acquire_checkpoint(epoch.sequence())
-            .is_none()
-    );
+    assert_eq!(fixture.checkpoint(), Err(Error::MmpOwnershipLost));
     assert_eq!(fixture.disk.storage_effects, effects);
-    drop(checkpoint);
     Ok(())
 }
 
 #[test]
 fn revoked_session_rejects_completed_checkpoint_publication() -> Result<()> {
     let mut fixture = Fixture::new()?;
-    let (ticket, durable) = durable_label_change(&mut fixture)?;
-    let visibility = fixture
-        .coordinator
-        .acquire_visibility(ticket)
-        .ok_or(Error::ClusterReferenceConflict)?;
-    let (epoch, checkpoint) = durable
-        .publish(visibility, &mut fixture.coordinator)
-        .map_err(|(error, _durable)| error)?
-        .into_parts();
-    let lease = fixture
-        .coordinator
-        .acquire_checkpoint(epoch.sequence())
-        .ok_or(Error::ClusterReferenceConflict)?;
-    let sequence = checkpoint
-        .start(lease, &fixture.coordinator)
-        .map_err(|(error, _checkpoint)| error)?;
-    let home = fixture.disk.sequence(sequence)?;
-    let ext4_core::HomeBlockCompletion::Retire(record) = fixture.disk.transfer(home.submit())?
-    else {
-        return Err(Error::JournalCorrupt);
-    };
-    let barrier = fixture.disk.transfer(record.submit())?;
-    let (request, pending) = barrier.submit();
-    let publication = pending.complete(fixture.disk.complete(request)?)?;
+    accept_label(&mut fixture, b"committed")?;
+    fixture.commit()?;
+    let checkpoint = fixture.start_checkpoint()?;
+    let publication = fixture.disk.write_homes(checkpoint)?;
     let effects = fixture.disk.storage_effects;
     fixture.coordinator.revoke_media_ownership();
     let (error, publication) = publication
-        .publish(&mut fixture.coordinator)
+        .publish(&mut fixture.coordinator, &fixture.epoch)
         .err()
         .ok_or(Error::DeviceIo)?;
     assert_eq!(error, Error::MmpOwnershipLost);
     assert!(!fixture.coordinator.publication_is_idle());
-    assert!(matches!(
-        fixture.coordinator.acquire_commit(ticket),
-        Err(Error::MmpOwnershipLost)
-    ));
     assert_eq!(fixture.disk.storage_effects, effects);
     drop(publication);
     Ok(())
 }
 
 #[test]
-fn durable_publications_retain_state_after_mismatched_authority() -> Result<()> {
+fn journal_steps_publish_only_in_their_own_mount() -> Result<()> {
     let mut origin = Fixture::new()?;
     let mut other = Fixture::new()?;
-    let ticket = origin.coordinator.admit_mutation()?;
-    let (resolved, ()) = origin.disk.resolve_change(
-        &origin.profile,
-        &origin.epoch,
-        &origin.coordinator,
-        ticket,
-        &mut PlainCrypto,
-        |pass| pass.set_volume_label(Ext4VolumeLabel::new(b"scoped")?),
-    )?;
-    let prepared = resolved
-        .reserve(origin.coordinator.grant_intent(ticket), &origin.coordinator)?
-        .prepare_commit(
-            origin
-                .coordinator
-                .acquire_commit(ticket)?
-                .ok_or(ext4_core::Error::ClusterReferenceConflict)?,
-            &mut origin.coordinator,
-            &origin.epoch,
-            &mut origin.cache,
-        )?;
-    let payload = origin.disk.sequence(prepared.start())?;
-    let record = origin.disk.transfer(payload.submit())?;
-    let barrier = origin.disk.transfer(record.submit())?;
-    let (request, pending) = barrier.submit();
-    let durable = pending.complete(origin.disk.complete(request)?)?;
-    let other_ticket = other.coordinator.admit_mutation()?;
-    let (other_resolved, ()) = other.disk.resolve_change(
-        &other.profile,
-        &other.epoch,
-        &other.coordinator,
-        other_ticket,
-        &mut PlainCrypto,
-        |pass| pass.set_volume_label(Ext4VolumeLabel::new(b"other")?),
-    )?;
-    let other_prepared = other_resolved
-        .reserve(
-            other.coordinator.grant_intent(other_ticket),
-            &other.coordinator,
-        )?
-        .prepare_commit(
-            other
-                .coordinator
-                .acquire_commit(other_ticket)?
-                .ok_or(Error::ClusterReferenceConflict)?,
-            &mut other.coordinator,
-            &other.epoch,
-            &mut other.cache,
-        )?;
+    accept_label(&mut other, b"other")?;
+    let _other_commit = other.start_commit()?;
+    // The same change of another mount has the same epoch number, but not the same owner.
+    accept_label(&mut origin, b"scoped")?;
+    assert_eq!(origin.epoch.sequence(), other.epoch.sequence());
+    let first = origin.start_commit()?;
+    let foreign = origin.disk.log(first)?;
     let effects = origin.disk.storage_effects;
-    let (error, durable) = durable
-        .publish(
-            other
-                .coordinator
-                .acquire_visibility(other_ticket)
-                .ok_or(ext4_core::Error::ClusterReferenceConflict)?,
-            &mut other.coordinator,
-        )
-        .err()
-        .ok_or(Error::DeviceIo)?;
-    assert_eq!(error, Error::ClusterReferenceConflict);
-    other_prepared
-        .abort(&mut other.coordinator)
-        .map_err(|(error, _prepared)| error)?;
-    let wrong_ticket = origin.coordinator.admit_mutation()?;
-    assert!(
-        origin
-            .coordinator
-            .acquire_visibility(wrong_ticket)
-            .is_none()
+    assert_eq!(
+        foreign.publish(&mut other.coordinator),
+        Err(Error::ClusterReferenceConflict)
     );
-    let (epoch, checkpoint) = durable
-        .publish(
-            origin
-                .coordinator
-                .acquire_visibility(ticket)
-                .ok_or(ext4_core::Error::ClusterReferenceConflict)?,
-            &mut origin.coordinator,
-        )
-        .map_err(|(error, _durable)| error)?
-        .into_parts();
-    assert_eq!(origin.disk.storage_effects, effects);
-    assert_eq!(epoch.identity().label(), Ext4VolumeLabel::new(b"scoped")?);
-    assert!(
+    assert!(matches!(
         other
             .coordinator
-            .acquire_checkpoint(epoch.sequence())
-            .is_none()
-    );
-    assert!(origin.coordinator.acquire_commit(wrong_ticket)?.is_none());
-    let sequence = checkpoint
-        .start(
-            origin
-                .coordinator
-                .acquire_checkpoint(epoch.sequence())
-                .ok_or(ext4_core::Error::ClusterReferenceConflict)?,
-            &origin.coordinator,
-        )
-        .map_err(|(error, _checkpoint)| error)?;
-    let home = origin.disk.sequence(sequence)?;
-    let ext4_core::HomeBlockCompletion::Retire(record) = origin.disk.transfer(home.submit())?
-    else {
-        return Err(Error::JournalCorrupt);
-    };
-    let barrier = origin.disk.transfer(record.submit())?;
-    let (request, pending) = barrier.submit();
-    let publication = pending.complete(origin.disk.complete(request)?)?;
-    let effects = origin.disk.storage_effects;
+            .advance_journal(JournalGoal::Committed(other.epoch.sequence()), &other.epoch)?,
+        JournalWork::Busy
+    ));
+
+    origin.remount()?;
+    accept_label(&mut origin, b"checkpoint")?;
+    origin.commit()?;
+    let checkpoint = origin.start_checkpoint()?;
+    let publication = origin.disk.write_homes(checkpoint)?;
+    assert!(origin.disk.storage_effects > effects);
     let (error, publication) = publication
-        .publish(&mut other.coordinator)
+        .publish(&mut other.coordinator, &other.epoch)
         .err()
         .ok_or(Error::DeviceIo)?;
     assert_eq!(error, Error::ClusterReferenceConflict);
     origin.epoch = publication
-        .publish(&mut origin.coordinator)
+        .publish(&mut origin.coordinator, &origin.epoch)
         .map_err(|(error, _publication)| error)?;
-    assert_eq!(origin.disk.storage_effects, effects);
-    origin.remount()?;
+    assert!(origin.coordinator.publication_is_idle());
     assert_eq!(
         origin.epoch.identity().label(),
-        Ext4VolumeLabel::new(b"scoped")?
+        Ext4VolumeLabel::new(b"checkpoint")?
     );
     Ok(())
 }
@@ -738,24 +537,10 @@ fn sparse_extension_zeroes_initialized_storage_after_interrupted_write() -> Resu
             pass.write_file_range(target, FileOffset::from_bytes(1), b"SECRET")
         },
     )?;
-    let prepared = resolved
-        .reserve(
-            fixture.coordinator.grant_intent(ticket),
-            &fixture.coordinator,
-        )?
-        .prepare_commit(
-            fixture
-                .coordinator
-                .acquire_commit(ticket)?
-                .ok_or(ext4_core::Error::ClusterReferenceConflict)?,
-            &mut fixture.coordinator,
-            &fixture.epoch,
-            &mut fixture.cache,
-        )?;
-    {
-        let _payload_sequence = fixture.disk.ordered_data(prepared.start(), |_, _| Ok(()))?;
-        // A crash loses preparation and publication state after data reaches its home block.
-    }
+    let reserved = fixture.reserve(resolved)?;
+    // A crash loses the mutation after its data reached the initialized block.
+    let (writes, _lease) = fixture.prepare_writes(reserved, None)?;
+    drop(fixture.disk.ordered_data(writes, |_, _| Ok(()))?);
     let (profile, epoch, coordinator, _mmp) =
         fixture.disk.mount(MountAccess::ReadWrite)?.into_parts();
     fixture.profile = profile;
@@ -877,41 +662,9 @@ fn check_journaled_overwrite_visibility(edit: JournaledEdit) -> Result<()> {
             }
         },
     )?;
-    let ready = resolved
-        .reserve(
-            fixture.coordinator.grant_intent(ticket),
-            &fixture.coordinator,
-        )?
-        .prepare_commit(
-            fixture
-                .coordinator
-                .acquire_commit(ticket)?
-                .ok_or(ext4_core::Error::ClusterReferenceConflict)?,
-            &mut fixture.coordinator,
-            &fixture.epoch,
-            &mut fixture.cache,
-        )?;
-    let payload = fixture.disk.sequence(ready.start())?;
-    let commit_record = fixture.disk.transfer(payload.submit())?;
-    let durability = fixture.disk.transfer(commit_record.submit())?;
-    let (request, pending) = durability.submit();
-    let durable = pending.complete(fixture.disk.complete(request)?)?;
-    assert_eq!(
-        fixture.disk.filesystem.get(home_bytes.clone()),
-        Some(before)
-    );
-    let (epoch, checkpoint) = durable
-        .publish(
-            fixture
-                .coordinator
-                .acquire_visibility(ticket)
-                .ok_or(ext4_core::Error::ClusterReferenceConflict)?,
-            &mut fixture.coordinator,
-        )
-        .map_err(|(error, _durable)| error)?
-        .into_parts();
-    fixture.epoch = epoch;
-    fixture.cache.publish(&fixture.epoch);
+    let reserved = fixture.reserve(resolved)?;
+    fixture.accept(reserved, None)?;
+    fixture.commit()?;
     let read_result = |fixture: &mut Fixture, bytes: &mut [u8]| {
         fixture.read(|pass| pass.read_file(file, FileOffset::from_bytes(read_offset), bytes))
     };
@@ -925,28 +678,7 @@ fn check_journaled_overwrite_visibility(edit: JournaledEdit) -> Result<()> {
         fixture.disk.filesystem.get(home_bytes.clone()),
         Some(before)
     );
-    let home_writes = fixture.disk.sequence(
-        checkpoint
-            .start(
-                fixture
-                    .coordinator
-                    .acquire_checkpoint(fixture.epoch.sequence())
-                    .ok_or(ext4_core::Error::ClusterReferenceConflict)?,
-                &fixture.coordinator,
-            )
-            .map_err(|(error, _checkpoint)| error)?,
-    )?;
-    let ext4_core::HomeBlockCompletion::Retire(clean_record) =
-        fixture.disk.transfer(home_writes.submit())?
-    else {
-        return Err(Error::JournalCorrupt);
-    };
-    let clean_durability = fixture.disk.transfer(clean_record.submit())?;
-    let (request, pending) = clean_durability.submit();
-    let clean = pending.complete(fixture.disk.complete(request)?)?;
-    fixture.epoch = clean
-        .publish(&mut fixture.coordinator)
-        .map_err(|(error, _publication)| error)?;
+    fixture.checkpoint()?;
     assert_eq!(fixture.disk.filesystem.get(home_bytes), Some(after_home));
     fixture.remount()?;
     bytes.fill(0);
@@ -959,78 +691,38 @@ fn check_journaled_overwrite_visibility(edit: JournaledEdit) -> Result<()> {
 }
 
 #[test]
-fn journal_acquisition_revocation_and_preparation_are_exclusive() -> Result<()> {
+fn one_owner_at_a_time_writes_the_journal_while_changes_keep_joining() -> Result<()> {
     let mut fixture = Fixture::new()?;
-    let ticket = fixture.coordinator.admit_mutation()?;
-    let resolve = |fixture: &mut Fixture| -> Result<ReservedMutation> {
-        let (resolved, ()) = fixture.disk.resolve_change(
-            &fixture.profile,
-            &fixture.epoch,
-            &fixture.coordinator,
-            ticket,
-            &mut PlainCrypto,
-            |pass| pass.set_volume_label(Ext4VolumeLabel::new(b"exclusive")?),
-        )?;
-        resolved.reserve(
-            fixture.coordinator.grant_intent(ticket),
-            &fixture.coordinator,
-        )
-    };
-    let old = fixture
-        .coordinator
-        .acquire_commit(ticket)?
-        .ok_or(Error::DeviceIo)?;
-    assert!(fixture.coordinator.acquire_commit(ticket)?.is_none());
-    let cancelled = old.acquisition();
-    fixture.coordinator.revoke_unprepared_commit(cancelled);
-    let current = fixture
-        .coordinator
-        .acquire_commit(ticket)?
-        .ok_or(Error::DeviceIo)?;
-    let acquired = current.acquisition();
-    fixture.coordinator.revoke_unprepared_commit(cancelled);
-    assert!(fixture.coordinator.acquire_commit(ticket)?.is_none());
-    assert!(matches!(
-        resolve(&mut fixture)?.prepare_commit(
-            old,
-            &mut fixture.coordinator,
-            &fixture.epoch,
-            &mut fixture.cache
-        ),
-        Err(Error::ClusterReferenceConflict)
-    ));
-    let prepared = resolve(&mut fixture)?.prepare_commit(
-        current,
-        &mut fixture.coordinator,
-        &fixture.epoch,
-        &mut fixture.cache,
-    )?;
-    fixture.coordinator.revoke_unprepared_commit(acquired);
-    assert!(fixture.coordinator.acquire_commit(ticket)?.is_none());
-    prepared
-        .abort(&mut fixture.coordinator)
-        .map_err(|(error, _prepared)| error)?;
-    assert!(fixture.coordinator.publication_is_idle());
-    let foreign = Fixture::new()?;
-    let reserved = resolve(&mut fixture)?;
-    let grant = fixture
-        .coordinator
-        .acquire_commit(ticket)?
-        .ok_or(Error::DeviceIo)?;
-    assert!(matches!(
-        reserved.prepare_commit(
-            grant,
-            &mut fixture.coordinator,
-            &foreign.epoch,
-            &mut fixture.cache
-        ),
-        Err(Error::ClusterReferenceConflict)
-    ));
-    assert!(fixture.coordinator.publication_is_idle());
-    fixture.mutate(|pass| pass.set_volume_label(Ext4VolumeLabel::new(b"after-abort")?))?;
+    accept_label(&mut fixture, b"first")?;
+    let committed = JournalGoal::Committed(fixture.epoch.sequence());
+    let transaction = fixture.start_commit()?;
+
+    // The next transaction gathers changes while the first one is being written.
+    accept_label(&mut fixture, b"second")?;
+    let later = JournalGoal::Committed(fixture.epoch.sequence());
+    for goal in [committed, later] {
+        assert!(matches!(
+            fixture.coordinator.advance_journal(goal, &fixture.epoch)?,
+            JournalWork::Busy
+        ));
+    }
+    let durable = fixture.disk.log(transaction)?;
+    durable.publish(&mut fixture.coordinator)?;
+    assert!(fixture.coordinator.has_reached(committed));
+    assert!(!fixture.coordinator.has_reached(later));
+
+    // A crash here keeps exactly the first transaction.
+    let mut crashed = Disk::fixture();
+    crashed.filesystem.clone_from(&fixture.disk.filesystem);
+    crashed.journal.clone_from(&fixture.disk.journal);
+    let (_, epoch, _, _mmp) = crashed.mount(MountAccess::ReadWrite)?.into_parts();
+    assert_eq!(epoch.identity().label(), Ext4VolumeLabel::new(b"first")?);
+
+    fixture.commit()?;
+    fixture.remount()?;
     assert_eq!(
         fixture.epoch.identity().label(),
-        Ext4VolumeLabel::new(b"after-abort")?
+        Ext4VolumeLabel::new(b"second")?
     );
     Ok(())
 }

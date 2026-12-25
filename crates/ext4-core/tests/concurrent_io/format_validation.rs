@@ -122,7 +122,7 @@ fn journal_checksum_zero_does_not_disable_authentication() -> Result<()> {
 #[test]
 fn active_commit_checksum_failure_preserves_the_log() -> Result<()> {
     let mut fixture = Fixture::new()?;
-    let (_ticket, durable) = durable_label_change(&mut fixture)?;
+    let durable = durable_label_change(&mut fixture)?;
     drop(durable);
     let active_journal = fixture.disk.journal.clone();
     let sequence = active_journal.get(4120..4124).ok_or(Error::DeviceRange)?;

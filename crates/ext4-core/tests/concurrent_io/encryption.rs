@@ -681,24 +681,8 @@ fn encrypted_write_reads(
             }
         }
     };
-    let ready = resolved
-        .reserve(
-            fixture.coordinator.grant_intent(ticket),
-            &fixture.coordinator,
-        )?
-        .prepare_commit(
-            fixture
-                .coordinator
-                .acquire_commit(ticket)?
-                .ok_or(Error::ClusterReferenceConflict)?,
-            &mut fixture.coordinator,
-            &fixture.epoch,
-            &mut fixture.cache,
-        )?;
-    fixture.epoch =
-        fixture
-            .disk
-            .commit(&mut fixture.coordinator, &mut fixture.cache, ticket, ready)?;
+    let reserved = fixture.reserve(resolved)?;
+    fixture.apply(reserved)?;
     Ok(counts)
 }
 
@@ -800,59 +784,21 @@ fn encrypted_allocation_writes_read_only_partial_mapped_edges() -> Result<()> {
 /// Records the ordered filesystem sequence, then completes the normal barriers and checkpoint.
 fn checkpoint_encrypted_writes(
     fixture: &mut Fixture,
-    ticket: u64,
-    prepared: CommitReadyMutation,
+    reserved: ReservedMutation,
 ) -> Result<Vec<(usize, Vec<u8>)>> {
     let mut writes = Vec::new();
-    let next = fixture
-        .disk
-        .ordered_data(prepared.start(), |offset, buffer| {
-            assert!(!buffer.is_empty() && buffer.len().is_multiple_of(4096));
-            let mut position = usize::try_from(offset.get()).map_err(|_| Error::DeviceRange)?;
-            for unit in buffer.as_chunks::<4096>().0 {
-                writes.push((position, unit.to_vec()));
-                position = position.checked_add(4096).ok_or(Error::DeviceRange)?;
-            }
-            Ok(())
-        })?;
-    let payload = fixture.disk.sequence(next)?;
-    let commit = fixture.disk.transfer(payload.submit())?;
-    let durability = fixture.disk.transfer(commit.submit())?;
-    let (flush, pending) = durability.submit();
-    let durable = pending.complete(fixture.disk.complete(flush)?)?;
-    let (epoch, checkpoint) = durable
-        .publish(
-            fixture
-                .coordinator
-                .acquire_visibility(ticket)
-                .ok_or(Error::ClusterReferenceConflict)?,
-            &mut fixture.coordinator,
-        )
-        .map_err(|(error, _)| error)?
-        .into_parts();
-    fixture.cache.publish(&epoch);
-    let home = fixture.disk.sequence(
-        checkpoint
-            .start(
-                fixture
-                    .coordinator
-                    .acquire_checkpoint(epoch.sequence())
-                    .ok_or(Error::ClusterReferenceConflict)?,
-                &fixture.coordinator,
-            )
-            .map_err(|(error, _)| error)?,
-    )?;
-    let ext4_core::HomeBlockCompletion::Retire(record) = fixture.disk.transfer(home.submit())?
-    else {
-        return Err(Error::JournalCorrupt);
-    };
-    let durability = fixture.disk.transfer(record.submit())?;
-    let (flush, pending) = durability.submit();
-    let clean = pending.complete(fixture.disk.complete(flush)?)?;
-    fixture.epoch = clean
-        .publish(&mut fixture.coordinator)
-        .map_err(|(error, _)| error)?;
-    fixture.cache.publish(&fixture.epoch);
+    let (sequence, lease) = fixture.prepare_writes(reserved, None)?;
+    let written = fixture.disk.ordered_data(sequence, |offset, buffer| {
+        assert!(!buffer.is_empty() && buffer.len().is_multiple_of(4096));
+        let mut position = usize::try_from(offset.get()).map_err(|_| Error::DeviceRange)?;
+        for unit in buffer.as_chunks::<4096>().0 {
+            writes.push((position, unit.to_vec()));
+            position = position.checked_add(4096).ok_or(Error::DeviceRange)?;
+        }
+        Ok(())
+    })?;
+    fixture.join(written, lease)?;
+    fixture.checkpoint()?;
     Ok(writes)
 }
 
@@ -910,21 +856,8 @@ fn encrypted_holes_publish_only_complete_ordered_ciphertext_for_fresh_claims() -
                 pass.write_file_range(selected, FileOffset::from_bytes(13), payload)
             },
         )?;
-        let prepared = resolved
-            .reserve(
-                fixture.coordinator.grant_intent(ticket),
-                &fixture.coordinator,
-            )?
-            .prepare_commit(
-                fixture
-                    .coordinator
-                    .acquire_commit(ticket)?
-                    .ok_or(Error::ClusterReferenceConflict)?,
-                &mut fixture.coordinator,
-                &fixture.epoch,
-                &mut fixture.cache,
-            )?;
-        let writes = checkpoint_encrypted_writes(&mut fixture, ticket, prepared)?;
+        let mutation = fixture.reserve(resolved)?;
+        let writes = checkpoint_encrypted_writes(&mut fixture, mutation)?;
         // Compare the ordered writes with the actual contiguous mapping and checkpoint bytes.
         let length = fixture_u32(
             &fixture.disk.filesystem,
@@ -1148,18 +1081,8 @@ fn mount_keys_publish_without_storage_and_disappear_on_remount() -> Result<()> {
             .reserve(
                 fixture.coordinator.grant_intent(ticket),
                 &fixture.coordinator,
-            )?
-            .prepare(
-                fixture
-                    .coordinator
-                    .acquire_commit(ticket)?
-                    .ok_or(ext4_core::Error::ClusterReferenceConflict)?,
-                &mut fixture.coordinator,
-                &fixture.epoch,
             )?;
-    abandoned
-        .abort(&mut fixture.coordinator)
-        .map_err(|(error, _prepared)| error)?;
+    drop(abandoned);
     assert_eq!(fixture.epoch.sequence(), published);
     assert_eq!(
         fixture.epoch.fscrypt_key_presence(identifier),
@@ -1369,15 +1292,7 @@ fn key_removal_revokes_encrypted_reads_and_resolved_mutations() -> Result<()> {
         Err(Error::ClusterReferenceConflict)
     ));
     assert!(matches!(
-        reserved.prepare_commit(
-            fixture
-                .coordinator
-                .acquire_commit(reserved_ticket)?
-                .ok_or(ext4_core::Error::ClusterReferenceConflict)?,
-            &mut fixture.coordinator,
-            &fixture.epoch,
-            &mut fixture.cache
-        ),
+        fixture.prepare_writes(reserved, None),
         Err(Error::ClusterReferenceConflict)
     ));
     let completion = fixture.disk.complete(request)?;

@@ -1720,22 +1720,8 @@ fn consecutive_creates_use_the_published_allocation_metadata() -> Result<()> {
             }
         }
     };
-    let ready = resolved
-        .reserve(
-            fixture.coordinator.grant_intent(ticket),
-            &fixture.coordinator,
-        )?
-        .prepare_ordinary_commit(
-            fixture
-                .coordinator
-                .acquire_commit(ticket)?
-                .ok_or(Error::DeviceIo)?,
-            &mut fixture.coordinator,
-            &fixture.epoch,
-            &mut fixture.cache,
-        )?;
-    // Until publication the checkpoint has no authority to overwrite these homes.
-    // An overlapping lookup should see the cached old directory without lower I/O.
+    let reserved = fixture.reserve(resolved)?;
+    // Until acceptance an overlapping lookup sees the cached old directory without lower I/O.
     let lookup = EpochReadOperation::new(&fixture.profile).run(
         StorageEvent::Admitted,
         fixture
@@ -1748,10 +1734,7 @@ fn consecutive_creates_use_the_published_allocation_metadata() -> Result<()> {
         lookup,
         ReadTransition::Complete(Ok(ChildLookup::NotFound))
     ));
-    fixture.epoch =
-        fixture
-            .disk
-            .commit(&mut fixture.coordinator, &mut fixture.cache, ticket, ready)?;
+    fixture.apply(reserved)?;
     assert!(matches!(
         fixture.read(|pass| pass.lookup_child(DirectoryNodeId::ROOT, &name))?,
         ChildLookup::Found(child) if *child.node() == NodeId::File(file)
@@ -1863,21 +1846,9 @@ fn allocation_preserves_committed_owners_until_the_retirement_commit() -> Result
             pass.write_file_range(b, FileOffset::ZERO, b"NEW")
         },
     )?;
-    let prepared = resolved
-        .reserve(
-            fixture.coordinator.grant_intent(ticket),
-            &fixture.coordinator,
-        )?
-        .prepare_commit(
-            fixture
-                .coordinator
-                .acquire_commit(ticket)?
-                .ok_or(ext4_core::Error::ClusterReferenceConflict)?,
-            &mut fixture.coordinator,
-            &fixture.epoch,
-            &mut fixture.cache,
-        )?;
-    drop(fixture.disk.ordered_data(prepared.start(), |_, _| Ok(()))?);
+    let reserved = fixture.reserve(resolved)?;
+    let (writes, _lease) = fixture.prepare_writes(reserved, None)?;
+    drop(fixture.disk.ordered_data(writes, |_, _| Ok(()))?);
     fixture.remount()?;
     for (file, expected) in [(a, b'a'), (b, b'b')] {
         let mut output = [0; 1];
@@ -2013,19 +1984,7 @@ fn final_unlink_publishes_retirement_before_inode_reuse() -> Result<()> {
             )),
             !final_link
         );
-        let ready = reserved.prepare_commit(
-            fixture
-                .coordinator
-                .acquire_commit(ticket)?
-                .ok_or(Error::ClusterReferenceConflict)?,
-            &mut fixture.coordinator,
-            &fixture.epoch,
-            &mut fixture.cache,
-        )?;
-        fixture.epoch =
-            fixture
-                .disk
-                .commit(&mut fixture.coordinator, &mut fixture.cache, ticket, ready)?;
+        fixture.apply(reserved)?;
     }
     assert_eq!(
         fixture_u32(&fixture.disk.filesystem, offset)?,

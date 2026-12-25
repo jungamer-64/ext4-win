@@ -550,8 +550,8 @@ impl Disk {
         pending.complete(self.complete(request)?)
     }
 
-    /// With the external fixture the first filesystem fence ends ordered data.
-    /// Check the exact boundary when the preceding writes are known.
+    /// With the external fixture a transaction starts with one filesystem fence, which makes the
+    /// file data of every gathered mutation durable before any log write.
     pub(super) fn filesystem_fence<N>(
         &mut self,
         sequence: StorageRequestSequence<N>,
@@ -569,32 +569,29 @@ impl Disk {
         suspended.complete(self.complete(request)?)
     }
 
-    /// Complete only filesystem writes and their barrier, leaving all external
-    /// journal transfers unissued for a crash cut or for separate validation.
+    /// Completes the file data writes of one mutation and rejects any other transfer.
     pub(super) fn ordered_data<N>(
         &mut self,
         mut sequence: StorageRequestSequence<N>,
         mut observe: impl FnMut(ByteOffset, &[u8]) -> Result<()>,
-    ) -> Result<StorageRequestSequence<N>> {
-        while let StorageRequestSequenceStep::Submit { request, suspended } = sequence.advance() {
-            match &request {
-                StorageRequest::Write {
-                    target: StorageTarget::Filesystem,
-                    offset,
-                    buffer,
-                } => {
+    ) -> Result<N> {
+        loop {
+            match sequence.advance() {
+                StorageRequestSequenceStep::Submit { request, suspended } => {
+                    let StorageRequest::Write {
+                        target: StorageTarget::Filesystem,
+                        offset,
+                        buffer,
+                    } = &request
+                    else {
+                        return Err(Error::DeviceIo);
+                    };
                     observe(*offset, buffer)?;
+                    sequence = suspended.complete(self.complete(request)?)?;
                 }
-                StorageRequest::Flush {
-                    target: StorageTarget::Filesystem,
-                } => {
-                    return suspended.complete(self.complete(request)?);
-                }
-                _ => return Err(Error::DeviceIo),
+                StorageRequestSequenceStep::Finished(next) => return Ok(next),
             }
-            sequence = suspended.complete(self.complete(request)?)?;
         }
-        Err(Error::DeviceIo)
     }
 
     /// Drives a request sequence in submission order until it yields the next protocol state.
@@ -612,89 +609,32 @@ impl Disk {
         }
     }
 
-    /// Commits the prepared mutation, publishes its durable epoch, then checkpoints it.
-    /// The cache sees both the committed and the clean epoch, in that order.
-    ///
-    /// # Errors
-    /// Returns the first transfer, ownership or publication failure without retrying effects.
-    /// A checkpoint failure can occur after the committed epoch is already visible.
-    pub(super) fn commit(
+    /// Drives one transaction from its log writes to a durable commit record.
+    pub(super) fn log(
         &mut self,
-        coordinator: &mut MutationCoordinatorState,
-        cache: &mut MetadataCache,
-        ticket: u64,
-        prepared: CommitReadyMutation,
-    ) -> Result<CommittedEpoch> {
-        let durable = self.finish_mutation_commit(prepared)?;
-        let published = durable
-            .publish(
-                coordinator
-                    .acquire_visibility(ticket)
-                    .ok_or(Error::ClusterReferenceConflict)?,
-                coordinator,
-            )
-            .map_err(|(error, _durable)| error)?;
-        let (epoch, checkpoint) = published.into_parts();
-        self.checkpoint_mutation(coordinator, cache, epoch, checkpoint)
-    }
-
-    /// Completes journal durability and grants visibility without starting the home checkpoint.
-    pub(super) fn publish_retained_mutation(
-        &mut self,
-        coordinator: &mut MutationCoordinatorState,
-        ticket: u64,
-        prepared: CommitReadyMutation,
-    ) -> Result<(PublishedMutation, Option<RetainedNode>)> {
-        self.finish_mutation_commit(prepared)?
-            .publish_retaining(
-                coordinator
-                    .acquire_visibility(ticket)
-                    .ok_or(Error::ClusterReferenceConflict)?,
-                coordinator,
-            )
-            .map_err(|(error, _durable)| error)
-    }
-
-    /// Completes the commit record and durability barrier, without granting visibility.
-    fn finish_mutation_commit(&mut self, prepared: CommitReadyMutation) -> Result<DurableMutation> {
-        let payload = self.sequence(prepared.start())?;
+        transaction: StorageRequestSequence<JournalPayloadDurability>,
+    ) -> Result<CommittedTransaction> {
+        let payload = self.sequence(transaction)?;
         let commit_record = self.transfer(payload.submit())?;
         let durability = self.transfer(commit_record.submit())?;
         let (request, pending) = durability.submit();
         pending.complete(self.complete(request)?)
     }
 
-    /// Checkpoints an already visible mutation and advances the RAM cache at both boundaries.
-    pub(super) fn checkpoint_mutation(
+    /// Drives one checkpoint from its home writes to a durable log retirement.
+    pub(super) fn write_homes(
         &mut self,
-        coordinator: &mut MutationCoordinatorState,
-        cache: &mut MetadataCache,
-        epoch: CommittedEpoch,
-        checkpoint: CheckpointOperation,
-    ) -> Result<CommittedEpoch> {
-        cache.publish(&epoch);
-        let home = self.sequence(
-            checkpoint
-                .start(
-                    coordinator
-                        .acquire_checkpoint(epoch.sequence())
-                        .ok_or(ext4_core::Error::ClusterReferenceConflict)?,
-                    coordinator,
-                )
-                .map_err(|(error, _checkpoint)| error)?,
-        )?;
-        let ext4_core::HomeBlockCompletion::Retire(clean_record) = self.transfer(home.submit())?
-        else {
-            return Err(Error::JournalCorrupt);
-        };
-        let clean_durability = self.transfer(clean_record.submit())?;
-        let (request, pending) = clean_durability.submit();
-        let clean = pending.complete(self.complete(request)?)?;
-        let epoch = clean
-            .publish(coordinator)
-            .map_err(|(error, _publication)| error)?;
-        cache.publish(&epoch);
-        Ok(epoch)
+        checkpoint: StorageRequestSequence<HomeBlockDurability>,
+    ) -> Result<CheckpointPublication> {
+        let home = self.sequence(checkpoint)?;
+        match self.transfer(home.submit())? {
+            HomeBlockCompletion::Checkpointed(publication) => Ok(publication),
+            HomeBlockCompletion::Retire(record) => {
+                let durability = self.transfer(record.submit())?;
+                let (request, pending) = durability.submit();
+                pending.complete(self.complete(request)?)
+            }
+        }
     }
 
     /// Reruns the mutation callback after each suspended read against the supplied epoch.
@@ -804,25 +744,162 @@ impl Fixture {
     /// Returns stale authority or allocation failure before publication.
     pub(super) fn publish_keys(&mut self, change: ResolvedKeyChange) -> Result<()> {
         let ticket = change.observed_resources().ticket();
-        let prepared = change
+        self.epoch = change
             .reserve(self.coordinator.grant_intent(ticket), &self.coordinator)?
-            .prepare(
-                self.coordinator
-                    .acquire_commit(ticket)?
-                    .ok_or(ext4_core::Error::ClusterReferenceConflict)?,
-                &mut self.coordinator,
-                &self.epoch,
-            )?;
-        self.epoch = prepared
-            .publish(
-                self.coordinator
-                    .acquire_visibility(ticket)
-                    .ok_or(ext4_core::Error::ClusterReferenceConflict)?,
-                &mut self.coordinator,
-            )
-            .map_err(|(error, _prepared)| error)?;
+            .publish(&mut self.coordinator, &self.epoch)?;
         self.cache.publish(&self.epoch);
         Ok(())
+    }
+
+    /// Takes the resource intents of a resolved mutation.
+    /// # Errors
+    /// Returns a conflict with a later publication.
+    pub(super) fn reserve(&mut self, resolved: ResolvedMutation) -> Result<ReservedMutation> {
+        let ticket = resolved.observed_resources().ticket();
+        resolved.reserve(self.coordinator.grant_intent(ticket), &self.coordinator)
+    }
+
+    /// Prepares the file data writes of a mutation that no logged image may block.
+    /// # Errors
+    /// Returns preparation failure, or `DeviceIo` if the data first needs a checkpoint.
+    pub(super) fn prepare_writes(
+        &mut self,
+        reserved: ReservedMutation,
+        receiver: Option<&RetainedLinkIdentity>,
+    ) -> Result<(StorageRequestSequence<WrittenMutation>, DataWriteLease)> {
+        match reserved.prepare_writes(
+            receiver,
+            &mut self.coordinator,
+            &self.epoch,
+            &mut self.cache,
+        )? {
+            WriteAdmission::Prepared { sequence, lease } => Ok((sequence, lease)),
+            WriteAdmission::AwaitCheckpoint(_) => Err(Error::DeviceIo),
+        }
+    }
+
+    /// Publishes a mutation whose data writes have finished, committing a full transaction first.
+    /// # Errors
+    /// Returns acceptance failure or a failed commit of the preceding mutations.
+    pub(super) fn join(
+        &mut self,
+        mut written: WrittenMutation,
+        mut lease: DataWriteLease,
+    ) -> Result<Option<RetainedNode>> {
+        loop {
+            match written.accept(lease, &mut self.coordinator, &self.epoch)? {
+                Acceptance::Accepted(accepted) => {
+                    self.epoch = accepted.epoch;
+                    self.cache.publish(&self.epoch);
+                    return Ok(accepted.retained);
+                }
+                Acceptance::Full {
+                    mutation,
+                    lease: held,
+                } => {
+                    written = mutation;
+                    lease = held;
+                    self.commit()?;
+                }
+            }
+        }
+    }
+
+    /// Writes the data of a reserved mutation and publishes it in memory only.
+    /// # Errors
+    /// Returns preparation, storage or acceptance failure.
+    pub(super) fn accept(
+        &mut self,
+        mut reserved: ReservedMutation,
+        receiver: Option<&RetainedLinkIdentity>,
+    ) -> Result<Option<RetainedNode>> {
+        loop {
+            match reserved.prepare_writes(
+                receiver,
+                &mut self.coordinator,
+                &self.epoch,
+                &mut self.cache,
+            )? {
+                WriteAdmission::Prepared { sequence, lease } => {
+                    let written = self.disk.sequence(sequence)?;
+                    return self.join(written, lease);
+                }
+                WriteAdmission::AwaitCheckpoint(waiting) => {
+                    self.checkpoint()?;
+                    reserved = waiting;
+                }
+            }
+        }
+    }
+
+    /// Accepts an ordinary mutation and moves it to its home blocks.
+    /// # Errors
+    /// Returns acceptance, commit or checkpoint failure.
+    pub(super) fn apply(&mut self, reserved: ReservedMutation) -> Result<()> {
+        self.accept(reserved, None)?;
+        self.checkpoint()
+    }
+
+    /// Starts the next transaction of the running mutations.
+    /// # Errors
+    /// Returns preparation failure, or `DeviceIo` if no commit is due.
+    pub(super) fn start_commit(
+        &mut self,
+    ) -> Result<StorageRequestSequence<JournalPayloadDurability>> {
+        let goal = JournalGoal::Committed(self.epoch.sequence());
+        match self.coordinator.advance_journal(goal, &self.epoch)? {
+            JournalWork::Commit(transaction) => Ok(transaction),
+            _ => Err(Error::DeviceIo),
+        }
+    }
+
+    /// Starts moving the committed images home.
+    /// # Errors
+    /// Returns preparation failure, or `DeviceIo` if running mutations need a commit first.
+    pub(super) fn start_checkpoint(
+        &mut self,
+    ) -> Result<StorageRequestSequence<HomeBlockDurability>> {
+        let goal = JournalGoal::Checkpointed(self.epoch.sequence());
+        match self.coordinator.advance_journal(goal, &self.epoch)? {
+            JournalWork::Checkpoint(checkpoint) => Ok(checkpoint),
+            _ => Err(Error::DeviceIo),
+        }
+    }
+
+    /// Makes every accepted mutation survive a crash.
+    /// # Errors
+    /// Returns a failed journal step.
+    pub(super) fn commit(&mut self) -> Result<()> {
+        self.reach(JournalGoal::Committed(self.epoch.sequence()))
+    }
+
+    /// Moves every accepted mutation to its home blocks.
+    /// # Errors
+    /// Returns a failed journal step.
+    pub(super) fn checkpoint(&mut self) -> Result<()> {
+        self.reach(JournalGoal::Checkpointed(self.epoch.sequence()))
+    }
+
+    /// Performs every journal step that a goal needs.
+    /// # Errors
+    /// Returns preparation, storage or publication failure.
+    fn reach(&mut self, goal: JournalGoal) -> Result<()> {
+        loop {
+            match self.coordinator.advance_journal(goal, &self.epoch)? {
+                JournalWork::Reached => return Ok(()),
+                JournalWork::Busy => return Err(Error::ClusterReferenceConflict),
+                JournalWork::Commit(transaction) => {
+                    self.disk.log(transaction)?.publish(&mut self.coordinator)?
+                }
+                JournalWork::Checkpoint(checkpoint) => {
+                    let publication = self.disk.write_homes(checkpoint)?;
+                    self.epoch = publication
+                        .publish(&mut self.coordinator, &self.epoch)
+                        .map_err(|(error, _publication)| error)?;
+                    self.cache.publish(&self.epoch);
+                }
+            }
+        }
     }
 
     /// Reads through the production completion-driven boundary without staging a mutation.
@@ -887,35 +964,41 @@ impl Fixture {
                 Ok((a.id(), b.id()))
             },
         )?;
-        let mut cache = MetadataCache::try_new(&epoch)?;
-        let ready = resolved
-            .reserve(coordinator.grant_intent(ticket), &coordinator)?
-            .prepare_ordinary_commit(
-                coordinator
-                    .acquire_commit(ticket)?
-                    .ok_or(ext4_core::Error::ClusterReferenceConflict)?,
-                &mut coordinator,
-                &epoch,
-                &mut cache,
-            )?;
-        let epoch = disk.commit(&mut coordinator, &mut cache, ticket, ready)?;
-        Ok(Self {
+        let mut fixture = Self {
             disk,
             profile,
+            cache: MetadataCache::try_new(&epoch)?,
             epoch,
             coordinator,
-            cache,
             crypto: Box::try_new(PlainCrypto).map_err(|_| Error::OutOfMemory)?,
             a,
             b,
-        })
+        };
+        let reserved = fixture.reserve(resolved)?;
+        fixture.apply(reserved)?;
+        Ok(fixture)
     }
 
-    /// Runs a mutation on the fixture and replaces its epoch after a successful checkpoint.
+    /// Runs an ordinary mutation on the fixture and moves it to its home blocks.
     ///
     /// # Errors
-    /// Returns admission, resolution, reservation or commit errors without retrying the commit.
+    /// Returns admission, resolution, reservation or journal errors without retrying a write.
     pub(super) fn mutate<F, R>(&mut self, mutate: F) -> Result<R>
+    where
+        F: for<'storage, 'epoch, 'crypto> FnMut(
+            &mut MutationResolvePass<'storage, 'epoch, 'crypto>,
+        ) -> Result<R>,
+    {
+        let output = self.edit(mutate)?;
+        self.checkpoint()?;
+        Ok(output)
+    }
+
+    /// Runs an ordinary mutation that only joins the running transaction.
+    ///
+    /// # Errors
+    /// Returns admission, resolution, reservation or acceptance errors.
+    pub(super) fn edit<F, R>(&mut self, mutate: F) -> Result<R>
     where
         F: for<'storage, 'epoch, 'crypto> FnMut(
             &mut MutationResolvePass<'storage, 'epoch, 'crypto>,
@@ -930,22 +1013,10 @@ impl Fixture {
             self.crypto.as_mut(),
             mutate,
         )?;
-        let MutationResolution::Changed(resolved) = resolved else {
-            return Ok(output);
-        };
-        let ready = resolved
-            .reserve(self.coordinator.grant_intent(ticket), &self.coordinator)?
-            .prepare_ordinary_commit(
-                self.coordinator
-                    .acquire_commit(ticket)?
-                    .ok_or(ext4_core::Error::ClusterReferenceConflict)?,
-                &mut self.coordinator,
-                &self.epoch,
-                &mut self.cache,
-            )?;
-        self.epoch = self
-            .disk
-            .commit(&mut self.coordinator, &mut self.cache, ticket, ready)?;
+        if let MutationResolution::Changed(resolved) = resolved {
+            let reserved = self.reserve(resolved)?;
+            self.accept(reserved, None)?;
+        }
         Ok(output)
     }
 

@@ -209,17 +209,8 @@ fn already_resolved_allocation_rechecks_the_current_discard_reservation() -> Res
     )?;
     let (request, pending) = submit(&mut fixture)?;
     let effects = fixture.disk.storage_effects;
-    let commit = fixture
-        .coordinator
-        .acquire_commit(ticket)?
-        .ok_or(Error::ClusterReferenceConflict)?;
     assert!(matches!(
-        reserved.prepare_commit(
-            commit,
-            &mut fixture.coordinator,
-            &fixture.epoch,
-            &mut fixture.cache
-        ),
+        fixture.prepare_writes(reserved, None),
         Err(Error::ClusterReferenceConflict)
     ));
     assert_eq!(fixture.disk.storage_effects, effects);

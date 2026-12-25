@@ -150,15 +150,7 @@ fn mount_sessions_isolate_plans_grants_and_read_provenance() -> Result<()> {
     let reserved = resolve(&mut origin)?
         .reserve(origin.coordinator.grant_intent(ticket), &origin.coordinator)?;
     assert!(matches!(
-        reserved.prepare_commit(
-            other
-                .coordinator
-                .acquire_commit(ticket)?
-                .ok_or(ext4_core::Error::ClusterReferenceConflict)?,
-            &mut origin.coordinator,
-            &origin.epoch,
-            &mut origin.cache
-        ),
+        reserved.prepare_writes(None, &mut other.coordinator, &other.epoch, &mut other.cache),
         Err(Error::ClusterReferenceConflict)
     ));
     let old_read = EpochReadOperation::new(&origin.profile);
@@ -291,26 +283,8 @@ fn shared_metadata_images_revalidate_before_overwriting_neighbors() -> Result<()
             .resources()
             .any(|resource| a_resources.contains(&resource))
     );
-    let ready = a_update
-        .reserve(
-            fixture.coordinator.grant_intent(ticket_a),
-            &fixture.coordinator,
-        )?
-        .prepare_commit(
-            fixture
-                .coordinator
-                .acquire_commit(ticket_a)?
-                .ok_or(ext4_core::Error::ClusterReferenceConflict)?,
-            &mut fixture.coordinator,
-            &fixture.epoch,
-            &mut fixture.cache,
-        )?;
-    fixture.epoch = fixture.disk.commit(
-        &mut fixture.coordinator,
-        &mut fixture.cache,
-        ticket_a,
-        ready,
-    )?;
+    let a_reserved = fixture.reserve(a_update)?;
+    fixture.apply(a_reserved)?;
     assert!(matches!(
         b_update.reserve(
             fixture.coordinator.grant_intent(ticket_b),
@@ -614,24 +588,14 @@ fn current_versions_reject_an_earlier_epoch_at_admission() -> Result<()> {
             pass.write_file_range(file, FileOffset::ZERO, b"A")
         },
     )?;
-    let ready = resolved
-        .reserve(
-            fixture.coordinator.grant_intent(ticket),
-            &fixture.coordinator,
-        )?
-        .prepare_commit(
-            fixture
-                .coordinator
-                .acquire_commit(ticket)?
-                .ok_or(ext4_core::Error::ClusterReferenceConflict)?,
-            &mut fixture.coordinator,
-            &fixture.epoch,
-            &mut fixture.cache,
-        )?;
-    let current =
-        fixture
-            .disk
-            .commit(&mut fixture.coordinator, &mut fixture.cache, ticket, ready)?;
+    let reserved = fixture.reserve(resolved)?;
+    let (writes, lease) = fixture.prepare_writes(reserved, None)?;
+    let written = fixture.disk.sequence(writes)?;
+    let Acceptance::Accepted(accepted) =
+        written.accept(lease, &mut fixture.coordinator, &fixture.epoch)?
+    else {
+        return Err(Error::DeviceIo);
+    };
     assert!(matches!(
         fixture
             .coordinator
@@ -653,7 +617,7 @@ fn current_versions_reject_an_earlier_epoch_at_admission() -> Result<()> {
         ),
         Err(Error::StaleReadContext)
     ));
-    fixture.epoch = current;
+    fixture.epoch = accepted.epoch;
     Ok(())
 }
 

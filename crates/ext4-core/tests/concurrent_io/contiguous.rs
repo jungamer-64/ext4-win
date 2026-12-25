@@ -667,21 +667,8 @@ fn fresh_contiguous_blocks_are_zeroed_in_order_before_the_flush() -> Result<()> 
             resolved.completion_durability(),
             MutationCompletionDurability::HomeCheckpoint
         );
-        let prepared = resolved
-            .reserve(
-                fixture.coordinator.grant_intent(ticket),
-                &fixture.coordinator,
-            )?
-            .prepare_commit(
-                fixture
-                    .coordinator
-                    .acquire_commit(ticket)?
-                    .ok_or(Error::ClusterReferenceConflict)?,
-                &mut fixture.coordinator,
-                &fixture.epoch,
-                &mut fixture.cache,
-            )?;
-        let mut writes = prepared.start();
+        let reserved = fixture.reserve(resolved)?;
+        let (mut writes, _lease) = fixture.prepare_writes(reserved, None)?;
         let start = previous.map_or(0, |prefix| prefix.initialized_length().bytes());
         let end = storage.initialized_length().bytes();
         assert_eq!(
@@ -712,7 +699,10 @@ fn fresh_contiguous_blocks_are_zeroed_in_order_before_the_flush() -> Result<()> 
             assert!(buffer.iter().all(|byte| *byte == 0));
             writes = suspended.complete(fixture.disk.complete(request)?)?;
         }
-        let _payloads = fixture.disk.filesystem_fence(writes)?;
+        assert!(matches!(
+            writes.advance(),
+            StorageRequestSequenceStep::Finished(_)
+        ));
     }
     Ok(())
 }

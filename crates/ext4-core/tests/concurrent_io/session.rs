@@ -50,21 +50,11 @@ fn uncommitted_dirty_marker_does_not_publish_health() -> Result<()> {
     )?;
     assert!(!fixture.epoch.requires_check());
     assert_eq!(health_word(&fixture.disk)? & 2, 0);
-    let prepared = resolved
-        .reserve(
-            fixture.coordinator.grant_intent(ticket),
-            &fixture.coordinator,
-        )?
-        .prepare_commit(
-            fixture
-                .coordinator
-                .acquire_commit(ticket)?
-                .ok_or(Error::ClusterReferenceConflict)?,
-            &mut fixture.coordinator,
-            &fixture.epoch,
-            &mut fixture.cache,
-        )?;
-    let before_commit = fixture.disk.sequence(prepared.start())?;
+    let reserved = fixture.reserve(resolved)?;
+    fixture.accept(reserved, None)?;
+    assert!(fixture.epoch.requires_check());
+    let transaction = fixture.start_commit()?;
+    let before_commit = fixture.disk.sequence(transaction)?;
     assert_eq!(health_word(&fixture.disk)? & 2, 0);
     drop(before_commit);
     fixture.remount()?;

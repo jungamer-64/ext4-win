@@ -147,37 +147,9 @@ fn check_committed_single_extent_attribute(name: &[u8], length: usize) -> Result
             Ok(())
         },
     )?;
-    let ready = resolved
-        .reserve(
-            fixture.coordinator.grant_intent(ticket),
-            &fixture.coordinator,
-        )?
-        .prepare_commit(
-            fixture
-                .coordinator
-                .acquire_commit(ticket)?
-                .ok_or(Error::ClusterReferenceConflict)?,
-            &mut fixture.coordinator,
-            &fixture.epoch,
-            &mut fixture.cache,
-        )?;
-    let payloads = fixture.disk.sequence(ready.start())?;
-    let commit = fixture.disk.transfer(payloads.submit())?;
-    let durability = fixture.disk.transfer(commit.submit())?;
-    let (request, pending) = durability.submit();
-    let durable = pending.complete(fixture.disk.complete(request)?)?;
-    let (epoch, checkpoint) = durable
-        .publish(
-            fixture
-                .coordinator
-                .acquire_visibility(ticket)
-                .ok_or(Error::ClusterReferenceConflict)?,
-            &mut fixture.coordinator,
-        )
-        .map_err(|(error, _durable)| error)?
-        .into_parts();
-    fixture.epoch = epoch;
-    fixture.cache.publish(&fixture.epoch);
+    let reserved = fixture.reserve(resolved)?;
+    fixture.accept(reserved, None)?;
+    fixture.commit()?;
 
     // The home inode still has no binding. Only the committed overlay supplies it.
     assert_eq!(fixture_u32(&fixture.disk.filesystem, binding)?, 0);
@@ -186,7 +158,6 @@ fn check_committed_single_extent_attribute(name: &[u8], length: usize) -> Result
         .ok_or(Error::InvalidXattr)?;
     assert_eq!(overlaid.bytes(), payload.as_slice());
 
-    drop(checkpoint);
     fixture.remount()?;
 
     // Recovery leaves the value bound to one initialized inode-root extent on disk.
@@ -289,19 +260,7 @@ fn staged_external_attributes_publish_latest_local_and_value_inode_bytes() -> Re
             Some(other_value.as_slice())
         );
 
-        let ready = reserved.prepare_commit(
-            fixture
-                .coordinator
-                .acquire_commit(ticket)?
-                .ok_or(Error::ClusterReferenceConflict)?,
-            &mut fixture.coordinator,
-            &fixture.epoch,
-            &mut fixture.cache,
-        )?;
-        fixture.epoch =
-            fixture
-                .disk
-                .commit(&mut fixture.coordinator, &mut fixture.cache, ticket, ready)?;
+        fixture.apply(reserved)?;
         fixture.remount()?;
         let committed = fixture.read(|pass| pass.read_xattrs(node))?;
         assert_eq!(
@@ -538,23 +497,10 @@ fn attribute_value_initializers_write_each_block_once_and_zero_the_tail() -> Res
             )
         },
     )?;
-    let prepared = resolved
-        .reserve(
-            fixture.coordinator.grant_intent(ticket),
-            &fixture.coordinator,
-        )?
-        .prepare_commit(
-            fixture
-                .coordinator
-                .acquire_commit(ticket)?
-                .ok_or(Error::ClusterReferenceConflict)?,
-            &mut fixture.coordinator,
-            &fixture.epoch,
-            &mut fixture.cache,
-        )?;
+    let reserved = fixture.reserve(resolved)?;
 
-    let StorageRequestSequenceStep::Submit { request, suspended } = prepared.start().advance()
-    else {
+    let (writes, lease) = fixture.prepare_writes(reserved, None)?;
+    let StorageRequestSequenceStep::Submit { request, suspended } = writes.advance() else {
         return Err(Error::DeviceIo);
     };
     let StorageRequest::Write {
@@ -580,25 +526,9 @@ fn attribute_value_initializers_write_each_block_once_and_zero_the_tail() -> Res
             .all(|&byte| byte == 0)
     );
     let sequence = suspended.complete(fixture.disk.complete(request)?)?;
-    let journal = fixture.disk.filesystem_fence(sequence)?;
-    let payloads = fixture.disk.sequence(journal)?;
-    let commit = fixture.disk.transfer(payloads.submit())?;
-    let durability = fixture.disk.transfer(commit.submit())?;
-    let (flush, pending) = durability.submit();
-    let durable = pending.complete(fixture.disk.complete(flush)?)?;
-    let (epoch, checkpoint) = durable
-        .publish(
-            fixture
-                .coordinator
-                .acquire_visibility(ticket)
-                .ok_or(Error::ClusterReferenceConflict)?,
-            &mut fixture.coordinator,
-        )
-        .map_err(|(error, _)| error)?
-        .into_parts();
-    fixture.cache.publish(&epoch);
-    fixture.epoch = epoch;
-    drop(checkpoint);
+    let written = fixture.disk.sequence(sequence)?;
+    fixture.join(written, lease)?;
+    fixture.commit()?;
     fixture.remount()?;
     let stored = fixture
         .read(|pass| {
@@ -653,40 +583,14 @@ fn absent_removal_keeps_the_large_value_inode_without_ordered_writes() -> Result
         },
     )?;
     assert!(removed.is_none());
-    let prepared = resolved
-        .reserve(
-            fixture.coordinator.grant_intent(ticket),
-            &fixture.coordinator,
-        )?
-        .prepare_commit(
-            fixture
-                .coordinator
-                .acquire_commit(ticket)?
-                .ok_or(Error::ClusterReferenceConflict)?,
-            &mut fixture.coordinator,
-            &fixture.epoch,
-            &mut fixture.cache,
-        )?;
+    let reserved = fixture.reserve(resolved)?;
     // The status-time edit still commits, but no value payload needs an ordered write.
-    let journal = fixture.disk.filesystem_fence(prepared.start())?;
-    let payloads = fixture.disk.sequence(journal)?;
-    let commit = fixture.disk.transfer(payloads.submit())?;
-    let durability = fixture.disk.transfer(commit.submit())?;
-    let (flush, pending) = durability.submit();
-    let durable = pending.complete(fixture.disk.complete(flush)?)?;
-    let (epoch, checkpoint) = durable
-        .publish(
-            fixture
-                .coordinator
-                .acquire_visibility(ticket)
-                .ok_or(Error::ClusterReferenceConflict)?,
-            &mut fixture.coordinator,
-        )
-        .map_err(|(error, _)| error)?
-        .into_parts();
-    fixture.cache.publish(&epoch);
-    fixture.epoch = epoch;
-    drop(checkpoint);
+    let (writes, lease) = fixture.prepare_writes(reserved, None)?;
+    let StorageRequestSequenceStep::Finished(written) = writes.advance() else {
+        return Err(Error::DeviceIo);
+    };
+    fixture.join(written, lease)?;
+    fixture.commit()?;
     fixture.remount()?;
     let after = fixture.read(|pass| pass.load_node_metadata(node))?;
     assert_eq!(after.times().changed(), Ext4Timestamp::from_seconds(2));
@@ -744,19 +648,7 @@ fn discarding_large_xattr_snapshot_preserves_commit_and_readback() -> Result<()>
     assert!(reserved.node_metadata_updates().is_empty());
     assert_eq!(metadata.node(), node);
 
-    let ready = reserved.prepare_commit(
-        fixture
-            .coordinator
-            .acquire_commit(ticket)?
-            .ok_or(Error::ClusterReferenceConflict)?,
-        &mut fixture.coordinator,
-        &fixture.epoch,
-        &mut fixture.cache,
-    )?;
-    fixture.epoch =
-        fixture
-            .disk
-            .commit(&mut fixture.coordinator, &mut fixture.cache, ticket, ready)?;
+    fixture.apply(reserved)?;
     fixture.remount()?;
     let observed = fixture
         .read(|pass| pass.read_xattr(node, &name))?
@@ -1747,19 +1639,7 @@ fn mixed_metadata_projection_preserves_staged_inode_order() -> Result<()> {
             Some(value.as_slice())
         );
     }
-    let ready = reserved.prepare_commit(
-        fixture
-            .coordinator
-            .acquire_commit(ticket)?
-            .ok_or(Error::ClusterReferenceConflict)?,
-        &mut fixture.coordinator,
-        &fixture.epoch,
-        &mut fixture.cache,
-    )?;
-    fixture.epoch =
-        fixture
-            .disk
-            .commit(&mut fixture.coordinator, &mut fixture.cache, ticket, ready)?;
+    fixture.apply(reserved)?;
     fixture.remount()?;
     for (node, expected) in [(first, first_value), (second, second_value)] {
         let actual = fixture.read(|pass| pass.read_xattr(node, &name))?;

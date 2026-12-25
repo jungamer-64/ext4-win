@@ -962,26 +962,8 @@ fn commit_fitting_linear_rename(
     let MutationResolution::Changed(resolved) = resolved else {
         return Err(Error::InvalidDirectoryEntry);
     };
-    let prepared = resolved
-        .reserve(
-            fixture.coordinator.grant_intent(ticket),
-            &fixture.coordinator,
-        )?
-        .prepare_commit(
-            fixture
-                .coordinator
-                .acquire_commit(ticket)?
-                .ok_or(Error::ClusterReferenceConflict)?,
-            &mut fixture.coordinator,
-            &fixture.epoch,
-            &mut fixture.cache,
-        )?;
-    fixture.epoch = fixture.disk.commit(
-        &mut fixture.coordinator,
-        &mut fixture.cache,
-        ticket,
-        prepared,
-    )?;
+    let reserved = fixture.reserve(resolved)?;
+    fixture.apply(reserved)?;
     Ok(())
 }
 
@@ -1811,22 +1793,9 @@ fn long_symlink_orders_one_zero_terminated_block_before_publication() -> Result<
                 .id())
         },
     )?;
-    let prepared = resolved
-        .reserve(
-            fixture.coordinator.grant_intent(ticket),
-            &fixture.coordinator,
-        )?
-        .prepare_commit(
-            fixture
-                .coordinator
-                .acquire_commit(ticket)?
-                .ok_or(Error::ClusterReferenceConflict)?,
-            &mut fixture.coordinator,
-            &fixture.epoch,
-            &mut fixture.cache,
-        )?;
-    let StorageRequestSequenceStep::Submit { request, suspended } = prepared.start().advance()
-    else {
+    let reserved = fixture.reserve(resolved)?;
+    let (writes, lease) = fixture.prepare_writes(reserved, None)?;
+    let StorageRequestSequenceStep::Submit { request, suspended } = writes.advance() else {
         return Err(Error::DeviceIo);
     };
     let StorageRequest::Write {
@@ -1840,29 +1809,13 @@ fn long_symlink_orders_one_zero_terminated_block_before_publication() -> Result<
     assert!(offset.get().is_multiple_of(4096));
     assert_eq!(buffer.split_last(), Some((&0, target.bytes())));
     let writes = suspended.complete(fixture.disk.complete(request)?)?;
-    let payloads = fixture.disk.filesystem_fence(writes)?;
-    let payloads = fixture.disk.sequence(payloads)?;
-    let commit = fixture.disk.transfer(payloads.submit())?;
-    let durability = fixture.disk.transfer(commit.submit())?;
-    let (commit_flush, pending) = durability.submit();
-    let durable = pending.complete(fixture.disk.complete(commit_flush)?)?;
-    let (epoch, checkpoint) = durable
-        .publish(
-            fixture
-                .coordinator
-                .acquire_visibility(ticket)
-                .ok_or(Error::ClusterReferenceConflict)?,
-            &mut fixture.coordinator,
-        )
-        .map_err(|(error, _)| error)?
-        .into_parts();
-    fixture.cache.publish(&epoch);
-    fixture.epoch = epoch;
+    let written = fixture.disk.sequence(writes)?;
+    fixture.join(written, lease)?;
+    fixture.commit()?;
     assert_eq!(
         fixture.read(|pass| pass.read_symlink(link))?,
         target.bytes()
     );
-    drop(checkpoint);
     fixture.remount()?;
     assert_eq!(
         fixture.read(|pass| pass.read_symlink(link))?,
