@@ -166,10 +166,7 @@ impl JournalState {
             .running
             .checked_add(added)
             .ok_or(Error::ArithmeticOverflow)?;
-        Ok(
-            (self.running == 0 || joined <= capacity.shared_transaction_images()?)
-                .then_some(joined),
-        )
+        Ok((self.running == 0 || joined <= capacity.shared_transaction_images()).then_some(joined))
     }
 
     /// Records the images of one accepted epoch.
@@ -180,20 +177,13 @@ impl JournalState {
 
     /// Goal that size alone justifies, without any waiting caller. A commit starts at half of
     /// the shared limit, so that mutations can keep joining the next transaction meanwhile.
-    /// # Errors
-    /// Returns invalid block geometry.
-    fn pressure(&self, current: &CommittedEpoch) -> Result<Option<JournalGoal>> {
-        let Some(capacity) = self.capacity else {
-            return Ok(None);
-        };
+    fn pressure(&self, current: &CommittedEpoch) -> Option<JournalGoal> {
+        let capacity = self.capacity?;
         if current.releases.len() >= Self::RELEASED_RUNS {
-            return Ok(Some(JournalGoal::Checkpointed(self.accepted)));
+            return Some(JournalGoal::Checkpointed(self.accepted));
         }
-        Ok(
-            (self.running >= capacity.shared_transaction_images()?.div_ceil(2)
-                && self.running != 0)
-                .then_some(JournalGoal::Committed(self.accepted)),
-        )
+        (self.running != 0 && self.running >= capacity.shared_transaction_images().div_ceil(2))
+            .then_some(JournalGoal::Committed(self.accepted))
     }
 
     /// Prepares the next step and hands the lane to it. A failure leaves the lane unchanged.
@@ -329,9 +319,8 @@ impl MutationCoordinatorState {
     }
 
     /// Goal that the amount of accepted work alone justifies.
-    /// # Errors
-    /// Returns invalid block geometry.
-    pub fn journal_pressure(&self, current: &CommittedEpoch) -> Result<Option<JournalGoal>> {
+    #[must_use]
+    pub fn journal_pressure(&self, current: &CommittedEpoch) -> Option<JournalGoal> {
         self.journal.pressure(current)
     }
 

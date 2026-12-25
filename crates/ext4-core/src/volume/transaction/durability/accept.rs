@@ -51,8 +51,6 @@ pub struct AcceptedMutation {
     pub epoch: CommittedEpoch,
     /// Ownership of the inode whose last name this mutation removed while a stream was open.
     pub retained: Option<RetainedNode>,
-    /// Storage state that the caller must await before reporting success.
-    pub completion: MutationCompletionDurability,
 }
 
 impl ReservedMutation {
@@ -228,7 +226,6 @@ impl WrittenMutation {
                 .outputs
                 .into_retained()
                 .and_then(|publication| (*publication).into_owner()),
-            completion: resolved.completion_durability,
         }))
     }
 }

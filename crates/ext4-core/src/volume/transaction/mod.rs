@@ -1136,7 +1136,7 @@ impl<'storage, 'epoch> MetadataMutation<'storage, 'epoch> {
             retained_node: None,
             cluster_deltas: ClusterReferenceDeltas::new(),
             zero_retirement_ranges: Vec::new(),
-            completion_durability: MutationCompletionDurability::JournalCommit,
+            completion_durability: MutationCompletionDurability::Accepted,
             primary: SuperblockUpdate::EMPTY,
             directory_dependencies: Vec::new(),
             quota_edits: Vec::new(),

@@ -284,12 +284,12 @@ enum ReplayTail {
 /// Transaction capacity of the ordinary log, independent of its cursor.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct JournalCapacity {
-    /// Width of every logged image.
-    block_size: BlockSize,
     /// Tags that fit one descriptor block.
     descriptor_tags: usize,
     /// Ring blocks available to records.
     usable_blocks: u32,
+    /// Images that one transaction may gather from several mutations.
+    shared_images: usize,
 }
 
 /// Transaction checksum profile selected by validated JBD2 features.

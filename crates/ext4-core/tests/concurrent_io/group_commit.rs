@@ -634,7 +634,7 @@ fn a_full_transaction_keeps_the_written_mutation_for_the_next_one() -> Result<()
     // Size alone asked for a commit before the transaction became full.
     let goal = fixture
         .coordinator
-        .journal_pressure(&fixture.epoch)?
+        .journal_pressure(&fixture.epoch)
         .ok_or(Error::DeviceIo)?;
     assert_eq!(goal, JournalGoal::Committed(fixture.epoch.sequence()));
     let (mutation, lease) = full;

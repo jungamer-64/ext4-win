@@ -339,10 +339,20 @@ impl JournalData {
     /// # Errors
     /// Returns invalid descriptor or ring geometry.
     pub(super) fn capacity(&self) -> Result<JournalCapacity> {
+        /// Bounds the memory and the commit latency of one transaction on a large journal.
+        const SHARED_IMAGE_BYTES: u32 = 4 * 1024 * 1024;
+        let usable_blocks = self.usable_log_blocks()?;
+        let by_size = SHARED_IMAGE_BYTES
+            .checked_div(self.geometry.block_size.bytes())
+            .ok_or(Error::InvalidSuperblock)?;
+        // A quarter of the ring leaves room to log the next transactions while older ones still
+        // await their checkpoint.
+        let by_ring = usable_blocks >> 2;
         Ok(JournalCapacity {
-            block_size: self.geometry.block_size,
             descriptor_tags: self.descriptor_tag_capacity()?,
-            usable_blocks: self.usable_log_blocks()?,
+            usable_blocks,
+            shared_images: usize::try_from(by_size.min(by_ring))
+                .map_err(|_| Error::ArithmeticOverflow)?,
         })
     }
 
@@ -451,18 +461,9 @@ impl JournalCapacity {
         self.credits(payloads).map(|_| ())
     }
 
-    /// Images that one transaction may gather from several mutations. A quarter of the ring
-    /// leaves room to log the next transactions while older ones still await their checkpoint.
-    /// # Errors
-    /// Rejects an unrepresentable block width.
-    pub(crate) fn shared_transaction_images(self) -> Result<usize> {
-        /// Bounds the memory and the commit latency of one transaction on a large journal.
-        const IMAGE_BYTES: u32 = 4 * 1024 * 1024;
-        let by_size = IMAGE_BYTES
-            .checked_div(self.block_size.bytes())
-            .ok_or(Error::InvalidSuperblock)?;
-        let by_ring = self.usable_blocks >> 2;
-        usize::try_from(by_size.min(by_ring)).map_err(|_| Error::ArithmeticOverflow)
+    /// Images that one transaction may gather from several mutations.
+    pub(crate) const fn shared_transaction_images(self) -> usize {
+        self.shared_images
     }
 
     /// Checks that the ring can hold the metadata payloads, their descriptors and a commit

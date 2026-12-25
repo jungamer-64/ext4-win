@@ -12,11 +12,12 @@ use crate::volume::inode_record::LiveInodeRecord;
 use super::*;
 use crate::volume::orphan::require_zero_retirement_profile;
 
-/// Persistence boundary required before reporting a mutation's successful completion.
+/// Storage state required before reporting a mutation's successful completion.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MutationCompletionDurability {
-    /// The durable journal record and committed metadata overlay suffice.
-    JournalCommit,
+    /// The running transaction holds the change. Until its commit, a crash can undo the change
+    /// together with every later one.
+    Accepted,
     /// Committed physical payload images must reach home storage and its durability barrier.
     HomeCheckpoint,
 }
