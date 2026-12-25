@@ -1,10 +1,11 @@
 #!/bin/sh
 # Installs one benchmark project's Linux build tools in the WSL distribution.
 # Run as root from the repository root on a disposable runner.
-# usage: provision-wsl-build.sh PROJECT SCONS_VERSION
+# usage: provision-wsl-build.sh PROJECT SCONS_VERSION ZSTANDARD_VERSION
 set -eu
 project=$1
 scons_version=$2
+zstandard_version=$3
 
 export DEBIAN_FRONTEND=noninteractive
 install_packages() {
@@ -26,7 +27,8 @@ ripgrep | nushell)
 godot)
     install_packages g++ libc6-dev libwayland-bin pkg-config python3-venv
     python3 -m venv /opt/scons
-    /opt/scons/bin/pip install "scons==$scons_version"
+    /opt/scons/bin/pip install "scons==$scons_version" \
+        "zstandard==$zstandard_version; python_version < '3.14'"
     ln -s /opt/scons/bin/scons /usr/local/bin/scons
     ;;
 *)
