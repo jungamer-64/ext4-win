@@ -355,6 +355,14 @@ fn write_operational_trace_contract() -> Result<(), io::Error> {
         ));
     }
     let guid = parse_guid(required_record(&records, "provider_guid")?)?;
+    let operation_keyword = parse_decimal_u32(required_record(&records, "keyword_operation")?)?;
+    let mount_keyword = parse_decimal_u32(required_record(&records, "keyword_mount")?)?;
+    // A consumer selects mount events by their own bit, so the two must not overlap.
+    if operation_keyword == 0 || mount_keyword == 0 || operation_keyword & mount_keyword != 0 {
+        return Err(invalid_contract(
+            "operational trace keywords must be nonzero and disjoint",
+        ));
+    }
     let mut event_values = Vec::new();
     let mut outcome_values = Vec::new();
     let mut rust_projection = String::new();
@@ -364,12 +372,15 @@ fn write_operational_trace_contract() -> Result<(), io::Error> {
              0x{data1:08X}, 0x{data2:04X}, 0x{data3:04X},\n\
              {{{data4}}}\n\
          }};\n\
-         #define EXT4WIN_OPERATIONAL_TRACE_KEYWORD ((ULONGLONG)0x1ULL)\n\
+         #define EXT4WIN_OPERATIONAL_TRACE_KEYWORD ((ULONGLONG){operation_keyword}ULL)\n\
+         #define EXT4WIN_OPERATIONAL_TRACE_MOUNT_KEYWORDS \
+         ((ULONGLONG){mount_keywords}ULL)\n\
          #define EXT4WIN_OPERATIONAL_TRACE_LEVEL ((UCHAR)4)\n",
         data1 = guid.0,
         data2 = guid.1,
         data3 = guid.2,
         data4 = render_u8_array(&guid.3),
+        mount_keywords = operation_keyword | mount_keyword,
     ));
     for (record, symbol) in EVENT_RECORDS {
         let value = parse_decimal_u16(required_record(&records, record)?)?;

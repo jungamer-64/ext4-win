@@ -2169,7 +2169,7 @@ fn measure_mount_session(
 ) -> TaskResult<()> {
     const REPETITIONS: usize = 30;
     let mut session: Session<LiveState> = Session::load(root, "live-vhdx-sessions", id)?;
-    let trace = windows_host::TraceSession::start(
+    let trace = windows_host::TraceSession::start_mounts(
         &root.join("crates/ext4-driver/operational-trace-v1.txt"),
         &root.join("target/live-driver-trace"),
     )?;
@@ -2330,7 +2330,15 @@ pub(crate) fn verify_live_vhdx(root: &Path, id: &OsStr, verifier: VerifierPlan) 
         )
         .into());
     }
-    let trace = match windows_host::TraceSession::start(
+    // Benchmarks need only the mount evidence. Tracing every transfer would add its cost to the
+    // measurements and overrun the capture buffers.
+    let start = match session.state().workload {
+        LiveWorkload::Assurance => windows_host::TraceSession::start,
+        LiveWorkload::FileIo(_) | LiveWorkload::Build(_) | LiveWorkload::MountBenchmark(_) => {
+            windows_host::TraceSession::start_mounts
+        }
+    };
+    let trace = match start(
         &root.join("crates/ext4-driver/operational-trace-v1.txt"),
         &root.join("target/live-driver-trace"),
     ) {

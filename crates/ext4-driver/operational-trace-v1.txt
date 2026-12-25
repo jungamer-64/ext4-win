@@ -1,5 +1,7 @@
 contract_version=1
 provider_guid=ee80d306-624f-45d4-b9fc-5659815259db
+keyword_operation=1
+keyword_mount=2
 event_cached_read=1
 event_cached_write=2
 event_cache_flush=3

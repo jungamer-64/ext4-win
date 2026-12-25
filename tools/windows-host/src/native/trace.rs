@@ -129,6 +129,16 @@ struct TraceThread {
     thread_id: u32,
 }
 
+/// Selects which provider events reach one capture.
+enum CaptureScope {
+    /// Every event that the provider writes.
+    Provider,
+    /// Mount events only, selected before the provider writes them.
+    Mounts,
+    /// Every event, of which only those written by one thread are recorded.
+    Thread(TraceThread),
+}
+
 impl TraceThread {
     /// Matches the emitting thread, independently of any provider payload.
     fn matches(&self, header: &EVENT_HEADER) -> bool {
@@ -249,7 +259,15 @@ impl TraceSession {
     /// Propagates schema, session-name, output-path, allocation, native setup and worker
     /// startup failures from the shared capture setup.
     pub fn start(contract: &Path, directory: &Path) -> io::Result<Self> {
-        Self::start_capture(contract, directory, None)
+        Self::start_capture(contract, directory, CaptureScope::Provider)
+    }
+
+    /// Starts a capture that enables only mount events. The driver writes nothing for its other
+    /// paths, so a transfer benchmark neither pays for them nor overruns the session buffers.
+    /// # Errors
+    /// Uses the same fallible setup as `start`, and rejects a schema without a mount keyword.
+    pub fn start_mounts(contract: &Path, directory: &Path) -> io::Result<Self> {
+        Self::start_capture(contract, directory, CaptureScope::Mounts)
     }
 
     /// Starts a capture whose live event projection observes the calling thread.
@@ -264,18 +282,14 @@ impl TraceSession {
             // SAFETY: This native query has no parameters and reads the calling thread's ID.
             thread_id: unsafe { GetCurrentThreadId() },
         };
-        Self::start_capture(contract, directory, Some(thread))
+        Self::start_capture(contract, directory, CaptureScope::Thread(thread))
     }
 
     /// Starts the provider session and retains the observation scope in the callback context.
     /// # Errors
     /// Rejects malformed or conflicting schema entries. Clock, output-path and properties
     /// preparation, starting the session or consumer, and spawning its worker can fail.
-    fn start_capture(
-        contract: &Path,
-        directory: &Path,
-        thread: Option<TraceThread>,
-    ) -> io::Result<Self> {
+    fn start_capture(contract: &Path, directory: &Path, scope: CaptureScope) -> io::Result<Self> {
         let mut records = BTreeMap::new();
         for line in fs::read_to_string(contract)?.lines() {
             let (key, value) = line
@@ -293,6 +307,22 @@ impl TraceSession {
                 .get("provider_guid")
                 .ok_or_else(|| io::Error::other("provider identity absent"))?,
         )?;
+        let (keywords, thread) = match scope {
+            // A zero mask admits every keyword.
+            CaptureScope::Provider => (0, None),
+            CaptureScope::Mounts => {
+                let keyword = records
+                    .get("keyword_mount")
+                    .ok_or_else(|| io::Error::other("mount keyword absent"))?
+                    .parse::<u64>()
+                    .map_err(io::Error::other)?;
+                if keyword == 0 {
+                    return Err(io::Error::other("mount keyword would admit every event"));
+                }
+                (keyword, None)
+            }
+            CaptureScope::Thread(thread) => (0, Some(thread)),
+        };
         let mut events = BTreeMap::new();
         let mut outcomes = BTreeMap::new();
         for (key, value) in &records {
@@ -378,7 +408,16 @@ impl TraceSession {
         };
         let status = unsafe {
             // SAFETY: the controller handle is live and provider identity remains valid; no callback parameters are borrowed.
-            EnableTraceEx2(session, &owner.context.provider, 1, 5, 0, 0, 0, ptr::null())
+            EnableTraceEx2(
+                session,
+                &owner.context.provider,
+                1,
+                5,
+                keywords,
+                0,
+                0,
+                ptr::null(),
+            )
         };
         win32(status)?;
         let mut logfile = EVENT_TRACE_LOGFILEW {
@@ -845,7 +884,7 @@ mod tests {
         let descriptor = EVENT_DESCRIPTOR {
             Id: id,
             Level: 4,
-            Keyword: 1,
+            Keyword: if (42..=47).contains(&id) { 3 } else { 1 },
             ..Default::default()
         };
         let status = unsafe {
@@ -946,6 +985,24 @@ mod tests {
                         .collect::<Vec<_>>(),
                     ["fast_io_write"]
                 );
+
+                // The full capture still receives the transfer that a mount capture leaves out.
+                let mounts = TraceSession::start_mounts(&contract, &directory)?;
+                write_fixture_event(registration, 1, &[0, 2])?;
+                write_fixture_event(registration, 44, &[0, 2])?;
+                capture.wait_for_completions(
+                    &["cached_read", "mount_completion"],
+                    Duration::from_secs(10),
+                )?;
+                mounts.wait_for_completions(&["mount_completion"], Duration::from_secs(10))?;
+                assert_eq!(
+                    mounts
+                        .finish()?
+                        .iter()
+                        .map(|event| event.event.as_str())
+                        .collect::<Vec<_>>(),
+                    ["mount_completion"]
+                );
                 Ok(())
             })();
             let unregister = if registration != 0 {
@@ -979,7 +1036,7 @@ mod tests {
                     .into_iter()
                     .filter(|entry| entry.path().extension() == Some(OsStr::new("etl")))
                     .count(),
-                2
+                3
             );
             Ok(())
         })();

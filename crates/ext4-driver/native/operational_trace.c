@@ -91,6 +91,7 @@ write_operation(
     _In_ USHORT event_id,
     _In_ NTSTATUS status,
     _In_ ULONG outcome,
+    _In_ ULONGLONG keywords,
     _In_opt_ LPCGUID activity)
 {
     EVENT_DESCRIPTOR descriptor;
@@ -103,7 +104,7 @@ write_operation(
     RtlZeroMemory(&descriptor, sizeof(descriptor));
     descriptor.Id = event_id;
     descriptor.Level = EXT4WIN_OPERATIONAL_TRACE_LEVEL;
-    descriptor.Keyword = EXT4WIN_OPERATIONAL_TRACE_KEYWORD;
+    descriptor.Keyword = keywords;
     if (!EtwEventEnabled(registration_handle, &descriptor)) {
         return;
     }
@@ -122,7 +123,8 @@ ext4win_trace_write(
     _In_ NTSTATUS status,
     _In_ ULONG outcome)
 {
-    write_operation(registration_handle, event_id, status, outcome, NULL);
+    write_operation(
+        registration_handle, event_id, status, outcome, EXT4WIN_OPERATIONAL_TRACE_KEYWORD, NULL);
 }
 
 _IRQL_requires_max_(HIGH_LEVEL)
@@ -136,7 +138,7 @@ ext4win_trace_mount_activity(_In_ REGHANDLE registration_handle, _Out_ LPGUID ac
     RtlZeroMemory(&descriptor, sizeof(descriptor));
     descriptor.Id = EXT4WIN_TRACE_EVENT_MOUNT_QUEUED;
     descriptor.Level = EXT4WIN_OPERATIONAL_TRACE_LEVEL;
-    descriptor.Keyword = EXT4WIN_OPERATIONAL_TRACE_KEYWORD;
+    descriptor.Keyword = EXT4WIN_OPERATIONAL_TRACE_MOUNT_KEYWORDS;
     if (!EtwEventEnabled(registration_handle, &descriptor)) {
         return STATUS_NOT_SUPPORTED;
     }
@@ -153,7 +155,8 @@ ext4win_trace_mount_write(
     _In_ ULONG outcome,
     _In_ LPCGUID activity)
 {
-    write_operation(registration_handle, event_id, status, outcome, activity);
+    write_operation(registration_handle, event_id, status, outcome,
+        EXT4WIN_OPERATIONAL_TRACE_MOUNT_KEYWORDS, activity);
 }
 
 _IRQL_requires_max_(HIGH_LEVEL)
