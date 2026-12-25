@@ -424,10 +424,15 @@ impl WriteSnapshot {
     }
 }
 
-/// Lazily allocated window owned by the direct-read operation across lower completions.
+/// Lazily allocated window and copied prefix owned by one direct read across lower completions.
+///
+/// The prefix stays valid only while the core operation that produced it keeps revalidating the
+/// inodes it interpreted. An operation started from scratch must begin with [`Self::restart`].
 pub(crate) struct DirectReadScratch {
     /// Driver-owned storage; the caller's output is never used as scratch.
     bytes: DriverVec<u8>,
+    /// Leading request bytes already copied to the caller by complete windows.
+    delivered: usize,
 }
 
 impl core::fmt::Debug for DirectReadScratch {
@@ -435,6 +440,7 @@ impl core::fmt::Debug for DirectReadScratch {
         formatter
             .debug_struct("DirectReadScratch")
             .field("len", &self.bytes.len())
+            .field("delivered", &self.delivered)
             .finish_non_exhaustive()
     }
 }
@@ -444,28 +450,61 @@ impl DirectReadScratch {
     pub(crate) const fn new() -> Self {
         Self {
             bytes: DriverVec::new(),
+            delivered: 0,
         }
     }
 
     /// Discards unused direct-read storage before handing a read to the cache path.
     pub(crate) fn release(&mut self) {
-        self.bytes = DriverVec::new();
+        *self = Self::new();
     }
 
-    /// Prepares initialized bounded storage for a fresh, replayable read pass.
+    /// Forgets the copied prefix together with the core operation that observed its inodes.
+    pub(crate) const fn restart(&mut self) {
+        self.delivered = 0;
+    }
+
+    /// Visits the windows after the copied prefix, retaining progress at each whole window.
     ///
-    /// Each successful core read writes the entire prefix it reports, and only that prefix is
-    /// copied to the request. A restarted pass can therefore reuse the window without clearing it.
+    /// `transfer` fills the reusable storage and copies it to the caller before returning the
+    /// byte count; every other byte of the storage may hold an earlier window. A suspended
+    /// window is visited again by the next pass and the windows before it are not. A short
+    /// count ends the read without being retained, so its pass must also finish the request.
     /// # Errors
-    /// Returns allocation failure on first use or an invariant error if the captured size changes.
-    fn prepare_pass(&mut self, windows: &DataTransferWindows) -> DriverResult<&mut [u8]> {
+    /// Propagates `transfer` and first-use allocation failures. Rejects a request length that
+    /// changed between passes and a count larger than its window.
+    fn resume(
+        &mut self,
+        total: NonZeroUsize,
+        mut transfer: impl FnMut(DataTransferWindow, &mut [u8]) -> DriverResult<usize>,
+    ) -> DriverResult<usize> {
+        let mut windows = DataTransferWindows::after(total, self.delivered)?;
         let capacity = windows.snapshot_capacity();
         if self.bytes.is_empty() {
             self.bytes = DriverVec::try_repeated_copy(0_u8, capacity)?;
         } else if self.bytes.len() != capacity {
             return Err(DriverError::InternalInvariantViolation);
         }
-        Ok(self.bytes.as_mut_slice())
+        while let Some(window) = windows.next_window()? {
+            let storage = self
+                .bytes
+                .as_mut_slice()
+                .get_mut(..window.length())
+                .ok_or(DriverError::InternalInvariantViolation)?;
+            let transferred = transfer(window, storage)?;
+            let end = window
+                .offset()
+                .checked_add(transferred)
+                .ok_or(DriverError::InternalInvariantViolation)?;
+            match transferred.cmp(&window.length()) {
+                core::cmp::Ordering::Less => return Ok(end),
+                core::cmp::Ordering::Equal => self.delivered = end,
+                core::cmp::Ordering::Greater => {
+                    return Err(DriverError::InternalInvariantViolation);
+                }
+            }
+        }
+        Ok(self.delivered)
     }
 }
 
@@ -502,6 +541,17 @@ impl DataTransferWindows {
             total,
             completed: 0,
         }
+    }
+
+    /// Starts after a prefix that an earlier pass already transferred.
+    /// # Errors
+    ///
+    /// Returns an invariant error when the prefix is longer than the request.
+    const fn after(total: NonZeroUsize, completed: usize) -> DriverResult<Self> {
+        if completed > total.get() {
+            return Err(DriverError::InternalInvariantViolation);
+        }
+        Ok(Self { total, completed })
     }
 
     /// Required reusable snapshot allocation size.
@@ -1125,26 +1175,15 @@ fn read_regular_file_direct(
     };
 
     let total = NonZeroUsize::new(range.length()).ok_or(DriverError::InternalInvariantViolation)?;
-    let mut windows = DataTransferWindows::new(total);
-    let snapshot = scratch.prepare_pass(&windows)?;
-    let mut bytes_read = 0_usize;
-    while let Some(window) = windows.next_window()? {
-        let chunk = snapshot
-            .get_mut(..window.length())
-            .ok_or(DriverError::InternalInvariantViolation)?;
-        let chunk_offset = range.start().checked_add_len(window.offset())?;
-        let chunk_read = backing.read_window(read, chunk_offset, chunk)?.as_usize();
+    let bytes_read = scratch.resume(total, |window, chunk| {
+        let offset = range.start().checked_add_len(window.offset())?;
+        let transferred = backing.read_window(read, offset, chunk)?.as_usize();
         let source = chunk
-            .get(..chunk_read)
+            .get(..transferred)
             .ok_or(DriverError::InternalInvariantViolation)?;
         request.copy_read_output(window.offset(), source)?;
-        bytes_read = bytes_read
-            .checked_add(chunk_read)
-            .ok_or(DriverError::InternalInvariantViolation)?;
-        if chunk_read != window.length() {
-            break;
-        }
-    }
+        Ok(transferred)
+    })?;
     if let RegularFileDataAuthority::Handle = authority {
         require_handle_read_progress(bytes_read)?;
         request.with_active(|active| {

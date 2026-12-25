@@ -52,53 +52,85 @@ fn data_transfer_windows_partition_the_exact_request() {
     assert_eq!(minimum.next_window(), Ok(None));
 }
 
+/// Bytes of a request that ends inside its third window.
+const THREE_WINDOWS: usize = super::MAX_DATA_TRANSFER_WINDOW_BYTES * 2 + 17;
+
+/// A pass suspended in one window must not transfer the windows before it again.
 #[test]
-fn direct_read_scratch_keeps_one_bounded_window_across_replay() {
-    let Some(total) = core::num::NonZeroUsize::new(
-        super::MAX_DATA_TRANSFER_WINDOW_BYTES
-            .saturating_mul(2)
-            .saturating_add(17),
-    ) else {
+fn direct_read_resumes_after_its_copied_prefix() {
+    let suspended = super::DriverError::Core(ext4_core::Error::OperationSuspended);
+    let full = super::MAX_DATA_TRANSFER_WINDOW_BYTES;
+    let Some(total) = core::num::NonZeroUsize::new(THREE_WINDOWS) else {
         return;
     };
     let mut scratch = super::DirectReadScratch::new();
     assert!(scratch.bytes.is_empty());
-    let windows = super::DataTransferWindows::new(total);
-    let first = scratch.prepare_pass(&windows);
-    assert!(first.is_ok());
-    let Ok(first) = first else {
-        return;
-    };
-    assert_eq!(first.len(), super::MAX_DATA_TRANSFER_WINDOW_BYTES);
-    assert!(first.iter().all(|byte| *byte == 0));
-    let address = first.as_ptr();
-    first.fill(0xa5);
 
-    // Simulate restarting an interrupted pass with the same sealed request length.
-    let restarted = super::DataTransferWindows::new(total);
-    let replay = scratch.prepare_pass(&restarted);
-    assert!(replay.is_ok());
-    let Ok(replay) = replay else {
+    let mut address = None;
+    let mut pass = |scratch: &mut super::DirectReadScratch, stop: usize| {
+        let mut visited = alloc::vec::Vec::new();
+        let result = scratch.resume(total, |window, storage| {
+            assert_eq!(storage.len(), window.length());
+            assert_eq!(storage.as_ptr(), *address.get_or_insert(storage.as_ptr()));
+            visited.push(window.offset());
+            if window.offset() == stop {
+                Err(suspended)
+            } else {
+                Ok(window.length())
+            }
+        });
+        (visited, result)
+    };
+    assert_eq!(pass(&mut scratch, 0), (alloc::vec![0], Err(suspended)));
+    assert_eq!(
+        pass(&mut scratch, full * 2),
+        (alloc::vec![0, full, full * 2], Err(suspended))
+    );
+    assert_eq!(
+        pass(&mut scratch, full * 2),
+        (alloc::vec![full * 2], Err(suspended))
+    );
+    // A new core operation has not observed the inode behind the copied prefix.
+    scratch.restart();
+    assert_eq!(
+        pass(&mut scratch, usize::MAX),
+        (alloc::vec![0, full, full * 2], Ok(THREE_WINDOWS))
+    );
+    scratch.release();
+    assert!(scratch.bytes.is_empty());
+}
+
+/// A short window ends the read at its exact byte without becoming resumable progress.
+#[test]
+fn direct_read_stops_at_a_short_window() {
+    let full = super::MAX_DATA_TRANSFER_WINDOW_BYTES;
+    let Some(total) = core::num::NonZeroUsize::new(THREE_WINDOWS) else {
         return;
     };
-    assert_eq!(replay.as_ptr(), address);
-    assert_eq!(replay.len(), super::MAX_DATA_TRANSFER_WINDOW_BYTES);
-    assert!(replay.iter().all(|byte| *byte == 0xa5));
+    let mut scratch = super::DirectReadScratch::new();
+    let ended = scratch.resume(total, |window, _| {
+        Ok(if window.offset() == full {
+            5
+        } else {
+            window.length()
+        })
+    });
+    assert_eq!(ended, Ok(full + 5));
+    assert_eq!(scratch.delivered, full);
+
+    let oversized = super::DirectReadScratch::new()
+        .resume(total, |window, _| Ok(window.length().saturating_add(1)));
+    assert_eq!(
+        oversized,
+        Err(super::DriverError::InternalInvariantViolation)
+    );
 
     let Some(short) = core::num::NonZeroUsize::new(17) else {
         return;
     };
-    let short_pass = super::DataTransferWindows::new(short);
-    assert!(matches!(
-        scratch.prepare_pass(&short_pass),
-        Err(super::DriverError::InternalInvariantViolation),
-    ));
-
-    scratch.release();
-    assert!(scratch.bytes.is_empty());
     assert_eq!(
-        scratch.prepare_pass(&short_pass).as_deref(),
-        Ok([0_u8; 17].as_slice()),
+        scratch.resume(short, |window, _| Ok(window.length())),
+        Err(super::DriverError::InternalInvariantViolation)
     );
 }
 

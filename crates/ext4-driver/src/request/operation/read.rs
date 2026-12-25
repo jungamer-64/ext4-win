@@ -171,7 +171,7 @@ struct ReadRequestOperation {
     request: PreparedReadRequest,
     /// Mutable CNG objects and work buffers owned across every read suspension.
     crypto: CngOperation,
-    /// Lazily allocated direct-read window retained across lower completions.
+    /// Direct-read window and progress, valid only for the core read in `state`.
     direct_scratch: DirectReadScratch,
     /// One lazy output buffer for this operation's bitmap, retrieval, or range query.
     allocation_scratch: AllocationQueryScratch,
@@ -411,13 +411,15 @@ impl ReadRequestOperation {
         OperationTransition::Complete(owned.prepare_result(result))
     }
 
-    /// Discards stale observations while retaining the same handle or paging-stream authority.
+    /// Discards stale observations and the prefix copied under them, while retaining the same
+    /// handle or paging-stream authority.
     /// No file position has been published, and committed versions stay stable for this actor turn.
     fn restart_current_read(
         &mut self,
         owned: OwnedIrp,
         access: &mut MountedVolumeAccess<'_>,
     ) -> CompletionEvent {
+        self.direct_scratch.restart();
         self.state = ReadOperationState::Running {
             owned,
             read: EpochReadOperation::new(access.mounted_profile()),
