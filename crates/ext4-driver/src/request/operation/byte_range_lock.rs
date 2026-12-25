@@ -163,10 +163,7 @@ impl MountedVolumeOperation for ByteRangeLockOperation {
                 | DispatchEvent::StorageCompleted(_)
                 | DispatchEvent::DeviceWriteAccessCompleted(_)
                 | DispatchEvent::DeviceLengthCompleted(_)
-                | DispatchEvent::IntentGranted(_)
-                | DispatchEvent::CommitGranted(_)
-                | DispatchEvent::VisibilityGranted(_)
-                | DispatchEvent::CheckpointGranted(_),
+                | DispatchEvent::IntentGranted(_),
             ) => Self::complete(owned, Err(DriverError::InternalInvariantViolation)),
             (ByteRangeLockOperationState::OplockDelegated, _)
             | (ByteRangeLockOperationState::Terminal, _) => {

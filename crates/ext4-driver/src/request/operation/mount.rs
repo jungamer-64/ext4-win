@@ -598,10 +598,7 @@ impl ControlDeviceOperation for MountRequestOperation {
                 DispatchEvent::DeviceWriteAccessCompleted(_)
                 | DispatchEvent::TimerElapsed
                 | DispatchEvent::StorageCompleted(_)
-                | DispatchEvent::IntentGranted(_)
-                | DispatchEvent::CommitGranted(_)
-                | DispatchEvent::VisibilityGranted(_)
-                | DispatchEvent::CheckpointGranted(_) => {
+                | DispatchEvent::IntentGranted(_) => {
                     Self::fail(self.trace, owned, DriverError::InternalInvariantViolation)
                 }
             },

@@ -187,7 +187,7 @@ impl FlushRequestOperation {
         mut self: Box<Self>,
         owned: OwnedIrp,
         scope: crate::state::VolumeFlushScope,
-        _access: &mut MountedVolumeAccess<'_>,
+        access: &mut MountedVolumeAccess<'_>,
     ) -> OperationTransition {
         if let crate::state::VolumeFlushScope::RawDevice(_) = scope {
             let request = StorageRequest::Flush {
@@ -207,7 +207,10 @@ impl FlushRequestOperation {
         }
         self.state = FlushOperationState::Waiting { owned };
         OperationTransition::Wait {
-            condition: WaitCondition::Barrier(Barrier::VolumeDurability),
+            // Later changes are not part of this flush, so they cannot postpone its end.
+            condition: WaitCondition::Barrier(Barrier::Journal(JournalGoal::Committed(
+                access.current_epoch_sequence(),
+            ))),
             suspended: self,
         }
     }
@@ -267,7 +270,10 @@ impl MountedVolumeOperation for FlushRequestOperation {
                     crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
                 };
 
-                if permit.into_barrier() != Barrier::VolumeDurability {
+                if !matches!(
+                    permit.into_barrier(),
+                    Barrier::Journal(JournalGoal::Committed(_))
+                ) {
                     return Self::complete(owned, Err(DriverError::InternalInvariantViolation));
                 }
                 let request = StorageRequest::Flush {
@@ -346,10 +352,7 @@ impl MountedVolumeOperation for FlushRequestOperation {
                 | DispatchEvent::StorageCompleted(_)
                 | DispatchEvent::DeviceWriteAccessCompleted(_)
                 | DispatchEvent::DeviceLengthCompleted(_)
-                | DispatchEvent::IntentGranted(_)
-                | DispatchEvent::CommitGranted(_)
-                | DispatchEvent::VisibilityGranted(_)
-                | DispatchEvent::CheckpointGranted(_) => {
+                | DispatchEvent::IntentGranted(_) => {
                     Self::complete(owned, Err(DriverError::InternalInvariantViolation))
                 }
             },
@@ -371,10 +374,7 @@ impl MountedVolumeOperation for FlushRequestOperation {
                 | DispatchEvent::StorageCompleted(_)
                 | DispatchEvent::DeviceWriteAccessCompleted(_)
                 | DispatchEvent::DeviceLengthCompleted(_)
-                | DispatchEvent::IntentGranted(_)
-                | DispatchEvent::CommitGranted(_)
-                | DispatchEvent::VisibilityGranted(_)
-                | DispatchEvent::CheckpointGranted(_) => {
+                | DispatchEvent::IntentGranted(_) => {
                     Self::complete(owned, Err(DriverError::InternalInvariantViolation))
                 }
             },
@@ -392,10 +392,7 @@ impl MountedVolumeOperation for FlushRequestOperation {
                 | DispatchEvent::StorageCompleted(_)
                 | DispatchEvent::DeviceWriteAccessCompleted(_)
                 | DispatchEvent::DeviceLengthCompleted(_)
-                | DispatchEvent::IntentGranted(_)
-                | DispatchEvent::CommitGranted(_)
-                | DispatchEvent::VisibilityGranted(_)
-                | DispatchEvent::CheckpointGranted(_) => {
+                | DispatchEvent::IntentGranted(_) => {
                     Self::complete(owned, Err(DriverError::InternalInvariantViolation))
                 }
             },

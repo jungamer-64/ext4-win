@@ -1,10 +1,9 @@
-//! Journaled top-level mutations driven by reactor events through durable publication.
+//! Top-level mutations driven by reactor events until the running transaction accepts them.
 
 use super::*;
 use crate::request::create::CreateQuotaAdmission;
 
-mod commit;
-mod durability;
+mod accept;
 mod retained_reclaim;
 pub(crate) use retained_reclaim::prepare_retained_reclaim;
 mod file_range;
@@ -13,7 +12,7 @@ mod publication;
 mod resolve;
 
 use publication::{
-    CommitObligations, PendingDriverEffect, PendingDriverPublication, PreparedDriverEffect,
+    AcceptanceObligations, PendingDriverEffect, PendingDriverPublication, PreparedDriverEffect,
     PreparedDriverPublication,
 };
 
@@ -317,17 +316,14 @@ enum TopLevelCompletion {
     Create(CreateCompletion),
 }
 
-/// State retained throughout one durable commit while the top-level IRP remains owned.
+/// Everything that a mutation publishes once the running transaction accepts it.
 #[derive(Debug)]
-struct CommitContext {
+struct AcceptanceContext {
     owned: OwnedIrp,
-    /// Effect and notifications prepared before commit I/O. They are applied only after the
-    /// core epoch is visible; stream projection reports its own outcome.
+    /// Effect and notifications that become observable with the new epoch.
     publication: PreparedDriverPublication,
-    /// Pre-reserved durable epoch slot.
-    durable_slot: EpochPublicationSlot,
-    /// Pre-reserved checkpoint epoch slot.
-    checkpoint_slot: EpochPublicationSlot,
+    /// Storage of the new epoch, reserved while a failure is still harmless.
+    slot: EpochPublicationSlot,
     /// Windows stream updates and their exact retained gates.
     streams: crate::state::PreparedStreamPublication,
 }
@@ -343,63 +339,6 @@ struct ResolutionAttempt {
     size_changes: Option<crate::state::PreparedStreamSizeChanges>,
     /// Stronger cleanup deletion gate retained across a stale-pass restart.
     deletion: Option<crate::state::PreparedStreamDeletion>,
-}
-
-/// The next publication step stays sealed until all issued transfers return.
-/// A successful commit flush still leaves the visibility grant outstanding.
-#[derive(Debug)]
-enum CommitIoPhase {
-    /// Ordered data or journal bytes before the payload barrier.
-    PrecommitWrite {
-        /// Every lower owner must return before continuing to any intervening fence.
-        pending: ext4_core::PendingWrites<JournalPayloadDurability>,
-    },
-    /// Fences the filesystem before an external log or protects a relocated replay tail.
-    PrecommitFlush {
-        /// Transfers admitted only once this fence is durable.
-        pending: PendingStorageTransfer<StorageRequestSequence<JournalPayloadDurability>>,
-    },
-    /// The journal payload must be durable before the commit record is written.
-    JournalFlush {
-        /// Commit record released for submission by this flush.
-        pending: PendingStorageTransfer<CommitRecordPhase>,
-    },
-    /// The commit record is being written, but is not yet durable.
-    CommitWrite {
-        /// Journal flush to issue once the record write completes.
-        pending: PendingStorageTransfer<CommitDurability>,
-    },
-    /// The final journal flush precedes the wait for visibility.
-    CommitFlush {
-        /// Proof of durability becomes available only on successful completion.
-        pending: ext4_core::PendingCommitDurability,
-    },
-}
-
-/// Detached checkpoint I/O. Each transfer retains the next step until its matching
-/// completion, leaving the published overlay in place until the checkpoint is durable.
-#[derive(Debug)]
-enum CheckpointIoPhase {
-    /// A journaled block is being copied to its home location.
-    HomeWrite {
-        /// Remaining home writes and the filesystem barrier that follows them.
-        pending: ext4_core::PendingWrites<HomeBlockDurability>,
-    },
-    /// The filesystem must make all home writes durable before the journal can be cleared.
-    HomeFlush {
-        /// Publication or retirement is sealed until the filesystem confirms home writes.
-        pending: PendingStorageTransfer<HomeBlockCompletion>,
-    },
-    /// The clean journal superblock is being written.
-    CleanWrite {
-        /// Final journal flush to submit after the clean record is accepted.
-        pending: PendingStorageTransfer<CleanJournalDurability>,
-    },
-    /// The journal flush must complete before the overlay-free epoch can be published.
-    CleanFlush {
-        /// Successful completion yields the checkpoint publication, not another write.
-        pending: ext4_core::PendingCleanJournalDurability,
-    },
 }
 
 /// Resolver continuation selected after an FsRtl oplock conflict boundary returns the IRP.
@@ -601,8 +540,8 @@ enum CreateAbortContinuation {
     Restart,
 }
 
-/// Follows a mutation from admission through visibility and checkpoint. A terminal request
-/// that needs only journal durability can be acknowledged while checkpoint work remains.
+/// Follows a mutation from admission to its acceptance, and further to the home checkpoint only
+/// if the request needs one before its acknowledgment.
 #[derive(Debug)]
 enum MutationOperationState {
     /// The current create attempt was denied before new effects; retained claims and committed
@@ -715,74 +654,47 @@ enum MutationOperationState {
         /// Driver publication values prepared by resolve.
         publication: PendingDriverPublication,
         /// Dropped with this resolve attempt on conflicts and native preparation restarts.
-        obligations: CommitObligations,
+        obligations: AcceptanceObligations,
         /// Native gates retained while the resolved projection is revalidated under intent.
         size_changes: Option<crate::state::PreparedStreamSizeChanges>,
         /// Exact cleanup stream retained while its deletion is revalidated under intent.
         deletion: Option<crate::state::PreparedStreamDeletion>,
     },
-    /// Revalidated reservation and all publication allocations await commit serialization.
-    AwaitingCommit {
-        owned: OwnedIrp,
+    /// The request waits for freed clusters that a checkpoint makes reusable.
+    AwaitingReleases { owned: OwnedIrp },
+    /// Every native gate and allocation is held. The state outlives one actor step only while a
+    /// logged image of a target block awaits its checkpoint.
+    Reserved {
+        /// Publication values and the request.
+        context: AcceptanceContext,
         /// Intent-protected core mutation.
         reserved: ReservedMutation,
-        /// Fully fallible-prepared driver publication.
-        publication: PreparedDriverPublication,
-        /// Both epoch storage reservations allocated before the first write.
-        slots: EpochPublicationSlots,
-        /// Revalidated Windows stream updates and their corresponding native gates.
-        streams: crate::state::PreparedStreamPublication,
     },
-    /// Commit writes and durability flushes are in progress.
-    CommitIo {
-        /// Top-level and publication ownership retained through durability.
-        context: CommitContext,
-        /// Exact in-flight commit I/O phase.
-        phase: CommitIoPhase,
+    /// File data is being written to clusters that no accepted epoch describes yet.
+    WritingData {
+        /// Publication values and the request.
+        context: AcceptanceContext,
+        /// Outstanding writes, which seal the mutation until all of them return.
+        pending: PendingWrites<WrittenMutation>,
+        /// Permission to return if the mutation is not accepted.
+        lease: DataWriteLease,
     },
-    /// Durable mutation waits only for the short visibility gate.
-    AwaitingVisibility {
-        /// Top-level and publication ownership retained until visibility.
-        context: CommitContext,
-        /// Core state proven durable but not yet reader-visible.
-        durable: DurableMutation,
+    /// The mutation is ready to join the running transaction, or waits until that has room.
+    Accepting {
+        /// Publication values and the request.
+        context: AcceptanceContext,
+        /// Mutation whose data the device has taken.
+        written: WrittenMutation,
+        /// Permission to return if the mutation is not accepted.
+        lease: DataWriteLease,
     },
-    /// Holds the durable mutation and its one-use visibility grant until publication.
-    /// A rejected swap records unknown durability. Stream projection is reported separately.
-    PublishingDurable {
-        /// Top-level and publication ownership consumed by the publish transition.
-        context: CommitContext,
-        /// Durable core state awaiting a reader-visible epoch swap.
-        durable: DurableMutation,
-        /// One-use short visibility capability.
-        visibility: ext4_core::VisibilityLease,
-    },
-    /// Detached checkpoint waits independently of reader visibility.
-    AwaitingCheckpoint(PendingCheckpoint),
-    /// Checkpoint lower I/O is in progress.
-    CheckpointIo {
-        /// Exact in-flight checkpoint I/O phase.
-        phase: CheckpointIoPhase,
-        /// Pre-reserved overlay-free epoch storage.
-        publication: EpochPublicationSlot,
-        /// Visible overlay epoch being checkpointed.
-        epoch: ext4_core::EpochSequence,
-    },
-    /// Holds the checkpointed journal and overlay-free epoch for publication after checkpoint I/O.
-    /// Rejection prevents a pending success acknowledgment.
-    PublishingCheckpoint {
-        /// Core home durability and journal tail state.
-        durability: CheckpointPublication,
-        /// Pre-reserved overlay-free epoch storage.
-        publication: EpochPublicationSlot,
-        /// Visible overlay epoch whose checkpoint is complete.
-        epoch: ext4_core::EpochSequence,
-    },
+    /// The change is visible, but the request may complete only after its home checkpoint.
+    AwaitingCheckpoint(CheckpointAcknowledgment),
     /// Every authority has been consumed.
     Terminal,
 }
 
-/// One journaled request whose operation allocation is reused through checkpoint completion.
+/// One mutation request whose operation allocation is reused until its acknowledgment.
 #[derive(Debug)]
 pub(super) struct MutationRequestOperation {
     /// Unique paging allocation owner retained through all bounded initialization chunks.
@@ -791,15 +703,13 @@ pub(super) struct MutationRequestOperation {
     paging_create: Option<PreparedDriverEffect>,
     /// Native purge failure behavior follows the original Windows operation class.
     purge_policy: crate::kernel::section::PurgeFailurePolicy,
-    /// Committed request retained until its required home checkpoint succeeds or fails.
-    checkpoint_acknowledgment: Option<CheckpointAcknowledgment>,
     /// Validated mounted lower devices.
     devices: MountedStorageRoute,
     /// Write-only operational event capability retained with paging writeback continuations.
     trace: OperationalTrace,
     /// Stable FIFO ticket retained across stale-plan re-resolution.
     ticket: u64,
-    /// Close-drain activity retained until every terminal/checkpoint path drops this operation.
+    /// Close-drain activity retained until every terminal path drops this operation.
     _activity: MutationActivityLease,
     /// User admission is fixed for this logical request, including stale-plan retries.
     quota_control: Option<crate::quota_control::QuotaControl>,
@@ -829,11 +739,14 @@ pub(super) struct MutationRequestOperation {
     pending_existing_create: Option<crate::request::create::PendingExistingCreateOpen>,
     /// Exact successful native write-open gate retained through FILE_OBJECT attachment.
     write_open: Option<crate::state::PreparedStreamWriteOpen>,
-    /// Whether a successful pre-commit write has made abort/replay relevant.
-    write_effect_observed: bool,
+    /// Whether an accepted paging step failed to reach its home blocks.
+    checkpoint_uncertain: bool,
+    /// Whether this mutation already waited for freed clusters. Space that is still missing
+    /// afterwards is really exhausted.
+    awaited_releases: bool,
     /// Pre-cleanup failure returned only after cleanup-owned releases have completed.
     pub(super) cleanup_deferred_error: Option<DriverError>,
-    /// Checkpoint work can outlive the IRP. A deferred acknowledgment is kept separately.
+    /// Current phase and everything that only it owns.
     state: MutationOperationState,
 }
 
@@ -862,8 +775,7 @@ enum CheckpointAcknowledgment {
 /// Work selected by one mutation phase after it has released its stack temporaries.
 ///
 /// Each phase resumes in the same reactor turn and reuses the admitted operation allocation.
-/// Returning a step prevents commit/checkpoint dispatch frames and repeated epoch retries from
-/// accumulating beneath filesystem traversal or native completion calls.
+/// Returning a step prevents event dispatch frames and repeated epoch retries from accumulating beneath filesystem traversal or native completion calls.
 #[cfg_attr(
     test,
     expect(
@@ -881,12 +793,10 @@ enum MutationStep {
         /// Concrete event selecting the intent grant or rejection.
         event: DispatchEvent,
     },
-    /// Commit serialization after intent-admission and event-dispatch scratch has been released.
-    PrepareCommit {
-        /// Request retaining the reserved mutation and publication slots.
+    /// Data write preparation after intent-admission and event-dispatch scratch has been released.
+    PrepareWrites {
+        /// Request retaining the reserved mutation and its publication values.
         operation: Box<MutationRequestOperation>,
-        /// Concrete event selecting the commit grant or rejection.
-        event: DispatchEvent,
     },
     /// One read-only attempt against an exact retained epoch.
     Resolve {
@@ -1093,7 +1003,6 @@ impl MutationRequestOperation {
                 Self {
                     paging: paging_setup,
                     paging_create: None,
-                    checkpoint_acknowledgment: None,
                     purge_policy,
                     devices,
                     trace,
@@ -1113,7 +1022,8 @@ impl MutationRequestOperation {
                     disposition_deletion: None,
                     pending_existing_create: None,
                     write_open: None,
-                    write_effect_observed: false,
+                    checkpoint_uncertain: false,
+                    awaited_releases: false,
                     cleanup_deferred_error: None,
                     state,
                 }
@@ -1248,7 +1158,7 @@ impl MutationRequestOperation {
         error: DriverError,
     ) -> OperationTransition {
         let error = self.paging.as_ref().map_or(error, |paging| {
-            paging.failure(error, self.write_effect_observed)
+            paging.failure(error, self.checkpoint_uncertain)
         });
         if self.request.is_paging() {
             self.trace.record(
@@ -1510,51 +1420,65 @@ impl MutationRequestOperation {
         }
     }
 
-    /// Applies a volume failure to the commit/checkpoint states that can still observe it.
+    /// Ends a wait that the volume can no longer satisfy.
     fn advance_volume_failure(
         mut self: Box<Self>,
         error: DriverError,
         access: &mut MountedVolumeAccess<'_>,
     ) -> MutationStep {
         let state = core::mem::replace(&mut self.state, MutationOperationState::Terminal);
-        let transition = match state {
-            MutationOperationState::AwaitingCommit { owned, .. } => {
-                self.complete_error(owned, error)
+        MutationStep::Transition(match state {
+            MutationOperationState::AwaitingReleases { owned } => self.complete_error(owned, error),
+            MutationOperationState::Reserved { context, .. } => {
+                self.reject_mutation(context, error)
             }
-            MutationOperationState::AwaitingVisibility { context, .. } => {
-                self.fail_commit_path(context, error, access)
+            MutationOperationState::Accepting { context, lease, .. } => {
+                self.reject_written(context, lease, error, access)
             }
-            MutationOperationState::AwaitingCheckpoint(pending) => {
-                // Write-through and paging requests can still own their upper completion.
-                drop(pending);
-                access.record_durability_unknown();
-                if let Some(acknowledgment) = self.checkpoint_acknowledgment.take() {
-                    self.fail_acknowledgment(acknowledgment, error)
-                } else {
-                    OperationTransition::Retired
-                }
+            MutationOperationState::AwaitingCheckpoint(acknowledgment) => {
+                self.fail_acknowledgment(acknowledgment, error)
             }
             _ => {
                 crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()
                     .bugcheck()
             }
-        };
-        MutationStep::Transition(transition)
+        })
     }
 
-    /// Repeats namespace resolution once the awaited handle release has been observed.
-    fn advance_handle_release(
+    /// Continues the phase whose condition the reactor has just observed.
+    fn advance_barrier(
         mut self: Box<Self>,
         permit: crate::irp::reactor::BarrierPermit,
         access: &mut MountedVolumeAccess<'_>,
     ) -> MutationStep {
         let state = core::mem::replace(&mut self.state, MutationOperationState::Terminal);
-        match state {
-            MutationOperationState::AwaitingHandleRelease { owned }
-                if matches!(permit.into_barrier(), Barrier::HandleRelease { .. }) =>
-            {
-                self.restart_resolution(owned, None, None, access)
+        match (state, permit.into_barrier()) {
+            (
+                MutationOperationState::AwaitingHandleRelease { owned },
+                Barrier::HandleRelease { .. },
+            )
+            | (
+                MutationOperationState::AwaitingReleases { owned },
+                Barrier::Journal(JournalGoal::Checkpointed(_)),
+            ) => self.restart_resolution(owned, None, None, access),
+            (
+                state @ MutationOperationState::Reserved { .. },
+                Barrier::Journal(JournalGoal::Checkpointed(_)),
+            ) => {
+                self.state = state;
+                MutationStep::PrepareWrites { operation: self }
             }
+            (
+                state @ MutationOperationState::Accepting { .. },
+                Barrier::Journal(JournalGoal::Sealed(_)),
+            ) => {
+                self.state = state;
+                MutationStep::Transition(OperationTransition::Publish { publication: self })
+            }
+            (
+                MutationOperationState::AwaitingCheckpoint(acknowledgment),
+                Barrier::Journal(JournalGoal::Checkpointed(_)),
+            ) => self.advance_acknowledgment(acknowledgment, access),
             _ => {
                 crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()
                     .bugcheck()
@@ -1564,8 +1488,8 @@ impl MutationRequestOperation {
 
     /// Integrates one event, returning resolution work only after this phase's temporaries die.
     ///
-    /// The independent frame is required by the bounded kernel stack. Commit and checkpoint
-    /// state transitions must not remain on the stack while namespace traversal calls the OS.
+    /// The independent frame is required by the bounded kernel stack. Event dispatch must not
+    /// remain on the stack while namespace traversal calls the OS.
     #[inline(never)]
     fn advance_event(
         mut self: Box<Self>,
@@ -1574,7 +1498,7 @@ impl MutationRequestOperation {
     ) -> MutationStep {
         let event = match event {
             CompletionEvent::BarrierReleased(permit) => {
-                return self.advance_handle_release(permit, access);
+                return self.advance_barrier(permit, access);
             }
             CompletionEvent::Dispatch(event) => event,
             CompletionEvent::PassiveCompleted(completion) => {
@@ -1676,6 +1600,7 @@ impl MutationRequestOperation {
             | MutationOperationState::MetadataFlushing { owned, .. }
             | MutationOperationState::PreparingSizeChange { owned, .. }
             | MutationOperationState::AwaitingHandleRelease { owned }
+            | MutationOperationState::AwaitingReleases { owned }
             | MutationOperationState::VerifyingCreateAdmission { owned, .. }
             | MutationOperationState::PreparingDeletion { owned, .. }
             | MutationOperationState::PreparingWriteOpen { owned }
@@ -1695,57 +1620,37 @@ impl MutationRequestOperation {
                     event,
                 }
             }
-            state @ MutationOperationState::AwaitingCommit { .. } => {
-                self.state = state;
-                MutationStep::PrepareCommit {
-                    operation: self,
-                    event,
-                }
+            MutationOperationState::WritingData {
+                context,
+                pending,
+                lease,
+            } => {
+                MutationStep::Transition(self.advance_data(context, pending, lease, event, access))
             }
-            MutationOperationState::CommitIo { context, phase } => {
-                MutationStep::Transition(self.advance_commit_io(context, phase, event, access))
+            MutationOperationState::Reserved { context, .. }
+                if matches!(event, DispatchEvent::CancelRequested) =>
+            {
+                MutationStep::Transition(
+                    self.reject_mutation(context, Error::OperationCancelled.into()),
+                )
             }
-            MutationOperationState::AwaitingVisibility { context, durable } => {
-                let DispatchEvent::VisibilityGranted(visibility) = event else {
-                    return MutationStep::Transition(self.fail_commit_path(
-                        context,
-                        Error::DeviceIo.into(),
-                        access,
-                    ));
-                };
-                self.state = MutationOperationState::PublishingDurable {
+            MutationOperationState::Accepting { context, lease, .. }
+                if matches!(event, DispatchEvent::CancelRequested) =>
+            {
+                MutationStep::Transition(self.reject_written(
                     context,
-                    durable,
-                    visibility,
-                };
-                MutationStep::Transition(OperationTransition::Publish { publication: self })
-            }
-            MutationOperationState::PublishingDurable { context, .. } => MutationStep::Transition(
-                self.fail_commit_path(context, Error::DeviceIo.into(), access),
-            ),
-            MutationOperationState::AwaitingCheckpoint(pending) => {
-                self.await_checkpoint(pending, event, access)
-            }
-            MutationOperationState::CheckpointIo {
-                phase,
-                publication,
-                epoch,
-            } => MutationStep::Transition(self.advance_checkpoint_io(
-                phase,
-                publication,
-                epoch,
-                event,
-                access,
-            )),
-            MutationOperationState::PublishingCheckpoint { publication, .. } => {
-                MutationStep::Transition(self.fail_checkpoint(
-                    publication,
-                    StorageFailureClass::DurabilityUnknown { completed: 0 },
+                    lease,
+                    Error::OperationCancelled.into(),
                     access,
                 ))
             }
-            MutationOperationState::Terminal => {
-                MutationStep::Transition(OperationTransition::Retired)
+            // These phases only wait for the volume, and an accepted change cannot be cancelled.
+            MutationOperationState::Reserved { .. }
+            | MutationOperationState::Accepting { .. }
+            | MutationOperationState::AwaitingCheckpoint(_)
+            | MutationOperationState::Terminal => {
+                crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()
+                    .bugcheck()
             }
         }
     }
@@ -1866,29 +1771,9 @@ impl MutationRequestOperation {
 impl MountedVolumeOperation for MutationRequestOperation {
     fn mounted_transfers(&mut self) -> Option<&mut dyn ext4_core::TransferGroup> {
         match &mut self.state {
-            MutationOperationState::CheckpointIo {
-                phase: CheckpointIoPhase::HomeWrite { pending },
-                ..
-            } => Some(pending),
-            MutationOperationState::CommitIo {
-                phase: CommitIoPhase::PrecommitWrite { pending },
-                ..
-            } => Some(pending),
+            MutationOperationState::WritingData { pending, .. } => Some(pending),
             _ => None,
         }
-    }
-
-    fn append_reservation(&self) -> Option<&ReservedMutation> {
-        if let MutationOperationState::AwaitingCommit {
-            reserved,
-            publication,
-            ..
-        } = &self.state
-            && publication.allows_journal_acknowledgment()
-        {
-            return Some(reserved);
-        }
-        None
     }
 
     fn advance_mounted(
@@ -1903,8 +1788,8 @@ impl MountedVolumeOperation for MutationRequestOperation {
                 MutationStep::Reserve { operation, event } => {
                     step = operation.reserve_mutation(event, access);
                 }
-                MutationStep::PrepareCommit { operation, event } => {
-                    step = operation.prepare_commit(event, access);
+                MutationStep::PrepareWrites { operation } => {
+                    step = operation.prepare_writes(access);
                 }
                 MutationStep::Resolve {
                     operation,
@@ -1923,65 +1808,15 @@ impl MountedVolumeOperation for MutationRequestOperation {
         failure: StorageFailureClass,
         access: &mut MountedVolumeAccess<'_>,
     ) {
-        if matches!(
-            (&self.state, failure),
-            (
-                MutationOperationState::CommitIo { .. },
-                StorageFailureClass::DurabilityUnknown { .. }
-            )
-        ) && let Some(deletion) = self.cleanup_deletion.as_mut()
-        {
-            deletion.preserve_pending_after_uncertain_effect();
-        }
-        match (&self.state, failure) {
-            (_, StorageFailureClass::ReadUnreliable) => {
-                access.record_read_unreliable();
-            }
-            (
-                MutationOperationState::CommitIo { .. },
-                StorageFailureClass::DurabilityUnknown { .. },
-            ) => {
+        match failure {
+            StorageFailureClass::ReadUnreliable => access.record_read_unreliable(),
+            StorageFailureClass::DurabilityUnknown { .. }
+                if matches!(self.state, MutationOperationState::WritingData { .. }) =>
+            {
                 access.record_durability_unknown();
             }
-            (MutationOperationState::CheckpointIo { .. }, StorageFailureClass::Terminal) => {
-                access.record_durable_abort();
-            }
-            (
-                MutationOperationState::CheckpointIo { .. },
-                StorageFailureClass::DurabilityUnknown { .. },
-            ) => {
-                access.record_durability_unknown();
-            }
-            (
-                MutationOperationState::Resolving { .. },
-                StorageFailureClass::Terminal | StorageFailureClass::DurabilityUnknown { .. },
-            )
-            | (
-                MutationOperationState::AwaitingIntent { .. }
-                | MutationOperationState::VerifyingCreateAdmission { .. }
-                | MutationOperationState::AbortingCreate { .. }
-                | MutationOperationState::RestartingAfterAbort { .. }
-                | MutationOperationState::CheckingOplock { .. }
-                | MutationOperationState::OplockDelegated { .. }
-                | MutationOperationState::OplockReady { .. }
-                | MutationOperationState::AwaitingCommit { .. }
-                | MutationOperationState::PreparingSizeChange { .. }
-                | MutationOperationState::PreparingDeletion { .. }
-                | MutationOperationState::PreparingWriteOpen { .. }
-                | MutationOperationState::PreparingRelocation { .. }
-                | MutationOperationState::FreezingStream { .. }
-                | MutationOperationState::AwaitingHandleRelease { .. }
-                | MutationOperationState::CacheWriting { .. }
-                | MutationOperationState::CachePurging { .. }
-                | MutationOperationState::MetadataFlushing { .. }
-                | MutationOperationState::AwaitingVisibility { .. }
-                | MutationOperationState::PublishingDurable { .. }
-                | MutationOperationState::AwaitingCheckpoint(_)
-                | MutationOperationState::PublishingCheckpoint { .. }
-                | MutationOperationState::Terminal,
-                _,
-            )
-            | (MutationOperationState::CommitIo { .. }, StorageFailureClass::Terminal) => {}
+            // A failed read of the resolver has no effect on the medium.
+            StorageFailureClass::Terminal | StorageFailureClass::DurabilityUnknown { .. } => {}
         }
     }
 }

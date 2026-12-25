@@ -4,6 +4,7 @@ mod cancellation;
 mod finalization_queue;
 use finalization_queue::FinalizationQueue;
 mod inbox;
+mod journal;
 mod lifecycle;
 #[cfg(not(test))]
 use inbox::CompletionInbox;
@@ -187,11 +188,6 @@ pub(crate) trait CompletionOperation: fmt::Debug + Send + 'static {
         None
     }
 
-    /// Only a parked ordinary mutation may extend an unissued checkpoint.
-    fn append_candidate(&self) -> Option<&ext4_core::ReservedMutation> {
-        None
-    }
-
     /// Names the retained authority required at each physical submission, including retries.
     #[cfg(not(test))]
     fn storage_submission_source(&self) -> crate::state::StorageSubmissionSource {
@@ -239,12 +235,6 @@ pub(crate) enum DispatchEvent {
     CancelRequested,
     /// The complete mutation resource set was acquired atomically.
     IntentGranted(ext4_core::MutationLease),
-    /// The journal commit slot was granted.
-    CommitGranted(ext4_core::CommitLease),
-    /// The short durable-epoch visibility gate was granted.
-    VisibilityGranted(ext4_core::VisibilityLease),
-    /// The checkpoint slot was granted independently of visibility.
-    CheckpointGranted(ext4_core::CheckpointLease),
 }
 
 impl DispatchEvent {
@@ -295,8 +285,8 @@ impl BarrierPermit {
 
 /// Events owned by the Windows executor, including failures with native status semantics.
 ///
-/// `VolumeFailed` reports a rejected grant or wait, including visibility and checkpoint
-/// requests after commit. It does not stand in for the return of a submitted lower request.
+/// `VolumeFailed` reports a rejected grant or wait, including a wait of an accepted change for
+/// its durability. It does not stand in for the return of a submitted lower request.
 #[derive(Debug)]
 pub(crate) enum CompletionEvent {
     /// A reactor stimulus carrying its original consuming grant or lower completion.
@@ -348,18 +338,6 @@ impl CompletionEvent {
             }
         }
     }
-
-    /// Contentious grants remain pending; an independently revoked session becomes a concrete event.
-    fn grant_wait<G>(
-        grant: DriverResult<Option<G>>,
-        granted: impl FnOnce(G) -> Self,
-    ) -> Option<Self> {
-        match grant {
-            Ok(None) => None,
-            Ok(Some(grant)) => Some(granted(grant)),
-            Err(error) => Some(Self::VolumeFailed(error)),
-        }
-    }
 }
 
 /// Operation payload valid only for the file-system control device.
@@ -379,11 +357,6 @@ pub(crate) trait ControlDeviceOperation: fmt::Debug + Send + 'static {
 pub(crate) trait MountedVolumeOperation: fmt::Debug + Send + 'static {
     /// Ordered data and home writes and committed reads supply this capability.
     fn mounted_transfers(&mut self) -> Option<&mut dyn ext4_core::TransferGroup> {
-        None
-    }
-
-    /// The intent-protected reservation for admission at the commit lane.
-    fn append_reservation(&self) -> Option<&ext4_core::ReservedMutation> {
         None
     }
 
@@ -423,10 +396,6 @@ impl<T: MountedVolumeOperation> CompletionOperation for T {
         self.mounted_transfers()
     }
 
-    fn append_candidate(&self) -> Option<&ext4_core::ReservedMutation> {
-        self.append_reservation()
-    }
-
     #[cfg(not(test))]
     fn storage_submission_source(&self) -> crate::state::StorageSubmissionSource {
         MountedVolumeOperation::storage_submission_source(self)
@@ -450,44 +419,21 @@ impl<T: MountedVolumeOperation> CompletionOperation for T {
     }
 }
 
-/// Authority consumed by one allocation-free reactor publication.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum PublicationAuthority {
-    /// Mutation publication releases resource intents and the serialized commit grant.
-    Mutation {
-        /// FIFO mutation ticket whose grants are consumed.
-        ticket: u64,
-    },
-    /// Checkpoint publication releases journal space but owns no resource intent.
-    Checkpoint {
-        /// Overlay epoch being retired.
-        epoch: ext4_core::EpochSequence,
-    },
-}
-
-/// Prebuilt publication that reuses its existing operation allocation.
+/// Mutation that is ready to change what other requests observe.
 pub(crate) trait PreparedPublication: CompletionOperation {
-    /// Scheduler authority consumed by this publication.
-    fn authority(&self) -> PublicationAuthority;
+    /// FIFO mutation ticket whose intent protects the publication.
+    fn ticket(&self) -> u64;
 
-    /// Applies the allocation-free publication while revalidating revocable session authority.
-    /// Successful mutation publication returns its acknowledgment and detached checkpoint owner.
-    /// Rejection retains native cleanup and handle-lane ownership in the next transition; upper
-    /// completion may be notified only after that transition finishes.
+    /// Applies the publication in one actor step while revalidating revocable session authority.
     fn publish(self: Box<Self>, access: &mut MountedVolumeAccess<'_>) -> PublicationOutcome;
 }
 
-/// Publication and acknowledgment remain distinct when media ownership can be revoked.
+/// Whether a publication changed the visible epoch, with the operation's next action.
 #[derive(Debug)]
 pub(crate) enum PublicationOutcome {
-    /// The prepared epoch and native projection were applied in this actor turn.
-    Published {
-        /// Same operation allocation, retaining any detached checkpoint work.
-        operation: Box<dyn CompletionOperation>,
-        /// Prepared upper acknowledgment, delivered after releasing the mounted borrow and lane.
-        completion: Option<super::PreparedIrpCompletion>,
-    },
-    /// No epoch or native effect was published; mandatory cleanup owns the continuation.
+    /// Other requests observe the new epoch, so the intent and the handle lane are free.
+    Published(OperationTransition),
+    /// Nothing changed. The operation keeps its intent, handle lane and native cleanup duty.
     Rejected(OperationTransition),
 }
 
@@ -609,13 +555,6 @@ pub(crate) enum OperationTransition {
         /// Operation resumed only by the resulting intent grant.
         suspended: Box<dyn CompletionOperation>,
     },
-    /// Wait for the serialized journal commit slot.
-    RequestCommit {
-        /// FIFO mutation ticket.
-        ticket: u64,
-        /// Operation resumed only by its commit grant.
-        suspended: Box<dyn CompletionOperation>,
-    },
     /// Deliver one exact event to another operation in a later actor turn.
     ///
     /// A wrapper that finishes its own protocol hands the original operation back to the
@@ -642,7 +581,7 @@ pub(crate) enum OperationTransition {
     },
     /// Return only unused mutation grants, then re-resolve the exact authority after a delay.
     RestartUnpublishedMutation {
-        /// This operation has not issued a commit transfer.
+        /// This operation has published nothing.
         suspended: Box<dyn CompletionOperation>,
     },
     /// Arm one fixed storage retry timer.
@@ -657,7 +596,7 @@ pub(crate) enum OperationTransition {
         /// Consumed same-media gate with original operation, buffer and ordinary lower flags.
         prepared: StorageCommand<ScheduledStorageOperation>,
     },
-    /// Wait for a visibility, checkpoint, or terminal-barrier grant.
+    /// Wait for a condition of the whole session.
     Wait {
         /// Exact condition whose release produces an event.
         condition: WaitCondition,
@@ -671,9 +610,9 @@ pub(crate) enum OperationTransition {
         /// Close operation resumed only when the condition becomes true.
         suspended: Box<dyn CompletionOperation>,
     },
-    /// Apply a prebuilt allocation-free publication and continue one operation.
+    /// Publish one mutation and continue its operation.
     Publish {
-        /// Publication values and continuation prepared before visibility is granted.
+        /// Operation that still holds every resource intent.
         publication: Box<dyn PreparedPublication>,
     },
     /// Release operation authority before notifying upper drivers of the prepared result.
@@ -1467,7 +1406,6 @@ impl CompletionReactor {
             if let Some(retirement) = self.with_target(ReactorTarget::observe_storage_revocation) {
                 MountedVolumeDevice::unregister_shutdown_notification(self.device);
                 progressed |= self.cancel_active_for_drain();
-                self.grant_available_commit();
                 self.grant_all_available_waits();
                 if retirement == VolumeRetirement::Start {
                     MountedVolumeDevice::schedule_retirement(self.device);
@@ -1488,6 +1426,7 @@ impl CompletionReactor {
             progressed |= self.maintain_media_ownership();
             progressed |= self.admit_pending_requests();
             progressed |= self.drive_ready_operations();
+            progressed |= self.maintain_journal();
             progressed |= self.drain_deferred_notifications();
             progressed |= self.maintain_delayed_close();
             if self.with_target(ReactorTarget::recheck_terminal_retirement)
@@ -1504,6 +1443,7 @@ impl CompletionReactor {
                 && self.paging_pending.load(Ordering::Acquire) == 0
                 && self.terminal_pending.load(Ordering::Acquire) == 0
                 && !self.has_active()
+                && self.journal_settled()
                 && self.delayed_close_timer_state() == ActorTimerState::Idle
                 && self.delayed_close_ready.load(Ordering::Acquire) == 0
                 && self.ownership_timer_state() == ActorTimerState::Idle
@@ -1518,19 +1458,8 @@ impl CompletionReactor {
                     .store(ReactorState::Stopped.as_raw(), Ordering::Release);
                 return;
             }
-            let draining = self.state() == ReactorState::Draining;
-            let timeout = self.with_target(|target| match target {
-                ReactorTarget::ControlDevice(_) => None,
-                ReactorTarget::MountedVolume(binding) => binding.with_access(|access| {
-                    if draining {
-                        access.seal_checkpoint();
-                    }
-                    access.checkpoint_wait()
-                }),
-            });
-            if timeout == Some(0) {
-                self.grant_all_available_waits();
-            } else if !progressed {
+            let timeout = self.journal_wait();
+            if !progressed {
                 scan.wait_if_idle(timeout);
             }
         }
@@ -1565,7 +1494,7 @@ impl CompletionReactor {
             Err(_error) => {
                 // No reclaim transfer was issued. Quiescent owners remain replay obligations,
                 // not an idle spin on an unallocatable or unauthorized operation.
-                self.with_mounted_access(|access| access.record_durable_abort());
+                self.with_mounted_access(|access| access.record_abandoned_reclaim());
                 self.retire_operation(slot.index());
             }
         }
@@ -1652,14 +1581,6 @@ impl CompletionReactor {
                     }
                 }
                 SlotPayload::Ready { operation, event } => {
-                    // A queued commit lease can still be revoked. Once delivered, core
-                    // preparation can consume it before returning the first write. Replacing
-                    // that write with cancellation would strand the journal transaction.
-                    let event = match event {
-                        CompletionEvent::Dispatch(DispatchEvent::CommitGranted(_)) => event
-                            .prefer_cancellation(self.consume_cancellation_before_effect(index)),
-                        other => other,
-                    };
                     self.with_target(|target| operation.advance(event, target))
                 }
                 #[cfg(not(test))]
@@ -1847,23 +1768,6 @@ impl CompletionReactor {
                     });
                     self.grant_available_intents();
                 }
-                OperationTransition::RequestCommit { ticket, suspended } => {
-                    let Some(suspended) = self.resume_cancel_if_requested(index, suspended) else {
-                        return;
-                    };
-                    let Some(identity) = self.with_scheduler(|scheduler| scheduler.identity(index))
-                    else {
-                        KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
-                    };
-                    self.with_slots(|slots| {
-                        slots.publish(identity, |scheduler| {
-                            scheduler
-                                .request_commit(identity, ticket)
-                                .then_some(SlotPayload::Waiting(suspended))
-                        });
-                    });
-                    self.grant_available_commit();
-                }
                 #[cfg(not(test))]
                 OperationTransition::DeliverEvent { operation, event } => {
                     let Some(identity) = self.with_scheduler(|scheduler| scheduler.identity(index))
@@ -1878,9 +1782,7 @@ impl CompletionReactor {
                 }
                 OperationTransition::RestartUnpublishedMutation { suspended } => {
                     self.release_intent(index);
-                    self.abandon_commit(index);
                     self.grant_available_intents();
-                    self.grant_available_commit();
                     self.grant_all_available_waits();
                     transition = OperationTransition::DeferOperation { suspended };
                     continue;
@@ -1981,10 +1883,7 @@ impl CompletionReactor {
                     self.grant_available_wait(index);
                 }
                 OperationTransition::Publish { publication } => {
-                    let authority = publication.authority();
-                    if matches!(authority, PublicationAuthority::Mutation { .. })
-                        && self.consume_cancellation_before_effect(index)
-                    {
+                    if self.consume_cancellation_before_effect(index) {
                         self.set_ready_operation_event(
                             index,
                             publication,
@@ -1992,34 +1891,29 @@ impl CompletionReactor {
                         );
                         return;
                     }
-                    self.consume_publication_authority(index, authority);
-                    let (operation, completion) =
+                    let ticket = publication.ticket();
+                    if !self.with_scheduler(|scheduler| {
+                        scheduler
+                            .identity(index)
+                            .is_some_and(|identity| scheduler.holds_intent(identity, ticket))
+                    }) {
+                        KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
+                    }
+                    transition =
                         match self.with_mounted_access(|access| publication.publish(access)) {
-                            PublicationOutcome::Published {
-                                operation,
-                                completion,
-                            } => (operation, completion),
-                            PublicationOutcome::Rejected(next) => {
-                                transition = next;
-                                continue;
+                            PublicationOutcome::Published(next) => {
+                                // Retirement releases the same authority for a finished operation.
+                                if !matches!(
+                                    next,
+                                    OperationTransition::Complete(_) | OperationTransition::Retired
+                                ) {
+                                    self.release_published_authority(index);
+                                }
+                                next
                             }
+                            PublicationOutcome::Rejected(next) => next,
                         };
-                    if matches!(authority, PublicationAuthority::Mutation { .. }) {
-                        self.retire_cancel_slot(index);
-                        self.release_handle_lane(index);
-                    }
-                    self.set_ready_operation_event(
-                        index,
-                        operation,
-                        CompletionEvent::Dispatch(DispatchEvent::Admitted),
-                    );
-                    self.grant_available_intents();
-                    self.grant_available_commit();
-                    self.grant_all_available_waits();
-                    self.grant_all_handle_turns();
-                    if let Some(completion) = completion {
-                        let _status = completion.notify();
-                    }
+                    continue;
                 }
                 OperationTransition::CompleteFinalization {
                     completion,
@@ -2056,7 +1950,6 @@ impl CompletionReactor {
     /// Relinquishes the request's actor scheduling authority before invoking upper drivers.
     fn retire_operation(&self, index: usize) {
         self.release_intent(index);
-        self.abandon_commit(index);
         self.retire_cancel_slot(index);
         #[cfg(not(test))]
         self.release_disk_accounting(index);
@@ -2067,7 +1960,17 @@ impl CompletionReactor {
             KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
         }
         self.grant_available_intents();
-        self.grant_available_commit();
+        self.grant_all_available_waits();
+        self.grant_all_handle_turns();
+    }
+
+    /// Lets other requests use what a published mutation protected, while the mutation itself
+    /// still waits for durability.
+    fn release_published_authority(&self, index: usize) {
+        self.release_intent(index);
+        self.retire_cancel_slot(index);
+        self.release_handle_lane(index);
+        self.grant_available_intents();
         self.grant_all_available_waits();
         self.grant_all_handle_turns();
     }
@@ -2102,7 +2005,7 @@ impl CompletionReactor {
         });
     }
 
-    /// Detaches one top-level FILE_OBJECT lane while a post-publication checkpoint may continue.
+    /// Detaches one top-level FILE_OBJECT lane while its published mutation may continue.
     fn release_handle_lane(&self, index: usize) {
         let Some(identity) = self.with_scheduler(|scheduler| scheduler.identity(index)) else {
             KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
@@ -2151,64 +2054,17 @@ impl CompletionReactor {
         }
     }
 
-    /// Returns a pre-write commit grant to its mounted runtime.
-    fn abandon_commit(&self, index: usize) {
-        let Some(identity) = self.with_scheduler(|scheduler| scheduler.identity(index)) else {
-            KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
-        };
-        if let Some(acquisition) =
-            self.with_scheduler(|scheduler| scheduler.abandon_commit(identity))
-        {
-            self.with_mounted_access(|access| {
-                access.abandon_commit(acquisition);
-            });
-        }
-    }
-
-    /// Consumes scheduler grants before one allocation-free, revocable publication attempt.
-    fn consume_publication_authority(&self, index: usize, authority: PublicationAuthority) {
-        match authority {
-            PublicationAuthority::Mutation { ticket } => {
-                let Some(identity) = self.with_scheduler(|scheduler| scheduler.identity(index))
-                else {
-                    KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
-                };
-                if !self.with_scheduler(|scheduler| {
-                    scheduler.consume_mutation_authority(identity, ticket)
-                }) {
-                    KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
-                }
-            }
-            PublicationAuthority::Checkpoint { .. } => {
-                let Some(identity) = self.with_scheduler(|scheduler| scheduler.identity(index))
-                else {
-                    KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
-                };
-                if !self
-                    .with_scheduler(|scheduler| scheduler.checkpoint_authority_is_clear(identity))
-                {
-                    KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
-                }
-            }
-        }
-    }
-
     /// Grants newly unblocked resource sets in stable FIFO order.
     fn grant_available_intents(&self) {
         self.grant_intents_in_fifo_order();
     }
 
-    /// Grants the sole commit slot when checkpoint/journal-space state permits it.
-    fn grant_available_commit(&self) {
-        self.grant_next_commit();
-    }
-
-    /// Grants an already-satisfied visibility/checkpoint/barrier wait without probing its operation.
+    /// Grants an already-satisfied wait without probing its operation.
     fn grant_available_wait(&self, index: usize) {
         self.grant_wait_if_ready(index);
     }
 
-    /// Rechecks every concrete gate after commit/checkpoint ownership changes.
+    /// Rechecks every wait after a change that can satisfy it.
     fn grant_all_available_waits(&self) {
         for index in self.with_scheduler(|scheduler| scheduler.active_indices()) {
             self.grant_wait_if_ready(index);
@@ -2235,83 +2091,34 @@ impl CompletionReactor {
         }
     }
 
-    /// Attempts every queued per-volume commit in FIFO order without blocking other volumes.
-    fn grant_next_commit(&self) {
-        let mut attempted = [false; MAX_OPERATIONS];
-        loop {
-            let Some((identity, ticket)) =
-                self.with_scheduler(|scheduler| scheduler.next_commit_candidate(&attempted))
-            else {
-                return;
-            };
-            let index = identity.index();
-            let Some(was_attempted) = attempted.get_mut(index) else {
-                KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
-            };
-            *was_attempted = true;
-            let grant = self.with_slots(|slots| {
-                let SlotPayload::Waiting(operation) = &slots.slot_mut(identity).payload else {
-                    KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
-                };
-                let candidate = operation.append_candidate();
-                self.with_mounted_access(|access| access.acquire_commit(ticket, candidate))
-            });
-            let (operation, event) = match grant {
-                Ok(Some(grant)) => self.with_slots(|slots| {
-                    if !slots.scheduler.grant_commit(identity, grant.acquisition()) {
-                        KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
-                    }
-                    (
-                        slots.take_waiting(identity),
-                        CompletionEvent::Dispatch(DispatchEvent::CommitGranted(grant)),
-                    )
-                }),
-                Ok(None) => continue,
-                Err(error) => self.with_slots(|slots| {
-                    if !slots.scheduler.reject_commit(identity, ticket) {
-                        KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
-                    }
-                    (
-                        slots.take_waiting(identity),
-                        CompletionEvent::VolumeFailed(error),
-                    )
-                }),
-            };
-            self.set_ready_operation_event(index, operation, event);
-        }
-    }
-
     /// Evaluates each predicate under the sole actor, without nesting scheduler and volume borrows.
     /// # Errors
     /// Propagates failed durability, discard or ownership checks and an oplock conflict
     /// that requires the snapshot owner to release its reversible freeze.
     fn barrier_ready(&self, barrier: Barrier) -> DriverResult<bool> {
-        if !matches!(barrier, Barrier::HandleRelease { .. }) {
-            self.with_mounted_access(|access| access.seal_checkpoint());
-        }
         match barrier {
-            Barrier::VolumeDurability => {
-                let pending = self.with_scheduler(|scheduler| scheduler.has_commit_work());
-                self.with_mounted_access(|access| Ok(access.flush_ready()? && !pending))
-            }
-            Barrier::CheckpointDrain => {
-                let has_commit_work = self.with_scheduler(|scheduler| scheduler.has_commit_work());
-                self.with_mounted_access(|access| {
-                    access.authorize_durability()?;
-                    Ok(!has_commit_work && access.publication_is_idle())
-                })
-            }
+            Barrier::Journal(goal) => self.with_mounted_access(|access| {
+                access.authorize_durability()?;
+                Ok(access.has_reached(goal))
+            }),
+            Barrier::CheckpointDrain => self.with_mounted_access(|access| {
+                access.authorize_durability()?;
+                Ok(access.publication_is_idle())
+            }),
             Barrier::SnapshotDrain => {
-                let idle = self.with_mounted_access(|access| -> DriverResult<bool> {
-                    access.authorize_durability()?;
-                    Ok(access.publication_is_idle())
-                })?;
-                self.with_scheduler(|scheduler| scheduler.snapshot_ready(idle))
+                let (idle, active) =
+                    self.with_mounted_access(|access| -> DriverResult<(bool, bool)> {
+                        access.authorize_durability()?;
+                        Ok((access.publication_is_idle(), access.has_active_mutations()))
+                    })?;
+                self.with_scheduler(|scheduler| scheduler.snapshot_ready(idle, active))
             }
             Barrier::SessionDrain => {
-                let ownership_drained = self.with_scheduler(|scheduler| scheduler.ownership_idle());
+                let writers_drained = self.with_scheduler(|scheduler| {
+                    scheduler.ownership_idle() && scheduler.journal_idle()
+                });
                 let drained = self.with_mounted_access(|access| access.session_work_drained());
-                Ok(ownership_drained && drained)
+                Ok(writers_drained && drained)
             }
             Barrier::TrimAvailable => self.with_mounted_access(|access| access.trim_ready()),
             Barrier::MmpRelease => self.with_mounted_access(|access| access.mmp_close_ready()),
@@ -2328,21 +2135,6 @@ impl CompletionReactor {
             return;
         };
         let event = match condition {
-            WaitCondition::Visibility { ticket } => self.with_mounted_access(|access| {
-                CompletionEvent::grant_wait(access.try_grant_visibility(ticket), |grant| {
-                    CompletionEvent::Dispatch(DispatchEvent::VisibilityGranted(grant))
-                })
-            }),
-            WaitCondition::Checkpoint { epoch } => self.with_mounted_access(|access| {
-                if access.current_epoch_sequence() != epoch {
-                    // The successor owns the complete set of home images. Let
-                    // the previous operation release its preallocated slot.
-                    return Some(CompletionEvent::Dispatch(DispatchEvent::Admitted));
-                }
-                CompletionEvent::grant_wait(access.try_grant_checkpoint(epoch), |grant| {
-                    CompletionEvent::Dispatch(DispatchEvent::CheckpointGranted(grant))
-                })
-            }),
             WaitCondition::Barrier(barrier) => {
                 BarrierPermit::resolve(barrier, self.barrier_ready(barrier))
             }

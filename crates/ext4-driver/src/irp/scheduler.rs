@@ -5,7 +5,7 @@
 
 mod slots;
 
-use ext4_core::{EpochSequence, MutationResource};
+use ext4_core::{JournalGoal, MutationResource};
 use slots::SlotTable;
 
 use crate::kernel::status::{DriverError, DriverResult};
@@ -15,6 +15,8 @@ use crate::memory::DriverVec;
 pub(crate) const MAX_OPERATIONS: usize = 64;
 /// Physical ownership maintenance cannot depend on any user, paging or finalization request slot.
 const OWNERSHIP_SLOTS: core::ops::Range<usize> = 45..46;
+/// Requests of every class can wait for the journal, so its writer needs a slot that none holds.
+const JOURNAL_SLOTS: core::ops::Range<usize> = 42..43;
 
 /// Execution capacity belongs to independent progress responsibilities.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -37,7 +39,7 @@ impl ExecutionClass {
     /// Disjoint execution slots also determine each class's independent notification budget.
     pub(crate) const fn slots(self) -> core::ops::Range<usize> {
         match self {
-            Self::Ordinary => 0..43,
+            Self::Ordinary => 0..42,
             Self::Writeback => 43..44,
             Self::Verification => 44..45,
             Self::Paging => 47..63,
@@ -54,7 +56,7 @@ impl ExecutionClass {
 }
 
 /// Ordinary slots that read groups leave to new requests. Many large reads can run at once,
-/// while the commit lane and checkpoint bound the writes.
+/// while resource intents bound the writes.
 const READ_GROUP_HEADROOM: u32 = 22;
 
 /// Physical effect shared by every member of one transfer group.
@@ -241,27 +243,17 @@ impl IntentRequest {
 /// Reason an operation is suspended without a lower transfer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum WaitCondition {
-    /// Durable values are waiting for the epoch visibility gate.
-    Visibility {
-        /// Mutation ticket whose prepared state is awaiting publication.
-        ticket: u64,
-    },
-    /// Published overlay work is waiting for the checkpoint slot.
-    Checkpoint {
-        /// Visible epoch whose home-block checkpoint is awaiting publication.
-        epoch: EpochSequence,
-    },
     /// A previously ordered update may run only after the independent snapshot releases.
     SnapshotOpen,
-    /// Progress depends on a condition, without transferring an epoch or checkpoint lease.
+    /// Progress depends on a condition of the whole session.
     Barrier(Barrier),
 }
 
 /// The exact predicate carried from suspension through the consuming release event.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Barrier {
-    /// Flush waits for every queued or granted commit to become durable.
-    VolumeDurability,
+    /// Accepted changes must get this far through the journal first.
+    Journal(JournalGoal),
     /// Session termination joins physical mutations, discard and MMP regardless of journal health.
     SessionDrain,
     /// Snapshot exclusion must yield if an outstanding break can require ordinary writes.
@@ -290,11 +282,6 @@ pub(crate) enum Phase {
     HandleTurn,
     /// Resource intent is queued under FIFO arbitration.
     Intent(IntentRequest),
-    /// Journal commit grant is queued.
-    Commit {
-        /// Mutation ticket queued for the serialized commit lane.
-        ticket: u64,
-    },
     /// Non-I/O gate wait.
     Waiting(WaitCondition),
     /// One retry timer is armed.
@@ -305,7 +292,7 @@ pub(crate) enum Phase {
     Registering,
     /// A completion envelope owns the lower lifetime.
     Lower,
-    /// A non-cancellable native work envelope owns the operation without intent or commit grants.
+    /// A non-cancellable native work envelope owns the operation without an intent grant.
     Passive,
     /// A guaranteed pre-I/O media gate freezes logical grants while raw verification reenters.
     /// It retains no lower IRP or native resource and cannot execute Cache Manager work.
@@ -328,10 +315,8 @@ struct HeldIntent {
 struct Slot {
     /// Monotonic reuse generation.
     generation: u64,
-    /// Resource set held through mutation visibility publication.
+    /// Resource set held until the mutation joins the running transaction.
     intent: Option<HeldIntent>,
-    /// Commit grant held through mutation publication.
-    commit: Option<ext4_core::CommitAcquisition>,
     /// Published cancellation not yet consumed.
     cancel_pending: bool,
     /// Cancellation remains legal before the effect boundary.
@@ -357,7 +342,6 @@ impl Slot {
         Self {
             generation: 0,
             intent: None,
-            commit: None,
             cancel_pending: false,
             cancel_enabled: false,
             admission: None,
@@ -411,7 +395,7 @@ pub(crate) struct Scheduler {
     slots: SlotTable,
     /// Terminal drain closes further model admission.
     draining: bool,
-    /// One no-IRP reclaim may borrow ordinary capacity until its checkpoint retires.
+    /// One no-IRP reclaim may borrow ordinary capacity until it is accepted.
     retained_reclaim: Option<SlotId>,
 }
 
@@ -536,6 +520,17 @@ impl Scheduler {
         self.slots.first_free(OWNERSHIP_SLOTS).is_some()
     }
 
+    /// Reserves the only writer of the journal. A draining volume still has accepted changes
+    /// to write, and no request may cancel them.
+    pub(crate) fn reserve_journal(&mut self) -> Option<SlotId> {
+        self.slots.reserve(JOURNAL_SLOTS, false)
+    }
+
+    /// Whether no journal step owns lower I/O or an unpublished result.
+    pub(crate) fn journal_idle(&self) -> bool {
+        self.slots.first_free(JOURNAL_SLOTS).is_some()
+    }
+
     /// Reports whether this class can execute without consuming another class's progress capacity.
     pub(crate) fn available(&self, class: ExecutionClass) -> bool {
         (!self.draining || class == ExecutionClass::Finalization)
@@ -571,7 +566,6 @@ impl Scheduler {
         if !matches!(slot.phase, Phase::Actor)
             || slot.admission != Some(Admission::Device)
             || slot.intent.is_some()
-            || slot.commit.is_some()
         {
             return false;
         }
@@ -597,10 +591,7 @@ impl Scheduler {
             })
             .fold(0_u64, |mask, (index, _)| mask | (1_u64 << index));
         let slot = self.slot_mut(identity)?;
-        if !matches!(slot.phase, Phase::Actor)
-            || slot.intent.is_some()
-            || slot.commit.is_some()
-            || slot.admission.is_some()
+        if !matches!(slot.phase, Phase::Actor) || slot.intent.is_some() || slot.admission.is_some()
         {
             return None;
         }
@@ -623,25 +614,29 @@ impl Scheduler {
         Some(start)
     }
 
-    /// Arms an observation delay only when no mutation intent or commit is retained.
+    /// Arms an observation delay only when no mutation intent is retained.
     pub(crate) fn begin_observation_timer(&mut self, identity: SlotId) -> bool {
         let Some(slot) = self.slot_mut(identity) else {
             return false;
         };
-        if !matches!(slot.phase, Phase::Actor) || slot.intent.is_some() || slot.commit.is_some() {
+        if !matches!(slot.phase, Phase::Actor) || slot.intent.is_some() {
             return false;
         }
         slot.phase = Phase::Retry;
         true
     }
 
-    /// Moves one ready slot to the actor; physical ownership cannot wait behind user continuations.
+    /// Moves one ready slot to the actor. Physical ownership and the journal cannot wait behind
+    /// user continuations.
     pub(crate) fn take_ready(&mut self) -> Option<SlotId> {
-        let index = OWNERSHIP_SLOTS.chain(self.slots.indices()).find(|index| {
-            self.slots
-                .get(*index)
-                .is_some_and(|slot| matches!(slot.phase, Phase::Ready))
-        })?;
+        let index = OWNERSHIP_SLOTS
+            .chain(JOURNAL_SLOTS)
+            .chain(self.slots.indices())
+            .find(|index| {
+                self.slots
+                    .get(*index)
+                    .is_some_and(|slot| matches!(slot.phase, Phase::Ready))
+            })?;
         let slot = self.slots.get_mut(index)?;
         slot.phase = Phase::Actor;
         Some(SlotId {
@@ -653,8 +648,7 @@ impl Scheduler {
     /// Sets an actor-owned slot to a new phase.
     ///
     /// Native work may wait for paging mutations, so entering Passive releases provisional
-    /// intents. A held commit forbids that transition: its owner must finish or abandon commit
-    /// authority before native suspension. Resumption must reacquire any required intent.
+    /// intents. Resumption must reacquire any required intent.
     pub(crate) fn set_phase(&mut self, identity: SlotId, phase: Phase) -> bool {
         let Some(slot) = self.slot_mut(identity) else {
             return false;
@@ -663,9 +657,6 @@ impl Scheduler {
             return false;
         }
         if matches!(phase, Phase::Passive) {
-            if slot.commit.is_some() {
-                return false;
-            }
             slot.intent = None;
         }
         slot.phase = phase;
@@ -810,11 +801,7 @@ impl Scheduler {
         }
         slot.cancel_pending = true;
         match slot.phase {
-            Phase::Ready
-            | Phase::HandleTurn
-            | Phase::Intent(_)
-            | Phase::Commit { .. }
-            | Phase::Waiting(_) => {
+            Phase::Ready | Phase::HandleTurn | Phase::Intent(_) | Phase::Waiting(_) => {
                 slot.phase = Phase::Ready;
                 CancelDisposition::ResumeOperation
             }
@@ -915,87 +902,6 @@ impl Scheduler {
         true
     }
 
-    /// Queues one commit request from actor ownership.
-    pub(crate) fn request_commit(&mut self, identity: SlotId, ticket: u64) -> bool {
-        self.set_phase(identity, Phase::Commit { ticket })
-    }
-
-    /// Returns the earliest unattempted queued commit.
-    pub(crate) fn next_commit_candidate(
-        &self,
-        attempted: &[bool; MAX_OPERATIONS],
-    ) -> Option<(SlotId, u64)> {
-        self.slots
-            .iter()
-            .filter_map(|(index, slot)| {
-                let attempted = attempted.get(index).copied()?;
-                if attempted {
-                    return None;
-                }
-                let Phase::Commit { ticket } = slot.phase else {
-                    return None;
-                };
-                Some((
-                    SlotId {
-                        index,
-                        generation: slot.generation,
-                    },
-                    ticket,
-                ))
-            })
-            .min_by_key(|(_, ticket)| *ticket)
-    }
-
-    /// Records a runtime-granted commit and enters actor ownership.
-    pub(crate) fn grant_commit(
-        &mut self,
-        identity: SlotId,
-        acquisition: ext4_core::CommitAcquisition,
-    ) -> bool {
-        let ticket = acquisition.ticket();
-        let Some(slot) = self.slot_mut(identity) else {
-            return false;
-        };
-        if !matches!(slot.phase, Phase::Commit { ticket: queued } if queued == ticket)
-            || slot.commit.is_some()
-        {
-            return false;
-        }
-        slot.commit = Some(acquisition);
-        slot.phase = Phase::Actor;
-        true
-    }
-
-    /// Returns an ungranted commit to actor ownership for its terminal volume-failure event.
-    /// No commit capability is fabricated, and existing resource intents remain until completion.
-    pub(crate) fn reject_commit(&mut self, identity: SlotId, ticket: u64) -> bool {
-        let Some(slot) = self.slot_mut(identity) else {
-            return false;
-        };
-        if !matches!(slot.phase, Phase::Commit { ticket: queued } if queued == ticket)
-            || slot.commit.is_some()
-        {
-            return false;
-        }
-        slot.phase = Phase::Actor;
-        true
-    }
-
-    /// Removes a pre-write commit grant for return to the runtime.
-    pub(crate) fn abandon_commit(
-        &mut self,
-        identity: SlotId,
-    ) -> Option<ext4_core::CommitAcquisition> {
-        self.slot_mut(identity)?.commit.take()
-    }
-
-    /// Returns whether any queued or held commit remains.
-    pub(crate) fn has_commit_work(&self) -> bool {
-        self.slots
-            .iter()
-            .any(|(_, slot)| slot.commit.is_some() || matches!(slot.phase, Phase::Commit { .. }))
-    }
-
     /// Overflow writeback cannot park behind a handle whose owner still needs this capacity.
     pub(super) fn writeback_turn_available(&self, handle: HandleId) -> bool {
         let admission = Admission::Handle {
@@ -1029,12 +935,16 @@ impl Scheduler {
     /// FsRtl can need ordinary owner writeback before acknowledging a break. A reversible
     /// freeze cannot wait for such a request while withholding that writeback.
     /// # Errors
-    /// Returns a retryable busy status only while the journal still needs to drain.
-    pub(super) fn snapshot_ready(&self, publication_idle: bool) -> DriverResult<bool> {
-        if publication_idle && !self.has_commit_work() && self.retained_reclaim.is_none() {
+    /// Returns a retryable busy status only while admitted mutations still have to finish.
+    pub(super) fn snapshot_ready(
+        &self,
+        publication_idle: bool,
+        mutations_active: bool,
+    ) -> DriverResult<bool> {
+        if publication_idle && !mutations_active && self.retained_reclaim.is_none() {
             return Ok(true);
         }
-        if self.has_oplock_wait() {
+        if mutations_active && self.has_oplock_wait() {
             return Err(DriverError::DeviceBusy);
         }
         Ok(false)
@@ -1098,28 +1008,13 @@ impl Scheduler {
         self.enter_phase(index, |phase| matches!(phase, Phase::HandleTurn))
     }
 
-    /// Consumes grants required by mutation publication.
-    pub(crate) fn consume_mutation_authority(&mut self, identity: SlotId, ticket: u64) -> bool {
-        let Some(slot) = self.slot_mut(identity) else {
-            return false;
-        };
-        let intent = slot.intent.take();
-        let commit = slot.commit.take();
-        matches!(intent, Some(HeldIntent { ticket: held, .. }) if held == ticket)
-            && commit.is_some_and(|grant| grant.ticket() == ticket)
-    }
-
-    /// Verifies that checkpoint publication owns no mutation grants.
-    pub(crate) fn checkpoint_authority_is_clear(&self, identity: SlotId) -> bool {
-        self.slot(identity)
-            .is_some_and(|slot| slot.intent.is_none() && slot.commit.is_none())
-    }
-
-    /// Returns the live slot matching an exact index-generation identity.
-    fn slot(&self, identity: SlotId) -> Option<&Slot> {
+    /// Whether a slot still holds the intent granted for this mutation ticket.
+    pub(crate) fn holds_intent(&self, identity: SlotId, ticket: u64) -> bool {
         self.slots
             .get(identity.index)
             .filter(|slot| slot.generation == identity.generation)
+            .and_then(|slot| slot.intent.as_ref())
+            .is_some_and(|held| held.ticket == ticket)
     }
 
     /// Returns the uniquely borrowed live slot matching an exact identity.
@@ -1192,7 +1087,7 @@ mod tests {
         );
     }
 
-    use ext4_core::MutationResource;
+    use ext4_core::{JournalGoal, MutationResource};
 
     use crate::irp::FinalizationRequest;
     use crate::memory::DriverVec;
@@ -1213,24 +1108,6 @@ mod tests {
             };
             value
         }};
-    }
-
-    /// Issue a real mount-scoped acquisition for the actor being scheduled.
-    /// # Errors
-    /// Propagates journal fixture I/O and mount failures. A missing grant on the
-    /// newly mounted, uncontended coordinator violates the scheduler fixture contract.
-    fn acquire(
-        ticket: u64,
-    ) -> Result<ext4_core::CommitAcquisition, crate::kernel::status::DriverError> {
-        use crate::kernel::status::DriverError;
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tools/xtask/fixtures/journal/external-4k-v3-64.filesystem.img");
-        let image = std::fs::read(path).map_err(|_| DriverError::InvalidParameter)?;
-        let (_, _, mut coordinator, _) = crate::mount_fixture::mount_fixture(&image)?.into_parts();
-        Ok(coordinator
-            .acquire_commit(ticket)?
-            .ok_or(DriverError::InternalInvariantViolation)?
-            .acquisition())
     }
 
     /// Initializes one scheduler in place and takes ordinary ownership of it.
@@ -1503,12 +1380,6 @@ mod tests {
         assert!(scheduler.release_intent(slot));
         assert!(scheduler.begin_observation_timer(slot));
         assert!(scheduler.enter_retry(slot));
-        assert!(scheduler.request_commit(slot, 1));
-        let grant = require_some!(acquire(1).ok());
-        assert!(scheduler.grant_commit(slot, grant));
-        assert!(!scheduler.begin_observation_timer(slot));
-        assert_eq!(scheduler.abandon_commit(slot), Some(grant));
-        assert!(scheduler.begin_observation_timer(slot));
         assert_eq!(
             scheduler.request_cancel(slot.index()),
             super::CancelDisposition::AwaitRetry
@@ -1553,35 +1424,35 @@ mod tests {
         assert_eq!(scheduler.grant_next_intent(), Some((preparation, 1)));
     }
 
-    /// Verifies serialized commit selection by mutation ticket.
+    /// The journal writer never competes with requests and outlives closed admission.
     #[test]
-    fn commit_queue_is_serialized_by_ticket() {
+    fn journal_writer_runs_first_while_every_request_slot_is_taken() {
         let mut scheduler = initialized_scheduler();
-        let later = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
-        let earlier = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
-        assert!(scheduler.request_commit(later, 20));
-        assert!(scheduler.request_commit(earlier, 10));
-        let mut attempted = [false; MAX_OPERATIONS];
+        for class in [
+            ExecutionClass::Ordinary,
+            ExecutionClass::Writeback,
+            ExecutionClass::Paging,
+            ExecutionClass::Release,
+            ExecutionClass::Verification,
+            ExecutionClass::Finalization,
+        ] {
+            while let Some(slot) = scheduler.reserve(class) {
+                assert!(scheduler.set_phase(slot, Phase::Ready));
+            }
+        }
+        scheduler.begin_drain();
+        assert!(scheduler.journal_idle());
+        let journal = require_some!(scheduler.reserve_journal());
+        assert!(!scheduler.journal_idle());
+        assert_eq!(scheduler.reserve_journal(), None);
+        assert!(scheduler.set_phase(journal, Phase::Ready));
+        assert_eq!(scheduler.take_ready(), Some(journal));
         assert_eq!(
-            scheduler.next_commit_candidate(&attempted),
-            Some((earlier, 10))
+            scheduler.request_cancel(journal.index()),
+            CancelDisposition::Ignored
         );
-        let attempted_earlier = require_some!(attempted.get_mut(earlier.index()));
-        *attempted_earlier = true;
-        assert_eq!(
-            scheduler.next_commit_candidate(&attempted),
-            Some((later, 20))
-        );
-        let grant = require_some!(acquire(10).ok());
-        assert!(scheduler.grant_commit(earlier, grant));
-        assert!(scheduler.has_commit_work());
-        assert!(!scheduler.reject_commit(later, 10));
-        assert!(scheduler.reject_commit(later, 20));
-        assert_eq!(scheduler.abandon_commit(later), None);
-        assert!(scheduler.has_commit_work());
-        assert!(!scheduler.reject_commit(earlier, 10));
-        assert_eq!(scheduler.abandon_commit(earlier), Some(grant));
-        assert!(!scheduler.has_commit_work());
+        assert!(scheduler.complete(journal));
+        assert!(scheduler.journal_idle());
     }
 
     #[test]
@@ -1625,10 +1496,6 @@ mod tests {
         for (phase, expected) in [
             (Phase::Ready, CancelDisposition::ResumeOperation),
             (Phase::HandleTurn, CancelDisposition::ResumeOperation),
-            (
-                Phase::Commit { ticket: 1 },
-                CancelDisposition::ResumeOperation,
-            ),
             (Phase::Retry, CancelDisposition::AwaitRetry),
             (Phase::Registering, CancelDisposition::AwaitRegistration),
             (Phase::Lower, CancelDisposition::CancelLower),
@@ -1650,8 +1517,6 @@ mod tests {
             }
             let live = require_some!(scheduler.identity(slot.index()));
             assert!(scheduler.release_intent(live));
-            let _abandoned_commit: Option<ext4_core::CommitAcquisition> =
-                scheduler.abandon_commit(live);
             let _entered_phase: Option<SlotId> = scheduler.enter_phase(slot.index(), |_| true);
             let identity = require_some!(scheduler.identity(slot.index()));
             assert!(scheduler.complete(identity));
@@ -1671,15 +1536,11 @@ mod tests {
         assert!(scheduler.complete(intent));
 
         for condition in [
-            WaitCondition::Visibility { ticket: 11 },
-            WaitCondition::Checkpoint {
-                epoch: unsafe {
-                    // SAFETY: EpochSequence is an opaque u64 sequence whose documented initial
-                    // value is zero; this local fixture never crosses the scheduler boundary.
-                    core::mem::MaybeUninit::zeroed().assume_init()
-                },
-            },
-            WaitCondition::Barrier(Barrier::VolumeDurability),
+            WaitCondition::Barrier(Barrier::Journal(JournalGoal::Committed(unsafe {
+                // SAFETY: EpochSequence is an opaque u64 sequence whose documented initial
+                // value is zero; this local fixture never crosses the scheduler boundary.
+                core::mem::MaybeUninit::zeroed().assume_init()
+            }))),
             WaitCondition::Barrier(Barrier::CheckpointDrain),
         ] {
             let waiting = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
@@ -1740,7 +1601,7 @@ mod tests {
                         .request_wait(snapshot, WaitCondition::Barrier(Barrier::SnapshotDrain))
                 );
                 assert_eq!(scheduler.snapshot_waiter(), Some(snapshot.index()));
-                assert_eq!(scheduler.snapshot_ready(false), Ok(false));
+                assert_eq!(scheduler.snapshot_ready(false, true), Ok(false));
             }
             assert!(scheduler.set_phase(opening, Phase::Oplock));
             if !snapshot_first {
@@ -1750,16 +1611,16 @@ mod tests {
                 );
             }
             assert_eq!(
-                scheduler.snapshot_ready(false),
+                scheduler.snapshot_ready(false, true),
                 Err(super::DriverError::DeviceBusy)
             );
             assert_eq!(scheduler.grant_wait(snapshot.index()), Some(snapshot));
             assert!(scheduler.complete(snapshot));
             assert_eq!(scheduler.snapshot_waiter(), None);
             assert!(scheduler.reclaim_oplock(opening));
-            assert_eq!(scheduler.snapshot_ready(false), Ok(false));
+            assert_eq!(scheduler.snapshot_ready(false, true), Ok(false));
             assert!(scheduler.complete(opening));
-            assert_eq!(scheduler.snapshot_ready(true), Ok(true));
+            assert_eq!(scheduler.snapshot_ready(true, false), Ok(true));
         }
     }
 
@@ -1791,46 +1652,35 @@ mod tests {
         assert!(!scheduler.has_active());
     }
 
-    /// Verifies pre-commit cancellation resumes without entering lower I/O and leaves no grant.
+    /// Cancellation resumes a queued or granted mutation, which then returns its intent.
     #[test]
-    fn precommit_cancellation_releases_scheduler_authority() {
+    fn cancellation_before_effects_releases_the_intent() {
         let mut scheduler = initialized_scheduler();
-
-        let intent_waiter = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
-        let intent_resources = require_some!(resources(&[MutationResource::VOLUME_METADATA]));
-        assert_eq!(
-            scheduler.request_intent(intent_waiter, IntentRequest::new(1, intent_resources),),
-            Some(super::IntentDisposition::Queued)
-        );
-        assert_eq!(
-            scheduler.request_cancel(intent_waiter.index()),
-            CancelDisposition::ResumeOperation
-        );
-        let resumed_intent = require_some!(scheduler.take_ready());
-        assert_eq!(resumed_intent, intent_waiter);
-        assert!(scheduler.checkpoint_authority_is_clear(resumed_intent));
-        assert!(scheduler.complete(resumed_intent));
-
-        let commit_waiter = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
-        let commit_resources = require_some!(resources(&[MutationResource::VOLUME_METADATA]));
-        assert_eq!(
-            scheduler.request_intent(commit_waiter, IntentRequest::new(2, commit_resources),),
-            Some(super::IntentDisposition::Queued)
-        );
-        assert_eq!(scheduler.grant_next_intent(), Some((commit_waiter, 2)));
-        assert!(scheduler.request_commit(commit_waiter, 2));
-        assert_eq!(
-            scheduler.request_cancel(commit_waiter.index()),
-            CancelDisposition::ResumeOperation
-        );
-        let resumed_commit = require_some!(scheduler.take_ready());
-        assert_eq!(resumed_commit, commit_waiter);
-        assert!(!scheduler.checkpoint_authority_is_clear(resumed_commit));
-        assert!(scheduler.release_intent(resumed_commit));
-        assert_eq!(scheduler.abandon_commit(resumed_commit), None);
-        assert!(scheduler.checkpoint_authority_is_clear(resumed_commit));
-        assert!(!scheduler.has_commit_work());
-        assert!(scheduler.complete(resumed_commit));
+        for granted in [false, true] {
+            let waiter = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
+            let scope = require_some!(resources(&[MutationResource::VOLUME_METADATA]));
+            assert_eq!(
+                scheduler.request_intent(waiter, IntentRequest::new(2, scope)),
+                Some(super::IntentDisposition::Queued)
+            );
+            if granted {
+                assert_eq!(scheduler.grant_next_intent(), Some((waiter, 2)));
+                assert!(
+                    scheduler
+                        .request_wait(waiter, WaitCondition::Barrier(Barrier::CheckpointDrain))
+                );
+            }
+            assert_eq!(
+                scheduler.request_cancel(waiter.index()),
+                CancelDisposition::ResumeOperation
+            );
+            assert_eq!(scheduler.take_ready(), Some(waiter));
+            assert_eq!(scheduler.holds_intent(waiter, 2), granted);
+            assert!(!scheduler.holds_intent(waiter, 1));
+            assert!(scheduler.release_intent(waiter));
+            assert!(!scheduler.holds_intent(waiter, 2));
+            assert!(scheduler.complete(waiter));
+        }
     }
 
     /// Verifies drain cancellation selects interruptible work and preserves terminal work.
@@ -2256,9 +2106,10 @@ mod tests {
         );
     }
 
-    /// Verifies mutation publication consumes exact mutation grants and no device-operation grants.
+    /// An intent stays with its mutation through data writes and media verification, and device
+    /// operations own none.
     #[test]
-    fn mutation_publication_consumes_exact_intent_and_commit_authority() {
+    fn data_writes_keep_the_exact_intent_until_acceptance() {
         let mut scheduler = initialized_scheduler();
         let cancelled = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
         assert!(scheduler.consume_cancel_before_effect(cancelled.index(), true));
@@ -2270,19 +2121,9 @@ mod tests {
             Some(super::IntentDisposition::Queued)
         );
         assert_eq!(scheduler.grant_next_intent(), Some((mutation, 7)));
-        assert!(scheduler.request_commit(mutation, 7));
-        assert_eq!(
-            scheduler.next_commit_candidate(&[false; MAX_OPERATIONS]),
-            Some((mutation, 7))
-        );
-        let grant = require_some!(acquire(7).ok());
-        assert!(scheduler.grant_commit(mutation, grant));
-        assert!(!scheduler.set_phase(mutation, Phase::Passive));
-        // A lower write reaches verification only after the shell consumed its pre-effect
-        // cancellation boundary. The issued commit must finish or report its physical failure.
+        // The first data write consumes the cancellation boundary before media verification.
         assert!(!scheduler.consume_cancel_before_effect(mutation.index(), false));
         assert!(scheduler.set_phase(mutation, Phase::Verifying));
-        assert!(!scheduler.checkpoint_authority_is_clear(mutation));
         assert_eq!(
             scheduler.request_cancel(mutation.index()),
             CancelDisposition::Ignored
@@ -2291,14 +2132,10 @@ mod tests {
             scheduler.enter_phase(mutation.index(), |phase| matches!(phase, Phase::Verifying)),
             Some(mutation)
         );
-        assert!(!scheduler.checkpoint_authority_is_clear(mutation));
-        assert!(!scheduler.consume_cancel_before_effect(mutation.index(), false));
-        assert_eq!(
-            scheduler.request_cancel(mutation.index()),
-            CancelDisposition::Ignored
-        );
-        assert!(scheduler.consume_mutation_authority(mutation, 7));
-        assert!(scheduler.checkpoint_authority_is_clear(mutation));
+        assert!(scheduler.holds_intent(mutation, 7));
+        assert!(!scheduler.holds_intent(mutation, 8));
+        assert!(!scheduler.complete(mutation));
+        assert!(scheduler.release_intent(mutation));
         assert!(scheduler.complete(mutation));
 
         let device = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
@@ -2307,7 +2144,6 @@ mod tests {
             Some(AdmissionStart::Admitted)
         );
         let device = require_some!(scheduler.take_ready());
-        assert!(scheduler.checkpoint_authority_is_clear(device));
         assert!(scheduler.consume_device_preflight(device));
         assert_eq!(
             scheduler.install(device, Admission::Device, false),

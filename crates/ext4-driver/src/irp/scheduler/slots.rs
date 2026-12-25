@@ -91,7 +91,7 @@ impl SlotTable {
         Some(SlotId { index, generation })
     }
 
-    /// Only actor-owned slots with all mutation grants returned may be reused.
+    /// Only actor-owned slots with the mutation intent returned may be reused.
     pub(super) fn retire(&mut self, identity: SlotId) -> bool {
         let Some(slot) = self.get_mut(identity.index) else {
             return false;
@@ -99,7 +99,6 @@ impl SlotTable {
         if slot.generation != identity.generation
             || !matches!(slot.phase, Phase::Actor)
             || slot.intent.is_some()
-            || slot.commit.is_some()
         {
             return false;
         }

@@ -539,7 +539,6 @@ impl CompletionReactor {
             progressed = true;
         }
         if progressed {
-            self.grant_available_commit();
             self.grant_all_available_waits();
         }
         progressed

@@ -199,8 +199,8 @@ impl PendingCleanupDeletion {
         if !self.abort_on_drop {
             return Err(DriverError::InternalInvariantViolation);
         }
-        // SAFETY: The claim still owns rollback. Durable publication cannot have removed the
-        // target: the actor revokes rollback as soon as lower effects can be observed.
+        // SAFETY: The claim still owns rollback. Publication cannot have removed the target,
+        // because the actor revokes rollback in the same step that accepts the removal.
         Ok(unsafe { self.target.as_ref() })
     }
 
@@ -273,8 +273,9 @@ impl PendingCleanupDeletion {
         })
     }
 
-    /// Prevents rollback after a lower write or flush can have an uncertain external effect.
-    pub(crate) fn preserve_pending_after_uncertain_effect(&mut self) {
+    /// Gives up the right to restore the claimed links, because an accepted mutation has already
+    /// removed them.
+    pub(crate) fn retain_accepted_removal(&mut self) {
         self.abort_on_drop = false;
     }
 

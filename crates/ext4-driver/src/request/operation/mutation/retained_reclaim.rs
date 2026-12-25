@@ -1,68 +1,42 @@
 //! Quiescent Windows streams are reclaimed by the mounted actor, not by an IRP or a destructor.
 
-use super::durability::DurabilityStep;
 use super::*;
 use crate::kernel::fatal::KernelWideInconsistency;
 use crate::state::{
     PreparedStreamPublication, StreamMetadataUpdates, StreamPublicationPreparation,
 };
-use ext4_core::{Ext4Timestamp, MutationResolution, RetainedNodeReclaim, StorageCompletion};
+use ext4_core::{Ext4Timestamp, MutationResolution, RetainedNodeReclaim};
 
-/// Only these phases still have a reclaim authority that may rebuild an unstarted mutation.
-#[derive(Debug)]
-enum BeforeEffect {
-    Fresh,
-    Resolving {
-        epoch: EpochLease,
-        resolve: MutationResolveOperation,
-    },
-    Intent(ResolvedMutation, Option<RetainedNodeReclaim>),
-    Commit {
-        /// Distinguishes a normal stale reservation from an error at an unchanged epoch.
-        reserved_epoch: EpochLease,
-        reserved: ReservedMutation,
-        publication: ReclaimPublication,
-    },
-}
-
-/// The two ordinary epoch slots and exact retired-inode projection.
+/// What the running transaction publishes together with one reclaim step.
 #[derive(Debug)]
 struct ReclaimPublication {
-    slots: EpochPublicationSlots,
+    slot: EpochPublicationSlot,
     streams: PreparedStreamPublication,
+    /// Remaining work on the same inode.
     next: Option<RetainedNodeReclaim>,
 }
 
-/// Taking Ready transfers responsibility to exactly one live Device slot until checkpoint.
+/// Every state before acceptance can still fail without an effect on storage.
 #[derive(Debug)]
 enum ReclaimState {
-    BeforeEffect {
+    Fresh {
         owner: RetainedNodeReclaim,
-        phase: BeforeEffect,
     },
-    CommitIo {
-        phase: CommitIoPhase,
+    Resolving {
+        owner: RetainedNodeReclaim,
+        epoch: EpochLease,
+        resolve: MutationResolveOperation,
+    },
+    Intent {
+        owner: RetainedNodeReclaim,
+        resolved: ResolvedMutation,
+        next: Option<RetainedNodeReclaim>,
+    },
+    /// The running transaction may first have to be sealed to make room.
+    Accepting {
+        written: WrittenMutation,
+        lease: DataWriteLease,
         publication: ReclaimPublication,
-    },
-    Visibility {
-        durable: DurableMutation,
-        publication: ReclaimPublication,
-    },
-    PublishDurable {
-        durable: DurableMutation,
-        publication: ReclaimPublication,
-        visibility: ext4_core::VisibilityLease,
-    },
-    AwaitingCheckpoint(PendingCheckpoint),
-    CheckpointIo {
-        phase: CheckpointIoPhase,
-        slot: EpochPublicationSlot,
-        epoch: ext4_core::EpochSequence,
-    },
-    PublishCheckpoint {
-        durable: CheckpointPublication,
-        slot: EpochPublicationSlot,
-        epoch: ext4_core::EpochSequence,
     },
     Terminal,
 }
@@ -70,7 +44,7 @@ enum ReclaimState {
 #[derive(Debug)]
 struct RetainedReclaimOperation {
     ticket: u64,
-    /// Held through checkpoint so close cannot declare the session physically drained first.
+    /// Held until acceptance. The journal then keeps close from finishing first.
     _activity: MutationActivityLease,
     crypto: CngOperation,
     now: Ext4Timestamp,
@@ -99,10 +73,7 @@ pub(crate) fn prepare_retained_reclaim(
             crypto,
             now,
             devices,
-            state: ReclaimState::BeforeEffect {
-                owner,
-                phase: BeforeEffect::Fresh,
-            },
+            state: ReclaimState::Fresh { owner },
         })
     })?;
     Ok(operation)
@@ -111,24 +82,15 @@ pub(crate) fn prepare_retained_reclaim(
 impl RetainedReclaimOperation {
     /// No caller awaits this reply. The mounted reliability state owns failure and the original
     /// durable orphan stays the authority for a fresh mount. No path- or inode-ID retry is done.
-    fn fail_before_effect(access: &mut MountedVolumeAccess<'_>) -> OperationTransition {
-        access.record_durable_abort();
-        OperationTransition::Retired
-    }
-
-    /// This path has issued a journal or home command; the next mount, not this slot, reconciles it.
-    fn fail_after_effect(access: &mut MountedVolumeAccess<'_>) -> OperationTransition {
-        access.record_durability_unknown();
+    fn fail(access: &mut MountedVolumeAccess<'_>) -> OperationTransition {
+        access.record_abandoned_reclaim();
         OperationTransition::Retired
     }
 
     /// Repeated healthy epoch churn only delays exact reclamation; it cannot fault the volume.
     /// The actor returns any unused grants and yields before rebuilding the next transcript.
     fn retry(mut self: Box<Self>, owner: RetainedNodeReclaim) -> OperationTransition {
-        self.state = ReclaimState::BeforeEffect {
-            owner,
-            phase: BeforeEffect::Fresh,
-        };
+        self.state = ReclaimState::Fresh { owner };
         OperationTransition::RestartUnpublishedMutation { suspended: self }
     }
 
@@ -150,12 +112,12 @@ impl RetainedReclaimOperation {
         access: &mut MountedVolumeAccess<'_>,
     ) -> OperationTransition {
         let Ok(mut ready) = resolve.accept(event.into_storage()) else {
-            return Self::fail_before_effect(access);
+            return Self::fail(access);
         };
         if !access.is_current_epoch(&epoch) {
             // Completed reads that still describe the current epoch stay in the resolver.
             let Ok(current) = access.acquire_epoch() else {
-                return Self::fail_before_effect(access);
+                return Self::fail(access);
             };
             epoch = current;
         }
@@ -172,30 +134,29 @@ impl RetainedReclaimOperation {
         });
         match result {
             Ok(MutationResolveTransition::SubmitLower { request, suspended }) => {
-                self.state = ReclaimState::BeforeEffect {
+                self.state = ReclaimState::Resolving {
                     owner,
-                    phase: BeforeEffect::Resolving {
-                        epoch,
-                        resolve: suspended,
-                    },
+                    epoch,
+                    resolve: suspended,
                 };
                 self.submit(request)
             }
             Ok(MutationResolveTransition::Complete(Ok(MutationResolution::Changed(resolved)))) => {
                 let intent = match Self::intent_request(self.ticket, &resolved) {
                     Ok(intent) => intent,
-                    Err(_error) => return Self::fail_before_effect(access),
+                    Err(_error) => return Self::fail(access),
                 };
-                self.state = ReclaimState::BeforeEffect {
+                self.state = ReclaimState::Intent {
                     owner,
-                    phase: BeforeEffect::Intent(resolved, next),
+                    resolved,
+                    next,
                 };
                 OperationTransition::RequestIntent {
                     request: intent,
                     suspended: self,
                 }
             }
-            _ => Self::fail_before_effect(access),
+            _ => Self::fail(access),
         }
     }
 
@@ -211,7 +172,7 @@ impl RetainedReclaimOperation {
         Ok(IntentRequest::new(ticket, requested))
     }
 
-    /// Builds the ordinary retired-stream projection before the serialized commit is requested.
+    /// Builds the ordinary retired-stream projection before acceptance.
     /// # Errors
     /// Returns projection/storage reservation failure or an unexpected live size-change target.
     fn prepare_publication(
@@ -232,148 +193,45 @@ impl RetainedReclaimOperation {
         };
         Ok(ReclaimPublication {
             next,
-            slots: access.reserve_epoch_publication()?,
+            slot: access.reserve_epoch_publication()?,
             streams,
         })
     }
 
+    /// Prepares acceptance while the intent keeps the resolved plan current.
     #[inline(never)]
-    fn advance_before_effect(
+    fn reserve(
         mut self: Box<Self>,
         owner: RetainedNodeReclaim,
-        phase: BeforeEffect,
-        event: CompletionEvent,
+        resolved: ResolvedMutation,
+        next: Option<RetainedNodeReclaim>,
+        intent: ext4_core::MutationLease,
         access: &mut MountedVolumeAccess<'_>,
     ) -> OperationTransition {
-        if !access.retained_reclaim_may_prepare() {
-            return Self::fail_before_effect(access);
-        }
-        match (phase, event) {
-            (BeforeEffect::Fresh, CompletionEvent::Dispatch(DispatchEvent::Admitted)) => {
-                let Ok(epoch) = access.acquire_epoch() else {
-                    return Self::fail_before_effect(access);
-                };
-                let resolve = MutationResolveOperation::new(access.mounted_profile());
-                self.resolve(owner, epoch, resolve, DispatchEvent::Admitted, access)
-            }
-            (
-                BeforeEffect::Resolving { epoch, resolve },
-                CompletionEvent::Dispatch(event @ DispatchEvent::StorageCompleted(_)),
-            ) => self.resolve(owner, epoch, resolve, event, access),
-            (
-                BeforeEffect::Intent(resolved, next),
-                CompletionEvent::Dispatch(DispatchEvent::IntentGranted(intent)),
-            ) => {
-                let mut reserved = match access.reserve_mutation(resolved, intent) {
-                    Ok(reserved) => reserved,
-                    Err(Error::ClusterReferenceConflict) => return self.retry(owner),
-                    Err(_error) => return Self::fail_before_effect(access),
-                };
-                let publication = match Self::prepare_publication(access, &mut reserved, next) {
-                    Ok(publication) => publication,
-                    Err(_error) => return Self::fail_before_effect(access),
-                };
-                let Ok(reserved_epoch) = access.acquire_epoch() else {
-                    return Self::fail_before_effect(access);
-                };
-                let ticket = self.ticket;
-                self.state = ReclaimState::BeforeEffect {
-                    owner,
-                    phase: BeforeEffect::Commit {
-                        reserved_epoch,
-                        reserved,
-                        publication,
-                    },
-                };
-                OperationTransition::RequestCommit {
-                    ticket,
-                    suspended: self,
-                }
-            }
-            (
-                BeforeEffect::Commit {
-                    reserved_epoch,
-                    reserved,
-                    publication,
-                },
-                CompletionEvent::Dispatch(DispatchEvent::CommitGranted(commit)),
-            ) => {
-                let prepared =
-                    match access.prepare_mutation_commit(reserved, commit, &publication.streams) {
-                        Ok(prepared) => prepared,
-                        Err(Error::ClusterReferenceConflict)
-                            if !access.is_current_epoch(&reserved_epoch) =>
-                        {
-                            return self.retry(owner);
-                        }
-                        Err(_error) => return Self::fail_before_effect(access),
-                    };
-                // No retry can reconstruct this exact reclaim authority beyond the first
-                // issued commit request, even if its lower status later reports failure.
-                let _consumed_reclaim = owner;
-                let (request, phase) = CommitIoPhase::precommit(prepared.start());
-                self.state = ReclaimState::CommitIo { phase, publication };
-                self.submit(request)
-            }
-            (
-                _,
-                CompletionEvent::VolumeFailed(_)
-                | CompletionEvent::Dispatch(DispatchEvent::CancelRequested),
-            ) => Self::fail_before_effect(access),
-            _ => KernelWideInconsistency::completion_reactor_state_corruption().bugcheck(),
-        }
-    }
-
-    fn advance_commit(
-        mut self: Box<Self>,
-        phase: CommitIoPhase,
-        publication: ReclaimPublication,
-        completion: StorageCompletion,
-        access: &mut MountedVolumeAccess<'_>,
-    ) -> OperationTransition {
-        match phase.complete(completion) {
-            Ok(DurabilityStep::Submit(request, phase)) => {
-                self.state = ReclaimState::CommitIo { phase, publication };
-                self.submit(request)
-            }
-            Ok(DurabilityStep::Finished(durable)) => {
-                let ticket = self.ticket;
-                self.state = ReclaimState::Visibility {
-                    durable,
-                    publication,
-                };
-                OperationTransition::Wait {
-                    condition: WaitCondition::Visibility { ticket },
-                    suspended: self,
-                }
-            }
-            Err(_error) => Self::fail_after_effect(access),
-        }
-    }
-
-    fn advance_checkpoint(
-        mut self: Box<Self>,
-        phase: CheckpointIoPhase,
-        slot: EpochPublicationSlot,
-        epoch: ext4_core::EpochSequence,
-        completion: StorageCompletion,
-        access: &mut MountedVolumeAccess<'_>,
-    ) -> OperationTransition {
-        match phase.complete(completion) {
-            Ok(DurabilityStep::Submit(request, phase)) => {
-                self.state = ReclaimState::CheckpointIo { phase, slot, epoch };
-                self.submit(request)
-            }
-            Ok(DurabilityStep::Finished(durable)) => {
-                self.state = ReclaimState::PublishCheckpoint {
-                    durable,
-                    slot,
-                    epoch,
-                };
-                OperationTransition::Publish { publication: self }
-            }
-            Err(_error) => Self::fail_after_effect(access),
-        }
+        let mut reserved = match access.reserve_mutation(resolved, intent) {
+            Ok(reserved) => reserved,
+            Err(Error::ClusterReferenceConflict) => return self.retry(owner),
+            Err(_error) => return Self::fail(access),
+        };
+        let Ok(publication) = Self::prepare_publication(access, &mut reserved, next) else {
+            return Self::fail(access);
+        };
+        // Reclaim changes metadata only, so no data write can precede or delay acceptance.
+        let Ok(WriteAdmission::Prepared { sequence, lease }) =
+            access.prepare_mutation_writes(reserved, &publication.streams)
+        else {
+            return Self::fail(access);
+        };
+        let StorageRequestSequenceStep::Finished(written) = sequence.advance() else {
+            access.abandon_writes(lease);
+            return Self::fail(access);
+        };
+        self.state = ReclaimState::Accepting {
+            written,
+            lease,
+            publication,
+        };
+        OperationTransition::Publish { publication: self }
     }
 }
 
@@ -384,65 +242,51 @@ impl MountedVolumeOperation for RetainedReclaimOperation {
         access: &mut MountedVolumeAccess<'_>,
     ) -> OperationTransition {
         let state = core::mem::replace(&mut self.state, ReclaimState::Terminal);
+        let failed = matches!(
+            event,
+            CompletionEvent::VolumeFailed(_)
+                | CompletionEvent::Dispatch(DispatchEvent::CancelRequested)
+        ) || !access.retained_reclaim_may_prepare();
+        if failed {
+            if let ReclaimState::Accepting { lease, .. } = state {
+                access.abandon_writes(lease);
+            }
+            return Self::fail(access);
+        }
         match (state, event) {
-            (ReclaimState::BeforeEffect { owner, phase }, event) => {
-                self.advance_before_effect(owner, phase, event, access)
+            (ReclaimState::Fresh { owner }, CompletionEvent::Dispatch(DispatchEvent::Admitted)) => {
+                let Ok(epoch) = access.acquire_epoch() else {
+                    return Self::fail(access);
+                };
+                let resolve = MutationResolveOperation::new(access.mounted_profile());
+                self.resolve(owner, epoch, resolve, DispatchEvent::Admitted, access)
             }
             (
-                ReclaimState::CommitIo { phase, publication },
-                CompletionEvent::Dispatch(DispatchEvent::StorageCompleted(completion)),
-            ) => self.advance_commit(phase, publication, completion, access),
-            (
-                ReclaimState::Visibility {
-                    durable,
-                    publication,
+                ReclaimState::Resolving {
+                    owner,
+                    epoch,
+                    resolve,
                 },
-                CompletionEvent::Dispatch(DispatchEvent::VisibilityGranted(visibility)),
-            ) => {
-                self.state = ReclaimState::PublishDurable {
-                    durable,
-                    publication,
-                    visibility,
-                };
+                CompletionEvent::Dispatch(event @ DispatchEvent::StorageCompleted(_)),
+            ) => self.resolve(owner, epoch, resolve, event, access),
+            (
+                ReclaimState::Intent {
+                    owner,
+                    resolved,
+                    next,
+                },
+                CompletionEvent::Dispatch(DispatchEvent::IntentGranted(intent)),
+            ) => self.reserve(owner, resolved, next, intent, access),
+            (state @ ReclaimState::Accepting { .. }, CompletionEvent::BarrierReleased(permit)) => {
+                if !matches!(
+                    permit.into_barrier(),
+                    Barrier::Journal(JournalGoal::Sealed(_))
+                ) {
+                    KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
+                }
+                self.state = state;
                 OperationTransition::Publish { publication: self }
             }
-            (
-                ReclaimState::AwaitingCheckpoint(pending),
-                CompletionEvent::Dispatch(DispatchEvent::Admitted),
-            ) => {
-                let epoch = pending.epoch();
-                self.state = ReclaimState::AwaitingCheckpoint(pending);
-                OperationTransition::Wait {
-                    condition: WaitCondition::Checkpoint { epoch },
-                    suspended: self,
-                }
-            }
-            (
-                ReclaimState::AwaitingCheckpoint(pending),
-                CompletionEvent::Dispatch(DispatchEvent::CheckpointGranted(lease)),
-            ) => {
-                let (operation, slot, epoch) = pending.into_parts();
-                match access.start_checkpoint(operation, lease) {
-                    Ok(sequence) => {
-                        let (request, phase) = CheckpointIoPhase::home(sequence);
-                        self.state = ReclaimState::CheckpointIo { phase, slot, epoch };
-                        self.submit(request)
-                    }
-                    Err((_error, _checkpoint)) => Self::fail_after_effect(access),
-                }
-            }
-            (
-                ReclaimState::CheckpointIo { phase, slot, epoch },
-                CompletionEvent::Dispatch(DispatchEvent::StorageCompleted(completion)),
-            ) => self.advance_checkpoint(phase, slot, epoch, completion, access),
-            (ReclaimState::Terminal, CompletionEvent::Dispatch(DispatchEvent::Admitted)) => {
-                OperationTransition::Retired
-            }
-            (
-                _,
-                CompletionEvent::VolumeFailed(_)
-                | CompletionEvent::Dispatch(DispatchEvent::CancelRequested),
-            ) => Self::fail_after_effect(access),
             _ => KernelWideInconsistency::completion_reactor_state_corruption().bugcheck(),
         }
     }
@@ -460,44 +304,34 @@ impl MountedVolumeOperation for RetainedReclaimOperation {
 }
 
 impl PreparedPublication for RetainedReclaimOperation {
-    fn authority(&self) -> PublicationAuthority {
-        match self.state {
-            ReclaimState::PublishDurable { .. } => PublicationAuthority::Mutation {
-                ticket: self.ticket,
-            },
-            ReclaimState::PublishCheckpoint { epoch, .. } => {
-                PublicationAuthority::Checkpoint { epoch }
-            }
-            _ => KernelWideInconsistency::completion_reactor_state_corruption().bugcheck(),
-        }
+    fn ticket(&self) -> u64 {
+        self.ticket
     }
 
     fn publish(mut self: Box<Self>, access: &mut MountedVolumeAccess<'_>) -> PublicationOutcome {
-        let state = core::mem::replace(&mut self.state, ReclaimState::Terminal);
-        match state {
-            ReclaimState::PublishDurable {
-                durable,
-                publication,
-                visibility,
-            } => {
-                let ReclaimPublication {
-                    slots,
-                    mut streams,
-                    next,
-                } = publication;
-                let (durable_slot, checkpoint_slot) = slots.into_parts();
-                let Ok(outcome) = access.publish_durable(
-                    durable,
-                    visibility,
-                    durable_slot,
-                    checkpoint_slot,
-                    &mut streams,
-                    // The commit that removed the last link already published its names.
-                    crate::namespace::NameChange::Links(&[]),
-                ) else {
-                    return PublicationOutcome::Rejected(Self::fail_after_effect(access));
-                };
-                let (checkpoint, projection) = outcome.into_parts();
+        let ReclaimState::Accepting {
+            written,
+            lease,
+            publication,
+        } = core::mem::replace(&mut self.state, ReclaimState::Terminal)
+        else {
+            KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
+        };
+        let ReclaimPublication {
+            slot,
+            mut streams,
+            next,
+        } = publication;
+        let accepted = access.accept_mutation(
+            written,
+            lease,
+            slot,
+            &mut streams,
+            // The mutation that removed the last link already published its names.
+            crate::namespace::NameChange::Links(&[]),
+        );
+        match accepted {
+            Ok(MutationAcceptance::Accepted(projection)) => {
                 if let StreamProjectionOutcome::Incomplete(failure) = projection {
                     let (error, published_streams, unexamined_updates) = failure.into_parts();
                     access.record_publication_failure(
@@ -509,18 +343,30 @@ impl PreparedPublication for RetainedReclaimOperation {
                 if let Some(next) = next {
                     access.resume_retained_reclaim(next);
                 }
-                self.state = ReclaimState::AwaitingCheckpoint(checkpoint);
+                PublicationOutcome::Published(OperationTransition::Retired)
             }
-            ReclaimState::PublishCheckpoint { durable, slot, .. } => {
-                if access.publish_checkpoint(durable, slot).is_err() {
-                    return PublicationOutcome::Rejected(Self::fail_after_effect(access));
-                }
+            Ok(MutationAcceptance::Full {
+                mutation,
+                lease,
+                slot,
+            }) => {
+                self.state = ReclaimState::Accepting {
+                    written: mutation,
+                    lease,
+                    publication: ReclaimPublication {
+                        slot,
+                        streams,
+                        next,
+                    },
+                };
+                PublicationOutcome::Rejected(OperationTransition::Wait {
+                    condition: WaitCondition::Barrier(Barrier::Journal(JournalGoal::Sealed(
+                        access.current_epoch_sequence(),
+                    ))),
+                    suspended: self,
+                })
             }
-            _ => KernelWideInconsistency::completion_reactor_state_corruption().bugcheck(),
-        }
-        PublicationOutcome::Published {
-            operation: self,
-            completion: None,
+            Err(_error) => PublicationOutcome::Rejected(Self::fail(access)),
         }
     }
 }

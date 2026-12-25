@@ -212,10 +212,7 @@ impl MountedVolumeOperation for ImmediateRequestOperation {
             | DispatchEvent::StorageCompleted(_)
             | DispatchEvent::DeviceWriteAccessCompleted(_)
             | DispatchEvent::DeviceLengthCompleted(_)
-            | DispatchEvent::IntentGranted(_)
-            | DispatchEvent::CommitGranted(_)
-            | DispatchEvent::VisibilityGranted(_)
-            | DispatchEvent::CheckpointGranted(_) => Err(DriverError::InternalInvariantViolation),
+            | DispatchEvent::IntentGranted(_) => Err(DriverError::InternalInvariantViolation),
         };
         OperationTransition::Complete(owned.prepare_result(result))
     }

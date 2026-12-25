@@ -1,7 +1,7 @@
 //! Mount-key changes own scheduler grants and namespace exclusion, never lower-storage requests.
 
 use super::*;
-use ext4_core::{PreparedKeyChange, ReservedKeyChange, ResolvedKeyChange};
+use ext4_core::{ReservedKeyChange, ResolvedKeyChange};
 
 /// Distinct native authority needed by each mount-key operation.
 #[derive(Debug)]
@@ -45,23 +45,11 @@ enum KeyState {
         context: KeyContext,
         resolved: ResolvedKeyChange,
     },
-    /// Reserved key successor awaits serialization with filesystem epoch replacements.
-    Commit {
-        context: KeyContext,
-        reserved: ReservedKeyChange,
-    },
-    /// Every fallible preparation finished; cancellation may still discard the successor.
-    Visibility {
-        context: KeyContext,
-        prepared: PreparedKeyChange,
-        slot: EpochPublicationSlot,
-    },
-    /// The matching visibility grant authorizes the atomic consuming publication.
+    /// Every fallible native preparation finished while the exclusive intent is held.
     Publishing {
         context: KeyContext,
-        prepared: PreparedKeyChange,
+        reserved: ReservedKeyChange,
         slot: EpochPublicationSlot,
-        visibility: ext4_core::VisibilityLease,
     },
     /// No IRP, native exclusion, or unpublished key material remains.
     Terminal,
@@ -204,56 +192,22 @@ impl MountedVolumeOperation for KeyRequestOperation {
             (
                 KeyState::Intent { context, resolved },
                 CompletionEvent::Dispatch(DispatchEvent::IntentGranted(intent)),
-            ) => match access.reserve_key_change(resolved, intent) {
-                Ok(reserved) => {
-                    self.state = KeyState::Commit { context, reserved };
-                    OperationTransition::RequestCommit {
-                        ticket: self.ticket,
-                        suspended: self,
-                    }
-                }
-                Err(DriverError::Core(Error::ClusterReferenceConflict)) => {
-                    self.resolve(context.owned, context.request, access)
-                }
-                Err(error) => Self::fail(context, error),
-            },
-            (
-                KeyState::Commit { context, reserved },
-                CompletionEvent::Dispatch(DispatchEvent::CommitGranted(commit)),
             ) => {
-                let slot = match access.reserve_key_publication() {
+                let reserved = match access.reserve_key_change(resolved, intent) {
+                    Ok(reserved) => reserved,
+                    Err(DriverError::Core(Error::ClusterReferenceConflict)) => {
+                        return self.resolve(context.owned, context.request, access);
+                    }
+                    Err(error) => return Self::fail(context, error),
+                };
+                let slot = match access.reserve_epoch_publication() {
                     Ok(slot) => slot,
                     Err(error) => return Self::fail(context, error),
                 };
-                let prepared = match access.prepare_key_change(reserved, commit) {
-                    Ok(prepared) => prepared,
-                    Err(error) => return Self::fail(context, error),
-                };
-                self.state = KeyState::Visibility {
-                    context,
-                    prepared,
-                    slot,
-                };
-                OperationTransition::Wait {
-                    condition: WaitCondition::Visibility {
-                        ticket: self.ticket,
-                    },
-                    suspended: self,
-                }
-            }
-            (
-                KeyState::Visibility {
-                    context,
-                    prepared,
-                    slot,
-                },
-                CompletionEvent::Dispatch(DispatchEvent::VisibilityGranted(visibility)),
-            ) => {
                 self.state = KeyState::Publishing {
                     context,
-                    prepared,
+                    reserved,
                     slot,
-                    visibility,
                 };
                 OperationTransition::Publish { publication: self }
             }
@@ -264,20 +218,7 @@ impl MountedVolumeOperation for KeyRequestOperation {
                 },
                 CompletionEvent::VolumeFailed(error),
             ) => OperationTransition::Complete(owned.prepare_result(Err(error))),
-            (
-                KeyState::Intent { context, .. } | KeyState::Commit { context, .. },
-                CompletionEvent::VolumeFailed(error),
-            ) => Self::fail(context, error),
-            (
-                KeyState::Visibility {
-                    context, prepared, ..
-                }
-                | KeyState::Publishing {
-                    context, prepared, ..
-                },
-                CompletionEvent::VolumeFailed(error),
-            ) => {
-                access.abort_key_change(prepared);
+            (KeyState::Intent { context, .. }, CompletionEvent::VolumeFailed(error)) => {
                 Self::fail(context, error)
             }
             (
@@ -290,24 +231,9 @@ impl MountedVolumeOperation for KeyRequestOperation {
                 owned.prepare_result(Err(DriverError::from(Error::OperationCancelled))),
             ),
             (
-                KeyState::Intent { context, .. } | KeyState::Commit { context, .. },
+                KeyState::Intent { context, .. },
                 CompletionEvent::Dispatch(DispatchEvent::CancelRequested),
             ) => Self::fail(context, DriverError::from(Error::OperationCancelled)),
-            (
-                KeyState::Visibility {
-                    context, prepared, ..
-                }
-                | KeyState::Publishing {
-                    context, prepared, ..
-                },
-                CompletionEvent::Dispatch(DispatchEvent::CancelRequested),
-            ) => {
-                access.abort_key_change(prepared);
-                Self::fail(context, DriverError::from(Error::OperationCancelled))
-            }
-            (KeyState::Terminal, CompletionEvent::Dispatch(DispatchEvent::Admitted)) => {
-                OperationTransition::Retired
-            }
             _ => {
                 crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()
                     .bugcheck()
@@ -317,24 +243,21 @@ impl MountedVolumeOperation for KeyRequestOperation {
 }
 
 impl PreparedPublication for KeyRequestOperation {
-    fn authority(&self) -> PublicationAuthority {
-        PublicationAuthority::Mutation {
-            ticket: self.ticket,
-        }
+    fn ticket(&self) -> u64 {
+        self.ticket
     }
 
     fn publish(mut self: Box<Self>, access: &mut MountedVolumeAccess<'_>) -> PublicationOutcome {
         let KeyState::Publishing {
             context,
-            prepared,
+            reserved,
             slot,
-            visibility,
         } = core::mem::replace(&mut self.state, KeyState::Terminal)
         else {
             crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()
                 .bugcheck();
         };
-        if let Err(error) = access.publish_keys(prepared, visibility, slot) {
+        if let Err(error) = access.publish_keys(reserved, slot) {
             return PublicationOutcome::Rejected(Self::fail(context, error));
         }
         let KeyContext {
@@ -343,9 +266,8 @@ impl PreparedPublication for KeyRequestOperation {
             completion,
         } = context;
         drop(request);
-        PublicationOutcome::Published {
-            operation: self,
-            completion: Some(owned.prepare_completion(completion)),
-        }
+        PublicationOutcome::Published(OperationTransition::Complete(
+            owned.prepare_completion(completion),
+        ))
     }
 }

@@ -2386,23 +2386,6 @@ impl MountedVolumeAccess<'_> {
         self.runtime.resolve_key_removal(ticket, identifier)
     }
 
-    /// Preallocates a version-revalidated key publication under exclusive scheduler grants.
-    /// # Errors
-    /// Propagates a mismatched grant, stale key set or epoch, pending checkpoint or failure to
-    /// prepare the successor snapshot. No key becomes visible here.
-    pub(crate) fn prepare_key_change(
-        &mut self,
-        change: ext4_core::ReservedKeyChange,
-        commit: CommitLease,
-    ) -> DriverResult<ext4_core::PreparedKeyChange> {
-        self.runtime.prepare_key_change(change, commit)
-    }
-
-    /// Consumes unpublished key preparation on cancellation or terminal driver failure.
-    pub(crate) fn abort_key_change(&mut self, change: ext4_core::PreparedKeyChange) {
-        self.runtime.abort_key_change(change);
-    }
-
     /// Revalidates the key snapshot after the scheduler acquired its exclusive intent.
     /// # Errors
     /// Rejects a mismatched intent or ticket, or a key set changed since resolution.
@@ -2414,23 +2397,17 @@ impl MountedVolumeAccess<'_> {
         Ok(change.reserve(intent, self.runtime.coordinator())?)
     }
 
-    /// Reserves space for one future key epoch without changing the visible key set.
+    /// Makes one mount-local key change visible while its exclusive intent is held.
     /// # Errors
-    /// Ownership, mutation admission and allocation must succeed before a slot is returned.
-    pub(crate) fn reserve_key_publication(&self) -> DriverResult<EpochPublicationSlot> {
-        self.runtime.reserve_key_publication()
-    }
-
-    /// Consumes the matching visibility grant into one mount-local key epoch.
-    /// # Errors
-    /// Returns ownership loss without changing the visible keys.
+    /// Rejects removed storage, lost ownership, an unreliable volume, a changed key set or
+    /// exhausted memory without changing the visible keys.
     pub(crate) fn publish_keys(
         &mut self,
-        change: ext4_core::PreparedKeyChange,
-        visibility: VisibilityLease,
+        change: ext4_core::ReservedKeyChange,
         slot: EpochPublicationSlot,
     ) -> DriverResult<()> {
-        self.runtime.publish_keys(change, visibility, slot)
+        self.authorize_storage()?;
+        self.runtime.publish_keys(change, slot)
     }
 
     /// Revalidates one resolved mutation under its granted resource intent.
@@ -2445,27 +2422,29 @@ impl MountedVolumeAccess<'_> {
         resolved.reserve(intent, self.runtime.coordinator())
     }
 
-    /// Prepares a commit from the coordinator and current immutable epoch authorities.
+    /// Prepares the ordered data writes of a mutation whose stream guards are held.
     /// # Errors
-    ///
-    /// Returns a core mutation error when commit preparation cannot consume the supplied grant.
-    pub(crate) fn prepare_mutation_commit(
+    /// Rejects removed storage, lost ownership, an unreliable volume, a superseded plan, a
+    /// foreign retained receiver or exhausted memory before the first write.
+    pub(crate) fn prepare_mutation_writes(
         &mut self,
         reserved: ReservedMutation,
-        commit: CommitLease,
         streams: &PreparedStreamPublication,
-    ) -> Result<CommitReadyMutation, ext4_core::Error> {
+    ) -> DriverResult<ext4_core::WriteAdmission> {
+        self.authorize_storage()?;
         self.runtime
-            .prepare_mutation_commit(reserved, commit, streams.retained_origin())
+            .prepare_mutation_writes(reserved, streams.retained_origin())
     }
 
-    /// Reserves separate storage for durable visibility and the later checkpoint epoch before
-    /// the first lower write. Neither reservation installs an epoch.
+    /// Ends data writes whose mutation will not be accepted. Every write must have returned.
+    pub(crate) fn abandon_writes(&mut self, lease: ext4_core::DataWriteLease) {
+        self.runtime.abandon_writes(lease);
+    }
+
+    /// Reserves storage for one future epoch before the first effect that needs it.
     /// # Errors
-    ///
-    /// Returns an error when mutation is no longer authorized or stable storage cannot be
-    /// allocated.
-    pub(crate) fn reserve_epoch_publication(&mut self) -> DriverResult<EpochPublicationSlots> {
+    /// Ownership, mutation admission and allocation must succeed before a slot is returned.
+    pub(crate) fn reserve_epoch_publication(&self) -> DriverResult<EpochPublicationSlot> {
         self.runtime.reserve_epoch_publication()
     }
 
@@ -2474,80 +2453,62 @@ impl MountedVolumeAccess<'_> {
         self.runtime.grant_intent(ticket)
     }
 
-    /// Grants the serialized commit lane when its runtime preconditions are satisfied.
-    ///
-    /// # Errors
-    ///
-    /// Propagates storage, ownership, mutation and coordinator admission failures. Contention
-    /// returns `Ok(None)`, not a terminal error.
-    pub(crate) fn acquire_commit(
+    /// Whether some free clusters become reusable only after a checkpoint.
+    pub(crate) fn has_pending_releases(&self) -> bool {
+        self.runtime.current_epoch().has_pending_releases()
+    }
+
+    /// Whether accepted changes already got as far as a caller asked for.
+    pub(crate) fn has_reached(&self, goal: ext4_core::JournalGoal) -> bool {
+        self.runtime.has_reached(goal)
+    }
+
+    /// Whether no accepted change can still move towards storage.
+    pub(crate) fn journal_settled(&self) -> bool {
+        self.runtime.journal_settled()
+    }
+
+    /// Chooses what the idle journal writer has to work towards now. `draining` requests a
+    /// checkpoint of everything because the volume is about to stop.
+    pub(crate) fn next_journal_goal(
         &mut self,
-        ticket: u64,
-        candidate: Option<&ext4_core::ReservedMutation>,
-    ) -> DriverResult<Option<CommitLease>> {
+        waits: impl Iterator<Item = ext4_core::JournalGoal>,
+        draining: bool,
+    ) -> Option<ext4_core::JournalGoal> {
+        self.runtime.next_journal_goal(waits, draining)
+    }
+
+    /// Takes the journal lane for the next step towards a goal.
+    /// # Errors
+    /// Exhausted memory leaves the lane available. Removed storage, lost ownership and every
+    /// other failure do not permit another step.
+    pub(crate) fn advance_journal(
+        &mut self,
+        goal: ext4_core::JournalGoal,
+    ) -> DriverResult<ext4_core::JournalWork> {
         self.authorize_storage()?;
-        self.runtime.acquire_commit(ticket, candidate)
+        self.runtime.advance_journal(goal)
     }
 
-    /// Opens bounded collection only after the visible mutation releases its IRP.
-    pub(crate) fn offer_checkpoint(&mut self) {
-        self.runtime.offer_checkpoint();
+    /// Pauses the journal writer after memory was exhausted.
+    pub(crate) fn defer_journal(&mut self) {
+        self.runtime.defer_journal();
     }
 
-    /// A durability barrier closes admission across any outstanding append.
-    pub(crate) fn seal_checkpoint(&mut self) {
-        self.runtime.seal_checkpoint();
-    }
-
-    /// Remaining actor sleep in milliseconds, or zero for a pending drain rescan.
+    /// Milliseconds until the idle journal writer has to choose a step again.
     #[cfg(not(test))]
-    pub(crate) fn checkpoint_wait(&mut self) -> Option<u64> {
-        self.runtime.checkpoint_wait()
+    pub(crate) fn journal_wait(&self) -> Option<u64> {
+        self.runtime.journal_wait()
     }
 
-    /// Returns an unused pre-write commit grant to the runtime.
-    pub(crate) fn abandon_commit(&mut self, acquisition: ext4_core::CommitAcquisition) {
-        self.runtime.abandon_commit(acquisition);
-    }
-
-    /// Grants the short durable-visibility publication lane.
+    /// Lets waiting callers rely on a durable commit record.
     /// # Errors
-    /// Returns removed storage or revoked ownership separately from contention.
-    pub(crate) fn try_grant_visibility(
+    /// Returns lost ownership; recovery still finds the transaction.
+    pub(crate) fn publish_commit(
         &mut self,
-        ticket: u64,
-    ) -> DriverResult<Option<VisibilityLease>> {
-        self.authorize_storage()?;
-        self.runtime.try_grant_visibility(ticket)
-    }
-
-    /// Grants the detached checkpoint lane for one visible epoch.
-    /// # Errors
-    /// Returns removed storage or revoked ownership separately from checkpoint contention.
-    pub(crate) fn try_grant_checkpoint(
-        &mut self,
-        epoch: ext4_core::EpochSequence,
-    ) -> DriverResult<Option<ext4_core::CheckpointLease>> {
-        self.authorize_storage()?;
-        self.runtime.try_grant_checkpoint(epoch)
-    }
-
-    /// Revalidates the session before a previously granted checkpoint can start lower writes.
-    /// # Errors
-    /// Consumes the grant and retains checkpoint state on ownership revocation or stale admission.
-    #[expect(
-        clippy::result_large_err,
-        reason = "rejection retains checkpoint ownership without allocating after commit"
-    )]
-    pub(crate) fn start_checkpoint(
-        &self,
-        operation: ext4_core::CheckpointOperation,
-        checkpoint: ext4_core::CheckpointLease,
-    ) -> Result<
-        ext4_core::StorageRequestSequence<ext4_core::HomeBlockDurability>,
-        (ext4_core::Error, ext4_core::CheckpointOperation),
-    > {
-        operation.start(checkpoint, self.runtime.coordinator())
+        transaction: ext4_core::CommittedTransaction,
+    ) -> DriverResult<()> {
+        self.runtime.publish_commit(transaction)
     }
 
     /// Observes the next due MMP action or its completion watchdog deadline.
@@ -2642,82 +2603,80 @@ impl MountedVolumeAccess<'_> {
         }
     }
 
-    /// A flush may finish once every granted commit has reached its home barrier.
-    /// # Errors
-    /// Revocation and failed prior writes preclude a successful volume flush.
-    pub(crate) fn flush_ready(&self) -> DriverResult<bool> {
-        self.authorize_durability()?;
-        Ok(self.runtime.journal_is_idle())
+    /// Whether an admitted mutation is neither accepted nor abandoned.
+    pub(crate) fn has_active_mutations(&self) -> bool {
+        self.runtime.has_active_mutations()
     }
 
-    /// Reports whether no mutation or checkpoint owns journal space.
+    /// Whether no mutation, accepted change, journal step or discard is outstanding.
     pub(crate) fn publication_is_idle(&self) -> bool {
         self.runtime.publication_is_idle()
     }
 
-    /// Publishes the durable epoch and the matching native stream projection in one actor turn.
+    /// Accepts a mutation, then publishes its names and native stream projection in one actor
+    /// turn. A full transaction leaves all of them unchanged.
     /// # Errors
-    /// Propagates failure to publish the durable epoch while the caller still holds its native
-    /// guards. Once it is visible, incomplete stream projection is part of the returned outcome,
-    /// not an error that rolls back the epoch.
+    /// Every error leaves the current epoch in place while the caller still holds its native
+    /// guards. Once the epoch is visible, incomplete stream projection is part of the returned
+    /// outcome instead.
     #[inline(never)]
-    pub(crate) fn publish_durable(
+    pub(crate) fn accept_mutation(
         &mut self,
-        mutation: DurableMutation,
-        visibility: VisibilityLease,
-        durable_slot: EpochPublicationSlot,
-        checkpoint_slot: EpochPublicationSlot,
+        mutation: ext4_core::WrittenMutation,
+        lease: ext4_core::DataWriteLease,
+        slot: EpochPublicationSlot,
         streams: &mut PreparedStreamPublication,
         names: crate::namespace::NameChange<'_>,
-    ) -> DriverResult<DurablePublicationOutcome> {
-        let checkpoint = if let Some(recipient) = streams.take_retained_recipient() {
-            let exact = match mutation.bind_retained_receiver(recipient.origin()) {
-                Ok(exact) => exact,
-                Err((error, _durable)) => {
-                    self.runtime.record_durability_unknown();
-                    return Err(error.into());
-                }
-            };
-            match self.runtime.publish_retained_epoch(
-                exact,
-                visibility,
-                durable_slot,
-                checkpoint_slot,
-            ) {
-                Ok((checkpoint, owner)) => {
-                    recipient.install(owner);
-                    checkpoint
-                }
-                Err((error, _durable_owner)) => {
-                    self.runtime.record_durability_unknown();
-                    return Err(error);
-                }
+    ) -> DriverResult<MutationAcceptance<StreamProjectionOutcome>> {
+        if let Err(error) = self.authorize_storage() {
+            self.runtime.abandon_writes(lease);
+            return Err(error);
+        }
+        let retained = match self.runtime.accept_mutation(mutation, lease, slot)? {
+            MutationAcceptance::Accepted(retained) => retained,
+            MutationAcceptance::Full {
+                mutation,
+                lease,
+                slot,
+            } => {
+                return Ok(MutationAcceptance::Full {
+                    mutation,
+                    lease,
+                    slot,
+                });
             }
-        } else {
-            self.runtime
-                .publish_durable(mutation, visibility, durable_slot, checkpoint_slot)?
         };
+        match (retained, streams.take_retained_recipient()) {
+            (Some(owner), Some(recipient)) => recipient.install(owner),
+            (None, None) => {}
+            // Preparation has already compared the receiver with the emitted ownership.
+            (Some(_), None) | (None, Some(_)) => {
+                KernelWideInconsistency::mounted_volume_state_corruption().bugcheck()
+            }
+        }
         self.runtime.names.publish(names);
-        let epoch = checkpoint.epoch();
-        let stream_projection = self
-            .volume
-            .file_control_blocks
-            .publish_stream_metadata(streams, epoch);
-        Ok(DurablePublicationOutcome {
-            checkpoint,
-            stream_projection,
-        })
+        let epoch = self.current_epoch_sequence();
+        Ok(MutationAcceptance::Accepted(
+            self.volume
+                .file_control_blocks
+                .publish_stream_metadata(streams, epoch),
+        ))
     }
 
-    /// Publishes an overlay-free checkpoint and releases journal space.
+    /// Installs the epoch of a finished checkpoint. Exhausted memory returns the checkpoint for
+    /// another attempt.
     /// # Errors
-    /// Returns revoked ownership without retiring the visible overlay or restoring journal authority.
+    /// Returns lost ownership without retiring any logged image.
     pub(crate) fn publish_checkpoint(
         &mut self,
-        durability: CheckpointPublication,
-        publication: EpochPublicationSlot,
-    ) -> DriverResult<()> {
-        self.runtime.publish_checkpoint(durability, publication)
+        checkpoint: CheckpointPublication,
+    ) -> DriverResult<Option<CheckpointPublication>> {
+        self.runtime.publish_checkpoint(checkpoint)
+    }
+
+    /// Refuses new mutations after an orphan inode could not be reclaimed.
+    pub(crate) fn record_abandoned_reclaim(&mut self) {
+        self.runtime.record_abandoned_reclaim();
     }
 
     /// Records a confirmed durable abort as a read-only transition.

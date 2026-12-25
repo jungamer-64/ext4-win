@@ -747,8 +747,8 @@ impl MutationRequestOperation {
 
     /// Integrates one resolution event outside the event-dispatch frame.
     ///
-    /// Keeping resolution scratch out of the trampoline also keeps it off commit/checkpoint
-    /// call paths, where the event and storage-phase frames already occupy the kernel stack.
+    /// Keeping resolution scratch out of the trampoline also keeps it off the event
+    /// dispatch path, whose own frames already occupy the kernel stack.
     #[inline(never)]
     pub(super) fn advance_resolution(
         self: Box<Self>,
@@ -1173,7 +1173,10 @@ impl MutationRequestOperation {
                         CreateAbortContinuation::Restart,
                     ));
                 }
-                Err(error) => return MutationStep::Transition(self.complete_error(owned, error)),
+                Err(error) => {
+                    drop(pass);
+                    return self.complete_resolution_error(owned, error, operations);
+                }
             }
         };
         match ready.finish(resolved) {
@@ -1218,7 +1221,7 @@ impl MutationRequestOperation {
                     }
                     Ok(stack.file_object()?.flags() & wdk_sys::FO_WRITE_THROUGH != 0)
                 });
-                let obligations = CommitObligations::for_attempt(
+                let obligations = AcceptanceObligations::for_attempt(
                     resolved.completion_durability(),
                     through,
                     self.paging.is_some() || self.paging_create.is_some(),
@@ -1260,7 +1263,7 @@ impl MutationRequestOperation {
                 {
                     operations.report_user_quota(ext4_core::UserQuotaEvent::Denied(uid));
                 }
-                MutationStep::Transition(self.complete_error(owned, DriverError::from(error)))
+                self.complete_resolution_error(owned, DriverError::from(error), operations)
             }
         }
     }

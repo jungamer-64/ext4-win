@@ -131,10 +131,7 @@ impl MountedVolumeOperation for OplockControlOperation {
                 | DispatchEvent::StorageCompleted(_)
                 | DispatchEvent::DeviceWriteAccessCompleted(_)
                 | DispatchEvent::DeviceLengthCompleted(_)
-                | DispatchEvent::IntentGranted(_)
-                | DispatchEvent::CommitGranted(_)
-                | DispatchEvent::VisibilityGranted(_)
-                | DispatchEvent::CheckpointGranted(_),
+                | DispatchEvent::IntentGranted(_),
             ) => Self::complete(owned, DriverError::InternalInvariantViolation),
             (OplockControlOperationState::Terminal, _) => {
                 crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()

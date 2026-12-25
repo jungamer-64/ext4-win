@@ -375,10 +375,7 @@ impl MountedVolumeOperation for VolumeControlOperation {
                 | DispatchEvent::StorageCompleted(_)
                 | DispatchEvent::DeviceWriteAccessCompleted(_)
                 | DispatchEvent::DeviceLengthCompleted(_)
-                | DispatchEvent::IntentGranted(_)
-                | DispatchEvent::CommitGranted(_)
-                | DispatchEvent::VisibilityGranted(_)
-                | DispatchEvent::CheckpointGranted(_) => {
+                | DispatchEvent::IntentGranted(_) => {
                     Self::complete(owned, Err(DriverError::InternalInvariantViolation))
                 }
             },
@@ -396,10 +393,7 @@ impl MountedVolumeOperation for VolumeControlOperation {
                 | DispatchEvent::StorageCompleted(_)
                 | DispatchEvent::DeviceWriteAccessCompleted(_)
                 | DispatchEvent::DeviceLengthCompleted(_)
-                | DispatchEvent::IntentGranted(_)
-                | DispatchEvent::CommitGranted(_)
-                | DispatchEvent::VisibilityGranted(_)
-                | DispatchEvent::CheckpointGranted(_) => Self::fail_transition(
+                | DispatchEvent::IntentGranted(_) => Self::fail_transition(
                     owned,
                     transition,
                     DriverError::InternalInvariantViolation,
@@ -449,10 +443,7 @@ impl MountedVolumeOperation for VolumeControlOperation {
                 | DispatchEvent::StorageCompleted(_)
                 | DispatchEvent::DeviceWriteAccessCompleted(_)
                 | DispatchEvent::DeviceLengthCompleted(_)
-                | DispatchEvent::IntentGranted(_)
-                | DispatchEvent::CommitGranted(_)
-                | DispatchEvent::VisibilityGranted(_)
-                | DispatchEvent::CheckpointGranted(_) => Self::fail_transition(
+                | DispatchEvent::IntentGranted(_) => Self::fail_transition(
                     owned,
                     transition,
                     DriverError::InternalInvariantViolation,

@@ -487,10 +487,7 @@ impl MountedVolumeOperation for ReadRequestOperation {
                         | DispatchEvent::StorageCompleted(_)
                         | DispatchEvent::DeviceWriteAccessCompleted(_)
                         | DispatchEvent::DeviceLengthCompleted(_)
-                        | DispatchEvent::IntentGranted(_)
-                        | DispatchEvent::CommitGranted(_)
-                        | DispatchEvent::VisibilityGranted(_)
-                        | DispatchEvent::CheckpointGranted(_) => {
+                        | DispatchEvent::IntentGranted(_) => {
                             Self::complete(owned, Err(DriverError::InternalInvariantViolation))
                         }
                     };
@@ -509,10 +506,7 @@ impl MountedVolumeOperation for ReadRequestOperation {
                         | DispatchEvent::StorageCompleted(_)
                         | DispatchEvent::DeviceWriteAccessCompleted(_)
                         | DispatchEvent::DeviceLengthCompleted(_)
-                        | DispatchEvent::IntentGranted(_)
-                        | DispatchEvent::CommitGranted(_)
-                        | DispatchEvent::VisibilityGranted(_)
-                        | DispatchEvent::CheckpointGranted(_) => {
+                        | DispatchEvent::IntentGranted(_) => {
                             return Self::complete(owned, Err(DriverError::InternalInvariantViolation));
                         }
                 },

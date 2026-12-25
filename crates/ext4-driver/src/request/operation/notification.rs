@@ -60,10 +60,7 @@ impl MountedVolumeOperation for NotificationOperation {
             | DispatchEvent::StorageCompleted(_)
             | DispatchEvent::DeviceWriteAccessCompleted(_)
             | DispatchEvent::DeviceLengthCompleted(_)
-            | DispatchEvent::IntentGranted(_)
-            | DispatchEvent::CommitGranted(_)
-            | DispatchEvent::VisibilityGranted(_)
-            | DispatchEvent::CheckpointGranted(_) => OperationTransition::Complete(
+            | DispatchEvent::IntentGranted(_) => OperationTransition::Complete(
                 owned.prepare_result(Err(DriverError::InternalInvariantViolation)),
             ),
         }

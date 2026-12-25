@@ -18,12 +18,11 @@ use std::sync::{Mutex, MutexGuard};
 use crate::metadata::WindowsNodeMetadata;
 use crate::namespace::WindowsName;
 use ext4_core::{
-    ByteOffset, CheckpointPublication, ClusterSize, CommitLease, CommitReadyMutation,
-    CompletedMount, DeviceLength, DirectoryNodeId, DirectoryScanCursor, DurableMutation, Ext4Name,
-    FileNodeId, FileOffset, FscryptKeyIdentifier, FscryptKeyPresence, InodeId, MountedProfile,
-    MutationLease, MutationResolvePass, NewDirectoryMetadata, NewFileMetadata, NodeId,
-    ReservedMutation, ResolvedMutation, VisibilityLease, VolumeGeometry, VolumeIdentity, XattrName,
-    XattrValue,
+    ByteOffset, CheckpointPublication, ClusterSize, CompletedMount, DeviceLength, DirectoryNodeId,
+    DirectoryScanCursor, Ext4Name, FileNodeId, FileOffset, FscryptKeyIdentifier,
+    FscryptKeyPresence, InodeId, MountedProfile, MutationLease, MutationResolvePass,
+    NewDirectoryMetadata, NewFileMetadata, NodeId, ReservedMutation, ResolvedMutation,
+    VolumeGeometry, VolumeIdentity, XattrName, XattrValue,
 };
 use wdk_sys::{
     DO_DEVICE_INITIALIZING, DO_DIRECT_IO, FILE_OBJECT, LARGE_INTEGER, PDEVICE_OBJECT,
@@ -105,8 +104,7 @@ use open_object::{OpenedHandleKind, OpenedHandleState, select_close_release_plan
 use volume::MountedVolumeState;
 pub(crate) use volume::*;
 pub(crate) use volume_runtime::{
-    EpochLease, EpochPublicationSlot, EpochPublicationSlots, MutationActivityLease,
-    PendingCheckpoint, VolumeRuntime,
+    EpochLease, EpochPublicationSlot, MutationAcceptance, MutationActivityLease, VolumeRuntime,
 };
 
 #[cfg(test)]

@@ -231,10 +231,7 @@ impl MountedVolumeOperation for RawVolumeOperation {
                 | DispatchEvent::StorageCompleted(_)
                 | DispatchEvent::DeviceWriteAccessCompleted(_)
                 | DispatchEvent::DeviceLengthCompleted(_)
-                | DispatchEvent::IntentGranted(_)
-                | DispatchEvent::CommitGranted(_)
-                | DispatchEvent::VisibilityGranted(_)
-                | DispatchEvent::CheckpointGranted(_) => {
+                | DispatchEvent::IntentGranted(_) => {
                     self.complete(owned, Err(DriverError::InternalInvariantViolation))
                 }
             },

@@ -2,22 +2,20 @@
 
 use alloc::boxed::Box;
 use ext4_core::{
-    CheckpointPublication, CleanCloseOperation, CleanCloseTransition, CleanJournalDurability,
-    CommitDurability, CommitReadyMutation, CommitRecordPhase, CompletedStorageTransfer,
-    DurableMutation, EpochReadOperation, Error, ExternalJournalProbeOperation,
-    ExternalJournalProbeOutcome, ExternalJournalProbeTransition, ExternalJournalRequirement,
-    FscryptKeySet, HomeBlockCompletion, HomeBlockDurability, JournalPayloadDurability,
+    CleanCloseOperation, CleanCloseTransition, CompletedStorageTransfer, DataWriteLease,
+    EpochReadOperation, Error, ExternalJournalProbeOperation, ExternalJournalProbeOutcome,
+    ExternalJournalProbeTransition, ExternalJournalRequirement, FscryptKeySet, JournalGoal,
     MountOperation, MountProbeOperation, MountProbeTransition, MountTransition,
-    MutationResolveOperation, MutationResolveTransition, PendingStorageTransfer, ReadTransition,
+    MutationResolveOperation, MutationResolveTransition, PendingWrites, ReadTransition,
     ReservedMutation, ResolvedMutation, StorageRequest, StorageRequestIdentity,
-    StorageRequestSequence, StorageRequestSequenceStep,
+    StorageRequestSequence, StorageRequestSequenceStep, WriteAdmission, WrittenMutation,
 };
 use wdk_sys::STATUS_SUCCESS;
 
 use crate::irp::reactor::{
     Barrier, CompletionEvent, CompletionOperation, ControlDeviceOperation, DispatchEvent,
     IntentRequest, MountedVolumeOperation, OperationTransition, PreparedPublication,
-    PublicationAuthority, PublicationOutcome, ReactorTarget, WaitCondition,
+    PublicationOutcome, ReactorTarget, WaitCondition,
 };
 use crate::irp::{
     AtomicOplockReservation, CreateCompletion, IrpCompletion, NamespaceOplockPlan, OplockCheck,
@@ -34,9 +32,9 @@ use crate::kernel::storage::{
 };
 use crate::memory;
 use crate::state::{
-    EpochLease, EpochPublicationSlot, EpochPublicationSlots, MountedVolumeAccess,
-    MountedVolumeDevice, MutationActivityLease, PendingCheckpoint, RawVolumeOperationKind,
-    RawVolumeTarget, StreamProjectionOutcome, VolumeLockTransition,
+    EpochLease, EpochPublicationSlot, MountedVolumeAccess, MountedVolumeDevice, MutationAcceptance,
+    MutationActivityLease, RawVolumeOperationKind, RawVolumeTarget, StreamProjectionOutcome,
+    VolumeLockTransition,
 };
 
 /// Faults the mounted mutation authority only for real Cc/MM failures, not ordinary conflicts.
@@ -122,5 +120,7 @@ mod volume_control;
 pub(crate) use volume_control::{VolumeControlRequestKind, volume_control};
 mod flush;
 pub(crate) use flush::flush;
+mod journal;
+pub(crate) use journal::prepare_journal_step;
 mod mutation;
 pub(crate) use mutation::{MutationRequestKind, mutation, prepare_retained_reclaim};

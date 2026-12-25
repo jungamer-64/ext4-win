@@ -567,28 +567,13 @@ impl StreamProjectionFailure {
     }
 }
 
-/// Result of projecting a durable ext4 epoch into every live Windows stream.
+/// Result of projecting an accepted ext4 epoch into every live Windows stream.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum StreamProjectionOutcome {
     /// Every live stream header and present Cache Manager map accepted the new epoch.
     Complete,
     /// Native publication made the explicitly recorded progress before terminal failure.
     Incomplete(StreamProjectionFailure),
-}
-
-/// Result of durable ext4 visibility publication plus the Windows stream projection outcome.
-pub(crate) struct DurablePublicationOutcome {
-    /// Checkpoint work remains mandatory because the ext4 commit is already visible.
-    pub(super) checkpoint: PendingCheckpoint,
-    /// Exact post-commit progress; failure cannot roll back the durable mutation.
-    pub(super) stream_projection: StreamProjectionOutcome,
-}
-
-impl DurablePublicationOutcome {
-    /// Separates mandatory checkpoint ownership from the post-commit projection result.
-    pub(crate) fn into_parts(self) -> (PendingCheckpoint, StreamProjectionOutcome) {
-        (self.checkpoint, self.stream_projection)
-    }
 }
 
 /// Mutable FCB lifecycle state owned exclusively by `FileControlBlockLedger`.
