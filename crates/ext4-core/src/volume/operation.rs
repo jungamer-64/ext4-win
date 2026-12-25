@@ -638,7 +638,11 @@ impl EpochReadOperation {
         }
         let stamp = context.cache.stamp();
         if self.metadata_stamp != Some(stamp) {
-            self.filesystem.refresh_metadata(stamp);
+            let epoch = context.cache.epoch();
+            self.filesystem
+                .refresh_metadata(stamp, |admitted, offset, length| {
+                    epoch.preserves(admitted, offset, length)
+                });
             self.metadata_stamp = Some(stamp);
         }
         Ok(())
@@ -703,14 +707,21 @@ impl EpochReadOperation {
 pub struct MutationResolveReady(MutationResolveOperation);
 
 /// Owned mutation resolver suspended only on concrete storage completions.
+///
+/// Every pass stages from the beginning against the epoch current at that time, while completed
+/// reads stay usable across epochs. Metadata blocks survive unless a later epoch replaced them,
+/// and payload reads survive while the inodes that located them are unchanged. A resolver that
+/// waits for storage therefore finishes even when unrelated mutations keep advancing the epoch.
 #[derive(Debug)]
 pub struct MutationResolveOperation {
-    /// Immutable epoch selected for the entire resolve transcript.
+    /// Epoch of the latest pass; a native open additionally requires it to stay the same.
     epoch: Option<super::EpochSequence>,
     /// Mount session that owns every retained read buffer.
     mount: MountIdentity,
     /// Operation-owned filesystem transcript.
     filesystem: StorageTranscript,
+    /// Inodes and keys that locate the retained payload reads.
+    dependencies: Vec<super::MutationResource>,
 }
 
 /// Terminal or lower-submit transition after one mutation resolve pass.
@@ -738,6 +749,7 @@ impl MutationResolveOperation {
                 StorageTarget::Filesystem,
                 profile.filesystem_length(),
             ),
+            dependencies: Vec::new(),
         }
     }
 
@@ -752,29 +764,36 @@ impl MutationResolveOperation {
 }
 
 impl MutationResolveReady {
-    /// All attempts, including native preflight, interpret bytes against one publication.
+    /// Carries completed reads into the pass epoch. Reads that no longer describe it are dropped
+    /// and issued again by the pass.
     /// # Errors
-    /// A different mount or publication cannot reuse the retained buffers.
-    fn bind<'pass>(
-        &'pass mut self,
-        cache: crate::MetadataCacheAccess<'pass>,
-    ) -> Result<OperationDevice<'pass>> {
+    /// A different mount cannot reuse the retained buffers.
+    fn enter_epoch(
+        &mut self,
+        cache: &crate::MetadataCacheAccess<'_>,
+        versions: &super::session::ResourceVersionTable,
+    ) -> Result<()> {
         let epoch = cache.epoch();
-        if self.0.mount != epoch.mount
-            || self
-                .0
-                .epoch
-                .is_some_and(|sequence| sequence != epoch.sequence())
-        {
+        if self.0.mount != epoch.mount {
             return Err(Error::StaleReadContext);
         }
-        self.0.epoch = Some(epoch.sequence());
-        let device = OperationDevice::with_overlay(
-            &mut self.0.filesystem,
-            epoch,
-            Some(cache.into_block_access()),
-        );
-        Ok(device)
+        if let Some(former) = self
+            .0
+            .epoch
+            .replace(epoch.sequence())
+            .filter(|former| *former != epoch.sequence())
+        {
+            if !versions.unchanged_since(&self.0.dependencies, former) {
+                self.0.filesystem.retire_payloads();
+                self.0.dependencies = Vec::new();
+            }
+            self.0
+                .filesystem
+                .refresh_metadata(cache.stamp(), |admitted, offset, length| {
+                    epoch.preserves(admitted, offset, length)
+                });
+        }
+        Ok(())
     }
 
     /// Lends only a committed read pass for a native open on read-only media.
@@ -789,7 +808,16 @@ impl MutationResolveReady {
     ) -> Result<T> {
         let cache = context.cache;
         let epoch = cache.epoch();
-        let device = self.bind(cache)?;
+        if self.0.mount != epoch.mount
+            || *self.0.epoch.get_or_insert(epoch.sequence()) != epoch.sequence()
+        {
+            return Err(Error::StaleReadContext);
+        }
+        let device = OperationDevice::with_overlay(
+            &mut self.0.filesystem,
+            epoch,
+            Some(cache.into_block_access()),
+        );
         let mut view = EpochReadView::committed(device, epoch);
         Ok(open(&mut EpochReadPass {
             quota_visibility: epoch.quota_visibility,
@@ -803,20 +831,25 @@ impl MutationResolveReady {
     /// The returned pass cannot enter a completion envelope. It must be consumed by
     /// [`MutationResolvePass::resolve`] before [`Self::finish`] moves this owned resolver.
     /// # Errors
-    /// Checks write authority before rejecting a different mount or epoch. Neither failure
-    /// permits the pass to interpret retained lower buffers.
+    /// Checks write authority before rejecting a different mount. Neither failure permits the
+    /// pass to interpret retained lower buffers.
     pub fn begin_pass<'pass>(
         &'pass mut self,
-        context: super::MutationResolveContext<'pass>,
+        context: super::MutationResolveContext<'pass, '_>,
         now: Ext4Timestamp,
         crypto: &'pass mut dyn CryptographicOperation,
     ) -> Result<MutationResolvePass<'pass, 'pass, 'pass>> {
         let cache = context.cache;
         let epoch = cache.epoch();
         epoch.require_writable()?;
-        let device = self.bind(cache)?;
+        self.enter_epoch(&cache, context.versions)?;
+        let device = OperationDevice::with_overlay(
+            &mut self.0.filesystem,
+            epoch,
+            Some(cache.into_block_access()),
+        );
         Ok(MutationResolvePass::begin(
-            EpochReadView::committed(device, epoch),
+            EpochReadView::resolving(device, epoch, &mut self.0.dependencies),
             now,
             crypto,
             context.exclusions,

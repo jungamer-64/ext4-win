@@ -33,6 +33,7 @@ mod node;
 mod operation;
 mod ordered_tail;
 mod orphan;
+mod pending_home;
 mod quota;
 mod read;
 mod recovery;

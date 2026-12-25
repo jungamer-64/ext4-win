@@ -150,6 +150,7 @@ impl ReservedKeyChange {
                 .as_ref()
                 .map(|clusters| clusters.try_acquire().map_err(memory::shared_failure))
                 .transpose()?,
+            current.homes.with_installed(Vec::new())?,
             Vec::new(),
         )?;
         Ok(PreparedKeyChange {

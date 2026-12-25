@@ -362,7 +362,7 @@ impl TrimSelection {
         if !coordinator.publication_is_idle() || coordinator.trims.active.is_some() {
             return Ok(TrimAdmission::Waiting(self));
         }
-        if !epoch.overlay.is_empty() {
+        if !epoch.homes.is_empty() {
             return Err(Error::JournalCorrupt);
         }
         if self.ranges.is_empty() {
@@ -759,6 +759,7 @@ mod tests {
     use crate::disk_format::journal::JournalBlock;
     use crate::volume::block_group::AllocationIndexBuild;
     use crate::volume::orphan::ValidatedOrphanInventory;
+    use crate::volume::pending_home::PendingImage;
     use crate::{CompletedStorageTransfer, DeviceLength, StorageCompletion};
 
     /// Existing checksummed 4 KiB fixture, read only from immutable bytes throughout the scan.
@@ -932,10 +933,11 @@ mod tests {
         assert_fixture_ranges(done, &[])?;
 
         // A full same-bitmap postimage remains authoritative without a lower bitmap request.
-        epoch.overlay.try_push(JournalBlock::new(
-            BlockAddress::new(3),
-            crate::memory::copied_slice(bitmap)?,
-        ))?;
+        let image = PendingImage::seal(
+            JournalBlock::new(BlockAddress::new(3), crate::memory::copied_slice(bitmap)?),
+            epoch.sequence(),
+        )?;
+        epoch.homes = epoch.homes.with_installed(alloc::vec![image])?;
         assert!(!epoch.is_passthrough());
         let (selection, reads) = fixture_selection(&epoch, length, TrimCursor::start(), 4096)?;
         assert_eq!(reads, [(4096, descriptor)]);

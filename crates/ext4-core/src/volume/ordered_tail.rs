@@ -2,8 +2,8 @@
 //! coordinator's published, extendible journal interval grants reuse. This is
 //! never a source for reads, inode lookup, or recovery.
 
+use super::pending_home::PendingHomes;
 use crate::disk::block::{BlockSize, ByteOffset};
-use crate::disk_format::journal::JournalBlock;
 use crate::memory::{self, FallibleVec};
 use crate::{Error, Result, StorageRequest, StorageTarget};
 use alloc::vec::Vec;
@@ -39,7 +39,7 @@ impl OrderedTail {
     pub(super) fn capture(
         size: BlockSize,
         last: &StorageRequest,
-        overlay: &[JournalBlock],
+        homes: &PendingHomes,
     ) -> Option<Self> {
         let StorageRequest::Write {
             target: StorageTarget::Filesystem,
@@ -58,10 +58,13 @@ impl OrderedTail {
             return None;
         }
         let offset = ByteOffset::new(offset.get().checked_add(u64::try_from(start).ok()?)?);
-        for home in overlay {
-            if size.offset_of(home.block()).ok()? == offset {
-                return None;
-            }
+        if homes
+            .intersecting(size, offset, width)
+            .ok()?
+            .next()
+            .is_some()
+        {
+            return None;
         }
         Some(Self {
             offset,
@@ -126,6 +129,9 @@ impl OrderedTail {
 mod tests {
     use super::*;
     use crate::disk::block::BlockAddress;
+    use crate::disk_format::journal::JournalBlock;
+    use crate::volume::pending_home::PendingImage;
+    use crate::volume::session::EpochSequence;
     use alloc::vec;
 
     fn write(at: u64, length: usize, value: u8) -> StorageRequest {
@@ -148,9 +154,13 @@ mod tests {
     fn consecutive_writes_keep_the_durable_prefix_and_exclude_aliases() -> Result<()> {
         let size = BlockSize::from_superblock_log(2)?;
         let previous = write(8192, 8192, 0x4d);
-        let alias = JournalBlock::new(BlockAddress::new(3), vec![0x81; 4096]);
-        assert!(OrderedTail::capture(size, &previous, &[alias]).is_none());
-        let tail = OrderedTail::capture(size, &previous, &[]).ok_or(Error::InvalidWriteRange)?;
+        let homes = PendingHomes::settled(EpochSequence::INITIAL);
+        let alias = homes.with_installed(vec![PendingImage::seal(
+            JournalBlock::new(BlockAddress::new(3), vec![0x81; 4096]),
+            EpochSequence::INITIAL,
+        )?])?;
+        assert!(OrderedTail::capture(size, &previous, &alias).is_none());
+        let tail = OrderedTail::capture(size, &previous, &homes).ok_or(Error::InvalidWriteRange)?;
         let mut writes = vec![
             write(12288 + 513, 3583, 0x6c),
             write(16384, 65536, 0xa1),

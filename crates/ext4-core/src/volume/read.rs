@@ -786,7 +786,6 @@ impl EpochReadView<'_, '_> {
         let target = if let Ok(inline) = symlink.inode().fast_symlink() {
             memory::copied_slice(inline.prefix(symlink.size())?)?
         } else if len <= MAX_READ_WINDOW_BYTES
-            && self.device.exact_reads_are_passthrough()
             && let InodeStorage::Extents(root) = symlink.inode().storage()
             && let Some(block) = ExtentMappingCursor::single_initialized_root_origin(root)
         {
@@ -1685,7 +1684,6 @@ impl EpochReadView<'_, '_> {
             && !inode.protection().is_verity()
             && let Ok(len) = usize::try_from(readable)
             && (1..=MAX_READ_WINDOW_BYTES).contains(&len)
-            && self.device.exact_reads_are_passthrough()
             && let Some(end) = offset.bytes().checked_add(readable)
             && let Ok(blocks) = round_up_div(end, width)
             && let Some(blocks) = NonZeroU64::new(blocks)
@@ -2275,7 +2273,6 @@ impl EpochReadView<'_, '_> {
         let block_bytes = u64::from(block_size.bytes());
         let bytes = if reference.size <= MAX_READ_WINDOW_BYTES
             && size.is_multiple_of(block_bytes)
-            && self.device.exact_reads_are_passthrough()
             && let Some(blocks) = size.checked_div(block_bytes).and_then(NonZeroU64::new)
             && let Some(physical_start) =
                 ExtentMappingCursor::single_initialized_root_prefix_origin(root, blocks)
@@ -2288,7 +2285,6 @@ impl EpochReadView<'_, '_> {
         } else if reference.size <= MAX_READ_WINDOW_BYTES
             && !size.is_multiple_of(block_bytes)
             && self.tracks_read_observations()
-            && self.device.exact_reads_are_passthrough()
             && let Some(blocks) = round_up_div(size, block_bytes)
                 .ok()
                 .and_then(NonZeroU64::new)

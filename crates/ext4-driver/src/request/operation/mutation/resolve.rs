@@ -792,7 +792,7 @@ impl MutationRequestOperation {
         cache: &mut ext4_core::MetadataCache,
     ) -> MutationStep {
         let ResolutionAttempt {
-            epoch,
+            mut epoch,
             resolve,
             size_changes,
             deletion,
@@ -806,10 +806,18 @@ impl MutationRequestOperation {
             }
         };
         // The version set sealed below must describe the same inode/allocation snapshot as this
-        // pass. A completed lower read from an older epoch cannot be relabeled with new versions.
+        // pass. A mutation pass carries its still valid reads into the current epoch, so other
+        // publications cannot keep a request that waits for storage from finishing. A committed
+        // open attaches to exactly one epoch and starts over.
         if !operations.is_current_epoch(&epoch) {
-            drop(ready);
-            return self.restart_resolution(owned, size_changes, deletion, operations);
+            if operations.mounted_profile().access() == ext4_core::MediaAccess::ReadOnly {
+                drop(ready);
+                return self.restart_resolution(owned, size_changes, deletion, operations);
+            }
+            epoch = match operations.acquire_epoch() {
+                Ok(epoch) => epoch,
+                Err(error) => return MutationStep::Transition(self.complete_error(owned, error)),
+            };
         }
         let mut publication = None;
         let mut notifications = crate::quota_control::Notifications::default();

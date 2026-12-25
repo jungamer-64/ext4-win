@@ -659,7 +659,7 @@ fn durable_publications_retain_state_after_mismatched_authority() -> Result<()> 
         .ok_or(Error::DeviceIo)?;
     assert_eq!(error, Error::ClusterReferenceConflict);
     other_prepared
-        .abort(&mut other.coordinator, &mut other.cache)
+        .abort(&mut other.coordinator)
         .map_err(|(error, _prepared)| error)?;
     let wrong_ticket = origin.coordinator.admit_mutation()?;
     assert!(
@@ -1008,7 +1008,7 @@ fn journal_acquisition_revocation_and_preparation_are_exclusive() -> Result<()> 
     fixture.coordinator.revoke_unprepared_commit(acquired);
     assert!(fixture.coordinator.acquire_commit(ticket)?.is_none());
     prepared
-        .abort(&mut fixture.coordinator, &mut fixture.cache)
+        .abort(&mut fixture.coordinator)
         .map_err(|(error, _prepared)| error)?;
     assert!(fixture.coordinator.publication_is_idle());
     let foreign = Fixture::new()?;

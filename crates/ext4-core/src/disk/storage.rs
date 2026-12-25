@@ -212,13 +212,31 @@ impl StorageTranscript {
         }
     }
 
-    /// Retires whole metadata images before interpreting another current resource version.
-    /// Inode validation protects payload and decoded progress, but a cached table block can also
-    /// contain an as-yet unobserved neighboring inode. Its raw image cannot acquire new provenance.
+    /// Carries metadata reads into another epoch. A read whose range did not change since it was
+    /// admitted takes the new provenance; every other metadata image is retired. A table block can
+    /// contain an as-yet unobserved neighboring inode, so inode validation alone cannot keep it.
     /// Payload completions remain reusable under their owning operation's inode dependencies.
-    pub(crate) fn refresh_metadata(&mut self, stamp: CacheReadStamp) {
-        self.completed_reads
-            .retain(|read| read.stamp.is_none_or(|previous| previous == stamp));
+    pub(crate) fn refresh_metadata(
+        &mut self,
+        stamp: CacheReadStamp,
+        preserves: impl Fn(CacheReadStamp, ByteOffset, usize) -> bool,
+    ) {
+        self.completed_reads.retain_mut(|read| {
+            let Some(admitted) = read.stamp else {
+                return true;
+            };
+            let current = admitted == stamp || preserves(admitted, read.offset, read.bytes.len());
+            if current {
+                read.stamp = Some(stamp);
+            }
+            current
+        });
+    }
+
+    /// Drops payload reads whose inode dependencies no longer hold. Metadata reads stay under
+    /// their own provenance.
+    pub(crate) fn retire_payloads(&mut self) {
+        self.completed_reads.retain(|read| read.stamp.is_some());
     }
 
     /// Retires an already decoded stage while retaining a fixed recent-read working set.

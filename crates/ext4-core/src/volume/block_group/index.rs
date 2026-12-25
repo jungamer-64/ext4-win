@@ -1275,7 +1275,7 @@ mod tests {
     }
 
     #[test]
-    fn only_empty_sealed_recovery_allows_resident_metadata_ranges() -> Result<()> {
+    fn resident_metadata_ranges_include_sealed_recovery_writes() -> Result<()> {
         let (superblock, _allocation) = allocation_fixture(0, 4096, 128)?;
         let limit = crate::RecoveryMemoryLimit::DEFAULT;
         let offset = ByteOffset::new(3072);
@@ -1324,17 +1324,13 @@ mod tests {
                 superblock.block_size(),
                 0..out.len(),
             )?;
-            assert_eq!(
-                resident.as_deref(),
-                target.is_none().then_some(out.as_slice())
-            );
+            assert_eq!(resident.as_deref(), Some(out.as_slice()));
         }
         Ok(())
     }
 
     #[test]
-    fn shared_metadata_reuse_survives_invalidation_publication_checkpoint_and_late_io() -> Result<()>
-    {
+    fn shared_metadata_reuse_survives_publication_checkpoint_and_late_io() -> Result<()> {
         let (superblock, _allocation) = allocation_fixture(0, 4096, 128)?;
         let initial = crate::CommittedEpoch::initial(
             superblock,
@@ -1401,36 +1397,41 @@ mod tests {
             Err(Error::OperationSuspended)
         );
         let mut request = delayed.take_pending_request()?;
-        let changed = crate::disk_format::journal::JournalBlock::new(
-            BlockAddress::new(3),
-            memory::repeated_vec(2_u8, 1024)?,
+        let mut superseded = transcript();
+        assert_eq!(
+            OperationDevice::with_overlay(&mut superseded, &initial, None)
+                .read_exact_at(ByteOffset::new(3072), &mut out),
+            Err(Error::OperationSuspended)
         );
+        let superseded = superseded.take_pending_request()?;
+        let installed_at = initial.sequence().next()?;
+        let changed = crate::volume::pending_home::PendingImage::seal(
+            crate::disk_format::journal::JournalBlock::new(
+                BlockAddress::new(3),
+                memory::repeated_vec(2_u8, 1024)?,
+            ),
+            installed_at,
+        )?;
         let durable = crate::CommittedEpoch::prepared(
             &initial,
-            initial.sequence().next()?,
+            installed_at,
             superblock,
             crate::FscryptKeySet::empty(),
             Some(
                 ext4_shared::Shared::try_new(ClusterReferenceIndex::new())
                     .map_err(memory::shared_failure)?,
             ),
-            alloc::vec![changed],
+            initial.homes.with_installed(alloc::vec![changed])?,
+            alloc::vec![BlockAddress::new(3)],
         )?;
         assert!(initial.is_passthrough());
         assert!(!durable.is_passthrough());
-        let writes = [
-            StorageRequest::Write {
-                target: StorageTarget::Filesystem,
-                offset: ByteOffset::new(5120),
-                buffer: memory::repeated_vec(7_u8, 1024)?,
-            },
-            StorageRequest::Write {
-                target: StorageTarget::Filesystem,
-                offset: ByteOffset::new(3072),
-                buffer: memory::repeated_vec(2_u8, 1024)?,
-            },
-        ];
-        cache.begin_mutation(writes.iter(), &[])?;
+        // The predecessor's home bytes are not the block that the new epoch installed, while an
+        // untouched block read by the predecessor still describes the successor.
+        let before = cache.access(&initial).stamp();
+        assert_eq!(superseded.offset(), Some(ByteOffset::new(3072)));
+        assert!(!durable.preserves(before, ByteOffset::new(3072), 64));
+        assert!(durable.preserves(before, ByteOffset::new(5120), 1024));
         assert_eq!(
             cached_metadata_read(
                 &mut transcript(),
@@ -1452,7 +1453,7 @@ mod tests {
                 &mut out,
                 1
             )?,
-            1
+            0
         );
         if let StorageRequest::Read { buffer, .. } = &mut request {
             buffer.fill(1);
@@ -1462,10 +1463,14 @@ mod tests {
             CompletedStorageTransfer::from_request(request),
             count,
         ))?;
+        cache.publish(&durable);
+        delayed.refresh_metadata(cache.access(&durable).stamp(), |stamp, offset, length| {
+            durable.preserves(stamp, offset, length)
+        });
         assert_eq!(
             cached_metadata_read(
                 &mut delayed,
-                &initial,
+                &durable,
                 &mut cache,
                 ByteOffset::new(5120),
                 &mut out,
@@ -1473,7 +1478,6 @@ mod tests {
             )?,
             0
         );
-        cache.publish(&durable);
         assert_eq!(
             cached_metadata_read(
                 &mut transcript(),
@@ -1498,7 +1502,7 @@ mod tests {
             0
         );
         assert_eq!(out, [1; 64]);
-        // The delayed completion could not register a block touched by the first lower write.
+        // The delayed completion serves later readers under its renewed provenance.
         assert_eq!(
             cached_metadata_read(
                 &mut transcript(),
@@ -1508,20 +1512,23 @@ mod tests {
                 &mut out,
                 7
             )?,
-            1
+            0
         );
-        assert_eq!(out, [7; 64]);
+        assert_eq!(out, [1; 64]);
+        let settled_at = durable.sequence().next()?;
         let checkpoint = crate::CommittedEpoch::prepared(
             &durable,
-            durable.sequence().next()?,
+            settled_at,
             superblock,
             crate::FscryptKeySet::empty(),
             Some(
                 ext4_shared::Shared::try_new(ClusterReferenceIndex::new())
                     .map_err(memory::shared_failure)?,
             ),
+            crate::volume::pending_home::PendingHomes::settled(settled_at),
             Vec::new(),
         )?;
+        assert!(!checkpoint.preserves(before, ByteOffset::new(5120), 1024));
         // A consumer that missed the durable overlay cannot keep predecessor homes.
         let mut skipped = crate::MetadataCache::try_new(&initial)?;
         assert_eq!(
@@ -1561,14 +1568,13 @@ mod tests {
             0
         );
         assert_eq!(out, [2; 64]);
-        // Same-epoch abort also revokes registration of reads issued before invalidation.
+        // Ordered data replaces a former metadata block without a new image.
         let reuse = [StorageRequest::Write {
             target: StorageTarget::Filesystem,
             offset: ByteOffset::new(3072),
             buffer: memory::repeated_vec(5_u8, 1024)?,
         }];
-        cache.begin_mutation(reuse.iter(), &[])?;
-        cache.abandon_mutation();
+        cache.retire_written(reuse.iter())?;
         assert_eq!(
             cached_metadata_read(
                 &mut transcript(),

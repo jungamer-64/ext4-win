@@ -36,18 +36,22 @@ pub(crate) struct CacheReadStamp {
     mount: usize,
     /// Logical epoch that admitted the read.
     epoch: u64,
-    /// Registration generation before any conflicting lower write.
-    generation: u64,
 }
 
 impl CacheReadStamp {
     /// Captures the provenance chosen by the underlying read admission.
-    pub(crate) const fn new(mount: usize, epoch: u64, generation: u64) -> Self {
-        Self {
-            mount,
-            epoch,
-            generation,
-        }
+    pub(crate) const fn new(mount: usize, epoch: u64) -> Self {
+        Self { mount, epoch }
+    }
+
+    /// Mounted view that admitted the read.
+    pub(crate) const fn mount(self) -> usize {
+        self.mount
+    }
+
+    /// Logical epoch that admitted the read.
+    pub(crate) const fn epoch(self) -> u64 {
+        self.epoch
     }
 }
 
@@ -58,8 +62,6 @@ pub(crate) enum CacheReuse<'cache> {
     Disabled,
     /// This pass may issue block-aligned reads but cannot use the current owner's entries.
     Detached,
-    /// Existing entries stay usable while lower writes prohibit registration.
-    Lookup(&'cache mut CacheStorage),
     /// Existing blocks and registration of current complete images are both admitted.
     Register(&'cache mut CacheStorage),
 }
@@ -127,9 +129,7 @@ impl<'cache> BlockCacheAccess<'cache> {
         range: core::ops::Range<usize>,
     ) -> Option<&[u8]> {
         match &self.reuse {
-            CacheReuse::Lookup(storage) | CacheReuse::Register(storage) => {
-                storage.resident_range(block, range)
-            }
+            CacheReuse::Register(storage) => storage.resident_range(block, range),
             CacheReuse::Detached | CacheReuse::Disabled => None,
         }
     }

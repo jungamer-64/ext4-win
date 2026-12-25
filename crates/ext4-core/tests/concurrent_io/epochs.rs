@@ -92,17 +92,11 @@ fn mutation_staging_requires_current_writable_session_admission() -> Result<()> 
         read_only_coordinator.mutation_context(read_only_cache.access(&read_only)),
         Err(Error::ReadOnlyFilesystem)
     ));
-    let ticket = fixture.coordinator.admit_mutation()?;
-    let mut ready =
-        MutationResolveOperation::new(&fixture.profile).accept(StorageEvent::Admitted)?;
-    let context = fixture
-        .coordinator
-        .mutation_context(fixture.cache.access(&fixture.epoch))?;
     fixture.coordinator.revoke_media_ownership();
-    let mut crypto = PlainCrypto;
-    let pass = ready.begin_pass(context, Ext4Timestamp::from_seconds(2), &mut crypto)?;
     assert!(matches!(
-        pass.resolve(ticket, &fixture.coordinator),
+        fixture
+            .coordinator
+            .mutation_context(fixture.cache.access(&fixture.epoch)),
         Err(Error::MmpOwnershipLost)
     ));
     assert!(matches!(

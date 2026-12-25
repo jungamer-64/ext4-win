@@ -145,7 +145,7 @@ impl BlockGroupDescriptor {
         inspect: impl FnOnce(&[u8]) -> Result<T>,
     ) -> Result<T> {
         let bytes = self.read_bitmap_with(superblock, kind, move |block, length| {
-            reader.read_exact_for_inspection(length, || superblock.block_size().offset_of(block))
+            reader.read_metadata_for_inspection(length, || superblock.block_size().offset_of(block))
         })?;
         inspect(bytes.as_ref())
     }
@@ -163,7 +163,7 @@ impl BlockGroupDescriptor {
             if output.len() != length {
                 return Err(Error::DeviceRange);
             }
-            reader.read_exact_at(superblock.block_size().offset_of(block)?, output)?;
+            reader.read_metadata_uncached(superblock.block_size().offset_of(block)?, output)?;
             Ok(output)
         })?;
         Ok(())

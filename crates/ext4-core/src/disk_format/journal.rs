@@ -34,7 +34,7 @@ mod superblock;
 mod tests;
 
 use backing::{JournalLocation, JournalRing};
-pub(crate) use overlay::JournalOverlay;
+pub(crate) use overlay::{JournalOverlay, patch_postimage};
 pub(crate) use record::Jbd2Header;
 pub(crate) use recovery::{
     DeltaCandidateJournal, DeltaRecoverySeed, JournalRecoveryCompletion, JournalRecoveryOperation,
@@ -98,6 +98,14 @@ const EXTERNAL_EXT_SUPERBLOCK_BYTES: usize = 1024;
 const EXT4_SUPER_MAGIC: u16 = 0xEF53;
 const EXT4_FEATURE_INCOMPAT_JOURNAL_DEV: u32 = 0x0008;
 
+/// Complete replacement contents of one filesystem block, whoever owns the bytes.
+pub(crate) trait Postimage {
+    /// Home address on the filesystem device.
+    fn block(&self) -> BlockAddress;
+    /// Bytes of the complete block.
+    fn bytes(&self) -> &[u8];
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 /// Complete filesystem block participating in a journal transaction.
 pub(crate) struct JournalBlock {
@@ -128,6 +136,15 @@ impl JournalBlock {
     /// Returns mutable full block bytes before commit encoding.
     pub(crate) fn bytes_mut(&mut self) -> &mut [u8] {
         &mut self.bytes
+    }
+}
+
+impl Postimage for JournalBlock {
+    fn block(&self) -> BlockAddress {
+        self.block
+    }
+    fn bytes(&self) -> &[u8] {
+        &self.bytes
     }
 }
 

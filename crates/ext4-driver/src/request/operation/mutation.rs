@@ -864,6 +864,13 @@ enum CheckpointAcknowledgment {
 /// Each phase resumes in the same reactor turn and reuses the admitted operation allocation.
 /// Returning a step prevents commit/checkpoint dispatch frames and repeated epoch retries from
 /// accumulating beneath filesystem traversal or native completion calls.
+#[cfg_attr(
+    test,
+    expect(
+        clippy::large_enum_variant,
+        reason = "host fixtures widen the lifetime state inside the attempt past the limit that the driver build keeps; boxing it would add a fallible allocation to every completed lower read"
+    )
+)]
 enum MutationStep {
     /// One externally scheduled action or terminal completion.
     Transition(OperationTransition),

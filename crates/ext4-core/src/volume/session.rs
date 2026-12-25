@@ -6,10 +6,11 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use super::block_group::ClusterReferenceIndex;
 use super::node::{DirectoryNodeId, NodeId};
 use super::ordered_tail::OrderedTail;
+use super::pending_home::{PendingHomeOverlay, PendingHomes};
 use crate::disk::block::{BlockAddress, BlockSize, ByteOffset, DeviceLength};
 use crate::disk::storage::{StorageReadOverlay, StorageTarget};
 use crate::disk_format::inode::InodeId;
-use crate::disk_format::journal::{Checkpointed, Journal, JournalBlock};
+use crate::disk_format::journal::{Checkpointed, Journal};
 use crate::disk_format::superblock::{
     BlockGroupId, Ext4VolumeLabel, FilesystemUuid, FreeClusterCount, Superblock,
 };
@@ -219,6 +220,8 @@ struct ResourceVersionEntry {
     resource: MutationResource,
     /// Current committed version.
     version: ResourceVersion,
+    /// Epoch that published this version.
+    changed: EpochSequence,
 }
 
 /// Fallibly expanding index of committed resource versions.
@@ -346,6 +349,7 @@ impl ResourceVersionTable {
             *cell = Some(ResourceVersionEntry {
                 resource,
                 version: ResourceVersion::INITIAL,
+                changed: EpochSequence::INITIAL,
             });
         }
         Ok((slot, version))
@@ -356,16 +360,19 @@ impl ResourceVersionTable {
         for (slot, version) in publication.delta {
             if let Some(Some(entry)) = self.slots.get_mut(slot) {
                 entry.version = version;
+                entry.changed = publication.epoch;
             }
         }
     }
 }
 
-/// Version increments computed while commit authority is held, before lower I/O.
+/// Version increments of one epoch, prepared before that epoch can become visible.
 #[derive(Debug)]
 pub(crate) struct ResourceVersionPublication {
     /// Changed slots in the reserved index; publication cannot grow the index.
     delta: Vec<(usize, ResourceVersion)>,
+    /// Epoch that makes the increments current.
+    epoch: EpochSequence,
 }
 
 /// Stable filesystem identity exposed outside the raw superblock domain.
@@ -577,8 +584,10 @@ pub struct CommittedEpoch {
     pub(super) fscrypt_keys: FscryptKeySet,
     /// Allocation ownership when metadata updates are admitted; read-only observations need none.
     pub(super) clusters: Option<ext4_shared::Shared<ClusterReferenceIndex>>,
-    /// Durable journal payloads not yet copied to home blocks.
-    pub(super) overlay: Vec<JournalBlock>,
+    /// Committed images that home blocks do not hold yet.
+    pub(super) homes: PendingHomes,
+    /// Blocks whose image this epoch installed, for reuse layers that already hold the rest.
+    pub(super) installed: Vec<BlockAddress>,
     /// Immutable virtual recovery bytes; absent for writable mounts.
     recovery: Option<ext4_shared::Shared<super::recovery::RecoveryOverlay>>,
 }
@@ -622,7 +631,8 @@ impl CommittedEpoch {
             superblock,
             fscrypt_keys,
             clusters,
-            overlay: Vec::new(),
+            homes: PendingHomes::settled(EpochSequence::INITIAL),
+            installed: Vec::new(),
             recovery,
         }
     }
@@ -636,7 +646,8 @@ impl CommittedEpoch {
         superblock: Superblock,
         fscrypt_keys: FscryptKeySet,
         clusters: Option<ext4_shared::Shared<ClusterReferenceIndex>>,
-        overlay: Vec<JournalBlock>,
+        homes: PendingHomes,
+        installed: Vec<BlockAddress>,
     ) -> Result<Self> {
         Ok(Self {
             mount: current.mount,
@@ -646,7 +657,8 @@ impl CommittedEpoch {
             superblock,
             fscrypt_keys,
             clusters,
-            overlay,
+            homes,
+            installed,
             recovery: current
                 .recovery
                 .as_ref()
@@ -703,28 +715,63 @@ impl CommittedEpoch {
     }
 }
 
+impl CommittedEpoch {
+    /// Committed images as an overlay on the filesystem device.
+    const fn home_overlay(&self) -> PendingHomeOverlay<'_> {
+        PendingHomeOverlay {
+            size: self.superblock.block_size(),
+            homes: &self.homes,
+        }
+    }
+
+    /// Whether raw metadata bytes admitted under an earlier stamp are still current here.
+    pub(super) fn preserves(
+        &self,
+        stamp: crate::disk::block_cache::CacheReadStamp,
+        offset: ByteOffset,
+        length: usize,
+    ) -> bool {
+        stamp.mount() == self.mount.serial()
+            && self
+                .homes
+                .preserves(
+                    EpochSequence(stamp.epoch()),
+                    self.superblock.block_size(),
+                    offset,
+                    length,
+                )
+                .unwrap_or_default()
+    }
+}
+
 impl StorageReadOverlay for CommittedEpoch {
     fn is_passthrough(&self) -> bool {
         // A clean read-only memory mount still seals its empty recovery sink.
-        self.overlay.is_empty()
+        self.homes.is_empty()
             && self
                 .recovery
                 .as_ref()
                 .is_none_or(|recovery| recovery.get().is_empty())
     }
 
+    fn intersects(&self, target: StorageTarget, offset: ByteOffset, length: usize) -> Result<bool> {
+        // Recovery images carry no index, so a nonempty set always takes the checked path.
+        Ok(self
+            .recovery
+            .as_ref()
+            .is_some_and(|recovery| !recovery.get().is_empty())
+            || self.home_overlay().intersects(target, offset, length)?)
+    }
+
     fn read(&self, target: StorageTarget, offset: ByteOffset, out: &mut [u8]) -> Result<bool> {
-        let overlay = crate::disk_format::journal::JournalOverlay::new(
-            self.superblock.block_size(),
-            &self.overlay,
-        );
-        if overlay.read(target, offset, out)? {
+        let homes = self.home_overlay();
+        if homes.read(target, offset, out)? {
             return Ok(true);
         }
         if let Some(recovery) = &self.recovery
             && recovery.get().read(target, offset, out)?
         {
-            overlay.apply(target, offset, out)?;
+            homes.apply(target, offset, out)?;
             return Ok(true);
         }
         Ok(false)
@@ -733,11 +780,7 @@ impl StorageReadOverlay for CommittedEpoch {
         if let Some(recovery) = &self.recovery {
             recovery.get().apply(target, offset, out)?;
         }
-        crate::disk_format::journal::JournalOverlay::new(
-            self.superblock.block_size(),
-            &self.overlay,
-        )
-        .apply(target, offset, out)
+        self.home_overlay().apply(target, offset, out)
     }
 }
 
@@ -871,7 +914,10 @@ pub struct CommittedOpenContext<'state> {
 /// Its constructor checks the session and selected epoch. Staging remains provisional; sealing
 /// and commit preparation revalidate against the current coordinator before any effect.
 #[derive(Debug)]
-pub struct MutationResolveContext<'state> {
+pub struct MutationResolveContext<'state, 'versions> {
+    /// Committed resource versions that decide which payload reads of a suspended pass survive.
+    /// Consulted only when a pass begins, so the pass itself does not borrow the coordinator.
+    pub(super) versions: &'versions ResourceVersionTable,
     /// Immutable exclusions captured without borrowing unrelated native preparation state.
     pub(super) exclusions: super::trim::AllocationExclusions,
     /// Current immutable metadata and cache borrow; no journal publication capability is exposed.
@@ -961,6 +1007,18 @@ impl ResourceVersionTable {
     pub(super) fn revalidate_read(&self, read: &ReadObservations) -> bool {
         read.entries()
             .all(|entry| self.version(entry.resource) == entry.version)
+    }
+
+    /// Whether no listed resource changed after the supplied epoch.
+    pub(super) fn unchanged_since(
+        &self,
+        resources: &[MutationResource],
+        epoch: EpochSequence,
+    ) -> bool {
+        resources.iter().all(|resource| {
+            self.entry(*resource)
+                .is_none_or(|entry| entry.changed <= epoch)
+        })
     }
 }
 
@@ -1078,7 +1136,7 @@ impl MutationCoordinatorState {
     pub fn mutation_context<'state>(
         &self,
         cache: crate::MetadataCacheAccess<'state>,
-    ) -> Result<MutationResolveContext<'state>> {
+    ) -> Result<MutationResolveContext<'state, '_>> {
         self.require_session_authority()?;
         let epoch = cache.epoch();
         epoch.require_writable()?;
@@ -1087,6 +1145,7 @@ impl MutationCoordinatorState {
         }
         Ok(MutationResolveContext {
             cache,
+            versions: &self.resource_versions,
             exclusions: self.trims.observe()?,
         })
     }
@@ -1338,7 +1397,7 @@ impl MutationCoordinatorState {
     /// # Errors
     ///
     /// Returns an error when observed versions are stale, index allocation fails, or a
-    /// resource version cannot advance.
+    /// resource version or the epoch sequence cannot advance.
     pub(super) fn prepare_version_publication(
         &mut self,
         observed: &ObservedResourceVersionSet,
@@ -1354,7 +1413,10 @@ impl MutationCoordinatorState {
         for entry in &observed.entries {
             delta.try_push(self.resource_versions.prepare_increment(entry.resource)?)?;
         }
-        Ok(ResourceVersionPublication { delta })
+        Ok(ResourceVersionPublication {
+            delta,
+            epoch: self.published_epoch().sequence.next()?,
+        })
     }
 
     /// Supplies the checkpointed journal under a commit acquisition during effect-free preparation.
@@ -1588,6 +1650,7 @@ mod tests {
                 assert_eq!(table.version(resource), super::ResourceVersion::INITIAL);
                 table.publish(super::ResourceVersionPublication {
                     delta: crate::memory::copied_slice(&[increment])?,
+                    epoch: EpochSequence::INITIAL,
                 });
                 assert_eq!(table.version(resource), super::ResourceVersion(1));
             }
@@ -1601,6 +1664,7 @@ mod tests {
             let capacity = table.slots.capacity();
             table.publish(super::ResourceVersionPublication {
                 delta: crate::memory::copied_slice(&[increment])?,
+                epoch: EpochSequence::INITIAL,
             });
             assert_eq!(table.slots.capacity(), capacity);
             assert_eq!(table.version(resource), super::ResourceVersion(2));
@@ -1622,6 +1686,7 @@ mod tests {
             if inode != count {
                 resource_versions.publish(ResourceVersionPublication {
                     delta: crate::memory::copied_slice(&[increment])?,
+                    epoch: EpochSequence::INITIAL,
                 });
             }
         }

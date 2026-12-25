@@ -183,7 +183,7 @@ mod tests {
         let first = BlockAddress::new(4);
         let existing = BlockAddress::new(5);
         let mut storage = CacheStorage::try_new(size, 32 * 1024)?;
-        let stamp = CacheReadStamp::new(1, 2, 3);
+        let stamp = CacheReadStamp::new(1, 3);
         let mut cache = BlockCacheAccess::new(CacheReuse::Register(&mut storage), stamp, size);
         let resident = memory::repeated_vec(0x11, width)?;
         cache.insert(first, &resident, stamp);

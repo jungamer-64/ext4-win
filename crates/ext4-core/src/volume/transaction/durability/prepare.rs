@@ -2,7 +2,26 @@
 //! storage requests and cache exclusions before the first write.
 
 use super::*;
+use crate::disk_format::journal::Postimage;
 use crate::volume::orphan::orphan_metadata_budget;
+use crate::volume::pending_home::{PendingHomes, PendingImage};
+
+/// Copies the pending images in the form that an extended journal interval accepts.
+/// # Errors
+/// Returns allocation failure.
+fn pending_blocks(epoch: &CommittedEpoch) -> Result<Vec<JournalBlock>> {
+    let mut blocks = Vec::new();
+    blocks
+        .try_reserve_exact(epoch.homes.len())
+        .map_err(|_| Error::OutOfMemory)?;
+    for image in epoch.homes.iter() {
+        blocks.try_push(JournalBlock::new(
+            image.block(),
+            memory::copied_slice(image.bytes())?,
+        ))?;
+    }
+    Ok(blocks)
+}
 
 /// Authority to admit the resolved output before any cache fencing or lower writes.
 enum OutputAdmission<'a> {
@@ -28,7 +47,7 @@ impl ReservedMutation {
             return Ok(None);
         };
         if !self.append_eligible()
-            || !window.fits(&current.overlay, &self.resolved.journal_blocks)
+            || !window.fits(&pending_blocks(current)?, &self.resolved.journal_blocks)
             || self.aliases_pending_home(current)?
         {
             return Ok(None);
@@ -56,20 +75,13 @@ impl ReservedMutation {
     fn aliases_pending_home(&self, current: &CommittedEpoch) -> Result<bool> {
         let size = current.superblock.block_size();
         for write in &self.resolved.data_writes {
-            let start = write.offset.get();
-            let end = start
-                .checked_add(
-                    u64::try_from(write.bytes.len()).map_err(|_| Error::ArithmeticOverflow)?,
-                )
-                .ok_or(Error::ArithmeticOverflow)?;
-            for image in &current.overlay {
-                let home = size.offset_of(image.block())?.get();
-                let limit = home
-                    .checked_add(u64::from(size.bytes()))
-                    .ok_or(Error::ArithmeticOverflow)?;
-                if start < limit && home < end {
-                    return Ok(true);
-                }
+            if current
+                .homes
+                .intersecting(size, write.offset, write.bytes.len())?
+                .next()
+                .is_some()
+            {
+                return Ok(true);
             }
         }
         Ok(false)
@@ -90,7 +102,6 @@ impl ReservedMutation {
     ///
     /// Rejects a revoked, foreign or mismatched commit grant. After acceptance, preparation
     /// can fail on stale versions, journal state, accounting, allocation or cache fencing.
-    /// The cache fence is abandoned if preparation under the accepted claim fails.
     pub fn prepare_commit(
         self,
         commit: crate::CommitLease,
@@ -179,11 +190,7 @@ impl ReservedMutation {
                         }
                     }
                 }
-                let result = self.prepare_under_claim(coordinator, current_epoch, cache, claim);
-                if result.is_err() {
-                    cache.abandon_mutation();
-                }
-                result
+                self.prepare_under_claim(coordinator, current_epoch, cache, claim)
             },
         )
     }
@@ -255,9 +262,13 @@ impl ReservedMutation {
             tail.join_next_run(&mut precommit)?;
         }
         let data_count = precommit.len();
+        let changed = self.resolved.journal_blocks.len();
         let prior = coordinator.append_window(current_epoch);
         let prepared = match prior {
-            Some(window) => window.extend(&current_epoch.overlay, self.resolved.journal_blocks)?,
+            Some(window) => window.extend(
+                &pending_blocks(current_epoch)?,
+                self.resolved.journal_blocks,
+            )?,
             None => coordinator
                 .journal_for_commit(current_epoch)?
                 .prepare_commit(
@@ -292,19 +303,28 @@ impl ReservedMutation {
         } else {
             None
         };
-        let ordered_tail = window.as_ref().and_then(|_| {
-            let data = precommit.get(..data_count)?;
-            OrderedTail::capture(current_superblock.block_size(), data.last()?, &overlay)
-        });
         let durable_sequence = current_epoch.sequence().next()?;
         let checkpoint_sequence = durable_sequence.next()?;
+        // The journal lists the incoming images first, before those of its predecessors.
+        let mut installed = Vec::new();
+        let mut images = Vec::new();
+        for image in overlay.into_iter().take(changed) {
+            installed.try_push(image.block())?;
+            images.try_push(PendingImage::seal(image, durable_sequence)?)?;
+        }
+        let homes = current_epoch.homes.with_installed(images)?;
+        let ordered_tail = window.as_ref().and_then(|_| {
+            let data = precommit.get(..data_count)?;
+            OrderedTail::capture(current_superblock.block_size(), data.last()?, &homes)
+        });
         let durable_epoch = CommittedEpoch::prepared(
             current_epoch,
             durable_sequence,
             superblock,
             durable_keys,
             Some(durable_clusters),
-            overlay,
+            homes,
+            installed,
         )?;
         let checkpointed_epoch = CommittedEpoch::prepared(
             current_epoch,
@@ -312,6 +332,7 @@ impl ReservedMutation {
             superblock,
             checkpoint_keys,
             Some(checkpoint_clusters),
+            PendingHomes::settled(checkpoint_sequence),
             Vec::new(),
         )?;
         let checkpoint = CheckpointOperation {
@@ -321,11 +342,7 @@ impl ReservedMutation {
             retirement,
             checkpointed_epoch,
         };
-        // Any clean marker targets the same superblock as the initial dirty write.
-        cache.begin_mutation(
-            precommit.iter().chain(core::iter::once(&commit_write)),
-            &checkpoint.home_writes,
-        )?;
+        cache.retire_written(precommit.iter())?;
         Ok(CommitReadyMutation {
             claim,
             precommit,

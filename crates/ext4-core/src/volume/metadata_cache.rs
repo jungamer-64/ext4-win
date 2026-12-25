@@ -5,20 +5,11 @@ use core::mem::size_of;
 use super::session::{CommittedEpoch, EpochSequence, MountIdentity};
 use crate::disk::block::BlockSize;
 use crate::disk::block_cache::{BlockCacheAccess, CacheReadStamp, CacheReuse, CacheStorage};
+use crate::disk_format::journal::Postimage;
 use crate::{Error, Result, StorageRequest, StorageTarget};
 
 /// Total cache allocation budget, including its owning and indexing representations.
 const BUDGET: usize = 8 * 1024 * 1024;
-/// Registration phase; existing unrelated blocks remain readable during an update.
-#[derive(Debug, Default)]
-enum Admission {
-    /// A current-epoch complete read may populate the cache.
-    #[default]
-    Open,
-    /// Lower writes may change storage; misses cannot register until publication or abort.
-    Updating,
-}
-
 /// Volume-owned metadata cache. A default value disables reuse without disabling storage I/O.
 ///
 /// The driver serializes access with its existing volume reactor. No internal lock is acquired.
@@ -30,18 +21,13 @@ pub struct MetadataCache {
     storage: Option<CacheStorage>,
     /// Sole current logical snapshot whose metadata may be reused.
     epoch: Option<(MountIdentity, EpochSequence)>,
-    /// Changes before lower writes, so even same-epoch delayed completions lose admission.
-    generation: u64,
-    /// Publication/abort is the only transition reopening registrations.
-    admission: Admission,
 }
 
 /// Ephemeral cache authority bound to the caller's immutable committed epoch.
 ///
 /// It borrows the owner only for a synchronous resolve pass. Lower envelopes retain a stamp,
 /// not this borrow. Old epochs can read their overlay/transcript but cannot hit or populate the
-/// current cache. During mutation, unrelated resident blocks can hit while all misses bypass
-/// registration; this avoids retaining an unbounded invalidation ledger in the cache budget.
+/// current cache.
 #[derive(Debug)]
 pub struct MetadataCacheAccess<'cache> {
     /// Authoritative immutable snapshot; callers cannot supply a different overlay alongside it.
@@ -67,8 +53,6 @@ impl MetadataCache {
         Ok(Self {
             storage: Some(storage),
             epoch: Some((epoch.mount, epoch.sequence())),
-            generation: 0,
-            admission: Admission::Open,
         })
     }
 
@@ -77,11 +61,7 @@ impl MetadataCache {
         &'pass mut self,
         epoch: &'pass CommittedEpoch,
     ) -> MetadataCacheAccess<'pass> {
-        let stamp = CacheReadStamp::new(
-            epoch.mount.serial(),
-            epoch.sequence().get(),
-            self.generation,
-        );
+        let stamp = CacheReadStamp::new(epoch.mount.serial(), epoch.sequence().get());
         MetadataCacheAccess {
             epoch,
             cache: self,
@@ -90,61 +70,34 @@ impl MetadataCache {
         }
     }
 
-    /// Invalidate every range that can change before publication. Checkpoint homes
-    /// remain immutable until the matching durable overlay replaces them in publish.
-    /// An overlapping ordered write still invalidates its home immediately.
+    /// Drops every block that ordered writes are about to replace. Metadata never aliases such a
+    /// range at the current epoch, and a read admitted while the range still held metadata loses
+    /// its provenance when the checkpoint that released the range settles.
     /// # Errors
     /// Returns range arithmetic failure before any lower effect can occur.
-    pub(super) fn begin_mutation<'write>(
+    pub(super) fn retire_written<'write>(
         &mut self,
-        writes: impl Iterator<Item = &'write StorageRequest> + Clone,
-        checkpoint_homes: &'write [StorageRequest],
+        writes: impl Iterator<Item = &'write StorageRequest>,
     ) -> Result<()> {
-        // Validate the complete physical write set before changing registration state.
-        for request in writes.clone().chain(checkpoint_homes) {
+        let Some(storage) = &mut self.storage else {
+            return Ok(());
+        };
+        for request in writes {
             if let StorageRequest::Write {
                 target: StorageTarget::Filesystem,
                 offset,
                 buffer,
             } = request
             {
-                let _end = offset
-                    .get()
-                    .checked_add(
-                        u64::try_from(buffer.len()).map_err(|_| Error::ArithmeticOverflow)?,
-                    )
-                    .ok_or(Error::ArithmeticOverflow)?;
-            }
-        }
-        let Some(generation) = self.generation.checked_add(1) else {
-            self.storage = None;
-            return Ok(());
-        };
-        self.generation = generation;
-        self.admission = Admission::Updating;
-        if let Some(storage) = &mut self.storage {
-            for request in writes {
-                if let StorageRequest::Write {
-                    target: StorageTarget::Filesystem,
-                    offset,
-                    buffer,
-                } = request
-                {
-                    storage.invalidate(*offset, buffer.len())?;
-                }
+                storage.invalidate(*offset, buffer.len())?;
             }
         }
         Ok(())
     }
 
-    /// Reopens reuse after a pre-publication abort without restoring invalidated entries.
-    pub fn abandon_mutation(&mut self) {
-        self.admission = Admission::Open;
-    }
-
     /// Publishes logical metadata, including checkpoint epochs, without allocation.
     ///
-    /// Durable publication installs overlay images at the same serialized boundary as the epoch
+    /// The images an epoch installs enter the cache at the same serialized boundary as the epoch
     /// swap. A checkpoint changes the epoch identity but preserves every raw logical image.
     pub fn publish(&mut self, epoch: &CommittedEpoch) {
         // Skipping the overlay epoch would carry predecessor home bytes across
@@ -156,11 +109,12 @@ impl MetadataCache {
             self.storage = None;
         }
         self.epoch = Some((epoch.mount, epoch.sequence()));
-        self.admission = Admission::Open;
         if let Some(storage) = &mut self.storage {
-            for image in &epoch.overlay {
-                storage.invalidate_block(image.block());
-                storage.insert(image.block(), image.bytes());
+            for block in &epoch.installed {
+                storage.invalidate_block(*block);
+                if let Some(image) = epoch.homes.get(*block) {
+                    storage.insert(*block, image.bytes());
+                }
             }
         }
     }
@@ -191,10 +145,7 @@ impl<'cache> MetadataCacheAccess<'cache> {
         let reuse = match self.cache.storage.as_mut() {
             None => CacheReuse::Disabled,
             Some(_) if self.cache.epoch != Some(epoch) => CacheReuse::Detached,
-            Some(storage) => match self.cache.admission {
-                Admission::Open => CacheReuse::Register(storage),
-                Admission::Updating => CacheReuse::Lookup(storage),
-            },
+            Some(storage) => CacheReuse::Register(storage),
         };
         BlockCacheAccess::new(reuse, self.stamp, self.block_size)
     }

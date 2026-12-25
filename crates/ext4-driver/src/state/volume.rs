@@ -2251,7 +2251,7 @@ impl MountedVolumeAccess<'_> {
     pub(crate) fn mutation_context<'cache>(
         &self,
         cache: ext4_core::MetadataCacheAccess<'cache>,
-    ) -> DriverResult<ext4_core::MutationResolveContext<'cache>> {
+    ) -> DriverResult<ext4_core::MutationResolveContext<'cache, '_>> {
         self.authorize_storage()?;
         self.runtime.mutation_context(cache)
     }
@@ -2773,9 +2773,9 @@ impl MountedVolumeAccess<'_> {
 
     /// Checks whether resolve still observes the epoch paired with the current coordinator.
     ///
-    /// Unlike pure snapshot reads, mutations must not pair old inode/allocation observations with
-    /// newer resource versions. Creates can also attach a FILE_OBJECT without mutation intents.
-    /// Both therefore restart after an epoch change before the next non-suspending resolve pass.
+    /// Mutations must not pair old inode/allocation observations with newer resource versions, and
+    /// creates can attach a FILE_OBJECT without mutation intents. Every non-suspending resolve
+    /// pass therefore runs against the current epoch.
     pub(crate) fn is_current_epoch(&self, epoch: &EpochLease) -> bool {
         epoch.epoch().sequence() == self.runtime.current_epoch().sequence()
     }

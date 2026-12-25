@@ -608,11 +608,10 @@ pub struct CheckpointPublication {
 }
 
 impl CommitReadyMutation {
-    /// Consumes an unstarted write plan and releases its journal acquisition and cache fence.
+    /// Consumes an unstarted write plan and releases its journal acquisition.
     /// Dropping the plan alone retains the acquisition, so forgotten cleanup cannot admit a second commit.
     /// # Errors
-    /// A foreign or superseded claim returns the error and the unstarted plan. The cache
-    /// fence is released only after the coordinator accepts the abort.
+    /// A foreign or superseded claim returns the error and the unstarted plan.
     #[expect(
         clippy::result_large_err,
         reason = "rejected abort retains the owned write plan without allocating"
@@ -620,12 +619,10 @@ impl CommitReadyMutation {
     pub fn abort(
         self,
         coordinator: &mut MutationCoordinatorState,
-        cache: &mut crate::MetadataCache,
     ) -> core::result::Result<(), (Error, Self)> {
         if let Err(error) = coordinator.abort_prepared(self.durable_epoch.mount, self.claim) {
             return Err((error, self));
         }
-        cache.abandon_mutation();
         Ok(())
     }
 

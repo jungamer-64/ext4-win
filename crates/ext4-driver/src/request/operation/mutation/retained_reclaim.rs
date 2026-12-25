@@ -144,7 +144,7 @@ impl RetainedReclaimOperation {
     fn resolve(
         mut self: Box<Self>,
         owner: RetainedNodeReclaim,
-        epoch: EpochLease,
+        mut epoch: EpochLease,
         resolve: MutationResolveOperation,
         event: DispatchEvent,
         access: &mut MountedVolumeAccess<'_>,
@@ -153,7 +153,11 @@ impl RetainedReclaimOperation {
             return Self::fail_before_effect(access);
         };
         if !access.is_current_epoch(&epoch) {
-            return self.retry(owner);
+            // Completed reads that still describe the current epoch stay in the resolver.
+            let Ok(current) = access.acquire_epoch() else {
+                return Self::fail_before_effect(access);
+            };
+            epoch = current;
         }
         let mut next = None;
         let result = access.with_metadata_cache(|cache, actor| {

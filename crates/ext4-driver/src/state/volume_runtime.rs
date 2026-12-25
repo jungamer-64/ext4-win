@@ -571,7 +571,7 @@ impl VolumeRuntime {
     pub(crate) fn mutation_context<'cache>(
         &self,
         cache: ext4_core::MetadataCacheAccess<'cache>,
-    ) -> DriverResult<ext4_core::MutationResolveContext<'cache>> {
+    ) -> DriverResult<ext4_core::MutationResolveContext<'cache, '_>> {
         self.authorize_ownership()?;
         self.failure.authorize_mutation()?;
         Ok(self.coordinator.mutation_context(cache)?)
