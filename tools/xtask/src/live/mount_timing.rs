@@ -1,4 +1,5 @@
 //! Correlates mount phases across native workers and attributes them to a controlled requester.
+use super::VerifierPlan;
 use alloc::collections::BTreeMap;
 use serde::Serialize;
 use std::{fs, io, path::Path};
@@ -51,6 +52,8 @@ pub(super) struct Observation {
 pub(super) struct Capture {
     /// Signed bundle identity observed when the session activates its driver.
     pub(super) artifact: Option<String>,
+    /// Driver Verifier state required while the driver ran, since checking adds latency.
+    pub(super) verifier: Option<VerifierPlan>,
     /// Digest of the reusable input image when the run participates in a comparison.
     pub(super) fixture_sha256: Option<String>,
     /// Intervals of successful payload probes, before validating their native correlations.
@@ -324,6 +327,7 @@ pub(super) fn write_report(
         .collect();
     let report = serde_json::json!({
         "artifact_id": capture.artifact,
+        "driver_verifier": capture.verifier,
         "fixture_sha256": capture.fixture_sha256,
         "qpc_ticks_per_second": windows_host::performance_frequency()?,
         "valid_samples": samples,

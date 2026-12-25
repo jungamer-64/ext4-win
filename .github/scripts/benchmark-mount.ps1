@@ -81,6 +81,11 @@ if ($Baseline) {
         throw 'The checkout does not match the requested baseline'
     }
     Invoke-MountBenchmark $baselineRepository 'baseline'
+    foreach ($file in Get-ChildItem -LiteralPath (Join-Path $evidence 'baseline') -Filter '*-mount-timing.json' -File) {
+        if ((Get-Content -LiteralPath $file.FullName -Raw | ConvertFrom-Json).driver_verifier -cne 'inactive') {
+            throw 'The baseline measures under Driver Verifier and cannot be compared'
+        }
+    }
 }
 
 Invoke-MountBenchmark $repository 'candidate'

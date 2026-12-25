@@ -13,8 +13,12 @@ pub(crate) use owner::{benchmark_build, benchmark_mount, benchmark_multi_file};
 #[cfg(not(windows))]
 use std::{ffi::OsStr, io, path::Path};
 /// Who establishes Driver Verifier coverage for each image load.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub(crate) enum VerifierPlan {
+    /// Measurements require that no driver is verified in the current boot.
+    #[cfg(windows)]
+    Inactive,
     /// The session enables the runtime rule classes on each loaded image.
     Runtime,
     /// The dedicated guest boots with all I/O rules and Deadlock Detection enabled.

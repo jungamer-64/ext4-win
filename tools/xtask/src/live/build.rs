@@ -128,7 +128,7 @@ fn measure(
     session: &mut Session<LiveState>,
     source: SourceSnapshot,
 ) -> TaskResult<Value> {
-    let verifier = VerifierPlan::Runtime;
+    let verifier = VerifierPlan::Inactive;
     let artifact = activate_driver(root, session, verifier)?;
     let mount = mount_namespace(session)?;
     let volume = session

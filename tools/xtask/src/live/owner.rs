@@ -373,6 +373,18 @@ impl VerifierObservation {
 /// # Errors
 /// Returns unknown/localized, ambiguous, insufficient or unloaded reports.
 fn verifier_activity(report: &str, verifier: VerifierPlan) -> TaskResult<()> {
+    const FILESYSTEM_IO: u32 = 0x0002_091b;
+    const DEADLOCK_DETECTION: u32 = 0x0000_0020;
+    let required = match verifier {
+        VerifierPlan::Inactive => {
+            if report.trim() == "No drivers are currently verified." {
+                return Ok(());
+            }
+            return Err(io::Error::other(format!("Driver Verifier is not idle: {report}")).into());
+        }
+        VerifierPlan::Runtime => FILESYSTEM_IO,
+        VerifierPlan::ConfiguredAtBoot => FILESYSTEM_IO | DEADLOCK_DETECTION,
+    };
     let mut flags = Vec::new();
     let mut modules = Vec::new();
     for line in report.lines().map(str::trim) {
@@ -411,12 +423,6 @@ fn verifier_activity(report: &str, verifier: VerifierPlan) -> TaskResult<()> {
     if loads <= unloads {
         return Err(io::Error::other("Verifier does not observe ext4win.sys loaded").into());
     }
-    const FILESYSTEM_IO: u32 = 0x0002_091b;
-    const DEADLOCK_DETECTION: u32 = 0x0000_0020;
-    let required = match verifier {
-        VerifierPlan::Runtime => FILESYSTEM_IO,
-        VerifierPlan::ConfiguredAtBoot => FILESYSTEM_IO | DEADLOCK_DETECTION,
-    };
     if flags & required != required {
         return Err(io::Error::other(format!(
             "Verifier flags {flags:#010x} do not include {required:#010x}"
@@ -440,11 +446,7 @@ fn query_verifier() -> TaskResult<String> {
 /// # Errors
 /// Returns an observation error or a report that does not establish inactivity.
 fn require_idle_verifier() -> TaskResult<()> {
-    let report = query_verifier()?;
-    if report.trim() != "No drivers are currently verified." {
-        return Err(io::Error::other(format!("Driver Verifier is not idle: {report}")).into());
-    }
-    Ok(())
+    verifier_activity(&query_verifier()?, VerifierPlan::Inactive)
 }
 
 /// Observes and retains the loaded driver's distinct current-boot reports.
@@ -621,8 +623,9 @@ fn create_storage(session: &mut Session<LiveState>, workload: LiveWorkload) -> T
     let bytes = match workload {
         LiveWorkload::Assurance
         | LiveWorkload::MountBenchmark(MountBenchmarkWorkload::Recovery) => 268_435_456_u64,
-        LiveWorkload::FileIo(_) | LiveWorkload::DriverBuild => 2_147_483_648,
-        LiveWorkload::MountBenchmark(MountBenchmarkWorkload::Sparse) => 4_294_967_296,
+        LiveWorkload::FileIo(_) => 2_147_483_648,
+        LiveWorkload::DriverBuild
+        | LiveWorkload::MountBenchmark(MountBenchmarkWorkload::Sparse) => 4_294_967_296,
     };
     windows::management(
         &format!("New-VHD -Path {path} -Fixed -SizeBytes {bytes} | Out-Null; $true"),
@@ -1840,7 +1843,7 @@ fn activate_driver(
         if windows_host::driver_image_loaded("ext4win.sys")? {
             return Err(io::Error::other("live startup requires an unloaded driver image").into());
         }
-        if verifier == VerifierPlan::Runtime {
+        if verifier != VerifierPlan::ConfiguredAtBoot {
             require_idle_verifier()?;
         }
         session.state_mut().driver = DriverStage::Starting;
@@ -1919,6 +1922,7 @@ fn exercise_driver(
     let initial_trigger = windows_host::performance_counter()?;
     let artifact = activate_driver(root, session, verifier)?;
     timing.artifact = Some(artifact.clone());
+    timing.verifier = Some(verifier);
     let mount = mount_namespace(session)?;
     let (workload, path, expected) = session.state().workload.mount_probe();
     let open = timed_probe(&mount.join(path), expected)?;
@@ -2105,7 +2109,7 @@ pub(crate) fn benchmark_multi_file(root: &Path, case: &OsStr) -> TaskResult<()> 
     let case = benchmark::Case::parse(case)?;
     let id = SessionId::create(root)?;
     prepare_session(root, LiveWorkload::FileIo(case), id.clone())?;
-    verify_live_vhdx(root, OsStr::new(id.as_str()), VerifierPlan::Runtime)
+    verify_live_vhdx(root, OsStr::new(id.as_str()), VerifierPlan::Inactive)
 }
 
 /// Runs the same mount workloads against one verified driver and reusable comparison images.
@@ -2154,8 +2158,9 @@ fn measure_mount_session(
         ..mount_timing::Capture::default()
     };
     let operation = (|| -> TaskResult<()> {
-        let verifier = VerifierPlan::Runtime;
+        let verifier = VerifierPlan::Inactive;
         timing.artifact = Some(activate_driver(root, &mut session, verifier)?);
+        timing.verifier = Some(verifier);
         let (workload, probe, expected) = session.state().workload.mount_probe();
         for _ in 0..REPETITIONS {
             dismount_filesystem(&mut session)?;
@@ -2523,6 +2528,10 @@ mod tests {
         assert!(verifier_activity(&report.replace("0x0012091b", "0x00000000"), rules).is_err());
         assert!(verifier_activity(&report.replace("load: 1", "load: 0"), rules).is_err());
         assert!(verifier_activity(&format!("{report}\n{report}"), rules).is_err());
+        let idle = "\r\nNo drivers are currently verified.\r\n";
+        verifier_activity(idle, VerifierPlan::Inactive)?;
+        assert!(verifier_activity(report, VerifierPlan::Inactive).is_err());
+        assert!(verifier_activity(idle, rules).is_err());
 
         let partition = Partition {
             number: 2,
