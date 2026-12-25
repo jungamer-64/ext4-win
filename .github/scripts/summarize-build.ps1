@@ -1,9 +1,9 @@
 param(
     [Parameter(Mandatory)]
-    [string] $Report,
+    [string] $Sessions,
 
     [Parameter(Mandatory)]
-    [string] $Session,
+    [string] $Project,
 
     [Parameter(Mandatory)]
     [string] $Revision
@@ -11,38 +11,52 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$timing = Get-Content -Raw -LiteralPath $Report -Encoding UTF8 | ConvertFrom-Json
-if ($timing.session_id -cne $Session -or $timing.driver_verifier -cne 'inactive') {
-    throw 'The report does not describe this session without Driver Verifier'
+$reports = @(Get-ChildItem -Path (Join-Path $Sessions '*/build-timing.json') -File)
+if ($reports.Count -ne 1) { throw "Expected one build report, found $($reports.Count)" }
+$timing = Get-Content -Raw -LiteralPath $reports[0].FullName -Encoding UTF8 | ConvertFrom-Json
+if ($timing.session_id -cne $reports[0].Directory.Name -or $timing.project -cne $Project -or
+    $timing.driver_verifier -cne 'inactive') {
+    throw 'The report does not describe this project without Driver Verifier'
 }
 
-function Write-Comparison([string] $Title, [object] $Product, [Collections.IDictionary] $Runs) {
-    $names = @($Runs.Keys)
+$labels = [ordered]@{
+    ntfs = 'NTFS'; ext4win = 'ext4win'; wsl_share = 'WSL share'; inside_wsl = 'Inside WSL'
+}
+# Only the Windows driver cannot be built inside WSL.
+$expected = if ($Project -ceq 'ext4win') {
+    [ordered]@{ 'driver' = 3; 'xtask-linux' = 4 }
+} else {
+    [ordered]@{ $Project = 4 }
+}
+if (Compare-Object @($expected.Keys) @($timing.products.PSObject.Properties.Name)) {
+    throw 'The report does not cover the products of this project'
+}
+
+$source = if ($timing.sources.upstream) {
+    "$($timing.sources.upstream.repository) $($timing.sources.upstream.release)"
+} else { 'this repository' }
+"### Development builds of ${Project}: $Revision"
+""
+"Sources: $source. Driver Verifier is off. Windows runs keep host tools on NTFS. Builds inside WSL use the Linux compiler."
+foreach ($product in $expected.Keys) {
+    $runs = $timing.products.$product
+    $names = @($labels.Keys | Select-Object -First $expected[$product])
+    if (Compare-Object $names @($runs.PSObject.Properties.Name)) { throw "Missing $product location" }
     ""
-    "#### $Title"
+    "#### $product"
     ""
-    "| Build | $($names -join ' (ms) | ') (ms) | $(@($names | Select-Object -Skip 1 | ForEach-Object { "$_ / $($names[0])" }) -join ' | ') | Rebuilt units |"
+    "| Build | $(@($names | ForEach-Object { "$($labels[$_]) (s)" }) -join ' | ') | $(@($names | Select-Object -Skip 1 | ForEach-Object { "$($labels[$_]) / NTFS" }) -join ' | ') | Rebuilt units |"
     "| --- |$(' ---: |' * (2 * $names.Count))"
     foreach ($phase in 'clean', 'unchanged') {
-        $samples = @($names | ForEach-Object { $Product.($Runs[$_]).$phase })
-        if ($samples.Count -ne $names.Count) { throw "Missing $Title $phase timing" }
+        $samples = @($names | ForEach-Object { $runs.$_.$phase })
+        if ($samples.Count -ne $names.Count) { throw "Missing $product $phase timing" }
         foreach ($sample in $samples) {
             if ($sample.elapsed_ms -le 0 -or $sample.image_rebuilt -ne ($phase -ceq 'clean')) {
-                throw "Invalid $Title $phase timing or rebuild evidence"
+                throw "Invalid $product $phase timing or rebuild evidence"
             }
         }
-        $times = @($samples | ForEach-Object { '{0:F0}' -f $_.elapsed_ms })
+        $times = @($samples | ForEach-Object { '{0:F2}' -f ($_.elapsed_ms / 1000) })
         $ratios = @($samples | Select-Object -Skip 1 | ForEach-Object { '{0:F2}x' -f ($_.elapsed_ms / $samples[0].elapsed_ms) })
         "| $phase | $((@($times) + $ratios) -join ' | ') | $(@($samples.rebuilt_units) -join ' / ') |"
     }
 }
-
-"### Development builds on NTFS and ext4: $Revision"
-""
-"Driver Verifier is off. Each run uses the same Cargo release and sources without incremental compilation. Windows runs keep host tools on NTFS."
-Write-Comparison 'Driver, built by Windows tools' $timing.driver ([ordered]@{
-    'NTFS' = 'ntfs'; 'ext4win' = 'ext4'; 'WSL share' = 'wsl'
-})
-Write-Comparison 'Linux xtask, built by Windows tools or inside WSL' $timing.portable ([ordered]@{
-    'NTFS' = 'ntfs'; 'ext4win' = 'ext4'; 'WSL share' = 'wsl'; 'Inside WSL' = 'direct'
-})

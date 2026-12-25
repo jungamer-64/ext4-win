@@ -41,8 +41,8 @@ enum LiveWorkload {
     Assurance,
     /// Independent random-I/O dataset and the selected part of the native measurements.
     FileIo(benchmark::Case),
-    /// Cargo's target triple directory is the partition's Windows mount point.
-    DriverBuild,
+    /// Development builds of one project on the partition.
+    Build(build::Project),
     /// Repeated native mount timing, using the captured fixture for the selected scenario.
     MountBenchmark(MountBenchmarkWorkload),
 }
@@ -624,8 +624,8 @@ fn create_storage(session: &mut Session<LiveState>, workload: LiveWorkload) -> T
         LiveWorkload::Assurance
         | LiveWorkload::MountBenchmark(MountBenchmarkWorkload::Recovery) => 268_435_456_u64,
         LiveWorkload::FileIo(_) => 2_147_483_648,
-        LiveWorkload::DriverBuild
-        | LiveWorkload::MountBenchmark(MountBenchmarkWorkload::Sparse) => 4_294_967_296,
+        LiveWorkload::MountBenchmark(MountBenchmarkWorkload::Sparse) => 4_294_967_296,
+        LiveWorkload::Build(project) => project.disk_bytes(),
     };
     windows::management(
         &format!("New-VHD -Path {path} -Fixed -SizeBytes {bytes} | Out-Null; $true"),
@@ -1170,10 +1170,7 @@ fn require_drive_letter(volume: &str, start: Instant) -> TaskResult<PathBuf> {
 
 /// Recovery must derive the same mount path even if the driver is no longer loaded.
 fn namespace_path(session: &Session<LiveState>) -> PathBuf {
-    match session.state().workload {
-        LiveWorkload::DriverBuild => session.directory().join(build::TARGET),
-        _ => session.directory().join("mount"),
-    }
+    session.directory().join("mount")
 }
 
 /// Waits for Mount Manager registration and creates only the owner-generated directory mount point.
@@ -2046,7 +2043,7 @@ fn cleanup(root: &Path, session: &mut Session<LiveState>) -> TaskResult<()> {
         }
         return Ok(());
     }
-    if matches!(session.state().workload, LiveWorkload::DriverBuild)
+    if matches!(session.state().workload, LiveWorkload::Build(_))
         && session.state().wsl != WslAttachment::Detached
     {
         // An interrupted or finished WSL build can leave its Linux mount busy. The disk is
@@ -2080,8 +2077,8 @@ fn cleanup(root: &Path, session: &mut Session<LiveState>) -> TaskResult<()> {
         session.publish(Phase::Observed(Operation::RemoveVhdx))?;
     }
     release_runtime_verifier(session)?;
-    if matches!(session.state().workload, LiveWorkload::DriverBuild) {
-        build::remove_host_outputs(session.directory())?;
+    if matches!(session.state().workload, LiveWorkload::Build(_)) {
+        build::remove_host_files(root, session)?;
     }
     session.publish(Phase::Complete)
 }
@@ -2100,6 +2097,29 @@ pub(crate) fn cleanup_live_vhdx_session(root: &Path, id: &OsStr) -> TaskResult<(
         return Err(io::Error::other("invalid recorded live identity relationship").into());
     }
     cleanup(root, &mut session)
+}
+
+/// Selects one independently schedulable measurement by its exact command-line name.
+/// # Errors
+/// Rejects any other spelling and lists the accepted names.
+fn named<T: Copy, const N: usize>(
+    kind: &str,
+    names: &[(&str, T); N],
+    name: &OsStr,
+) -> io::Result<T> {
+    names
+        .iter()
+        .find(|(known, _)| name == *known)
+        .map(|(_, value)| *value)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{kind} must be one of {}",
+                    names.each_ref().map(|(known, _)| *known).join(", ")
+                ),
+            )
+        })
 }
 
 /// Measures one named part on an exact signed artifact and independently populated storage.

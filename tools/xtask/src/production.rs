@@ -124,8 +124,31 @@ impl SourceSnapshot {
     /// Rejects path escapes, an existing workspace, copy failures or a different digest.
     #[cfg(any(windows, test))]
     pub(crate) fn stage(&self, repository: &Path, destination: &Path) -> TaskResult<()> {
-        let listing = source_listing(repository)?;
-        let paths = source_snapshot_paths(&listing)?;
+        self.stage_listing(&source_listing(repository)?, repository, destination)
+    }
+
+    /// Records every tracked file of a checkout that this repository does not own.
+    /// # Errors
+    /// Returns Git or file read failures.
+    #[cfg(windows)]
+    pub(crate) fn of_checkout(checkout: &Path) -> TaskResult<Self> {
+        let listing = tracked_listing(checkout)?;
+        snapshot_tree(checkout, source_snapshot_paths(&listing)?)
+    }
+
+    /// Copies every tracked file of the recorded checkout, with the guarantees of [`Self::stage`].
+    /// # Errors
+    /// See [`Self::stage`].
+    #[cfg(windows)]
+    pub(crate) fn stage_checkout(&self, checkout: &Path, destination: &Path) -> TaskResult<()> {
+        self.stage_listing(&tracked_listing(checkout)?, checkout, destination)
+    }
+
+    /// # Errors
+    /// See [`Self::stage`].
+    #[cfg(any(windows, test))]
+    fn stage_listing(&self, listing: &[u8], source: &Path, destination: &Path) -> TaskResult<()> {
+        let paths = source_snapshot_paths(listing)?;
         fs::create_dir(destination)?;
         for relative in &paths {
             let path = Path::new(relative);
@@ -135,7 +158,7 @@ impl SourceSnapshot {
             {
                 return Err(io::Error::other("invalid relative source path").into());
             }
-            let source = repository.join(path);
+            let source = source.join(path);
             if !source.is_file() {
                 continue;
             }
@@ -148,7 +171,7 @@ impl SourceSnapshot {
         }
         if snapshot_tree(destination, paths)? != *self {
             return Err(
-                io::Error::other("staged sources differ from the signed driver snapshot").into(),
+                io::Error::other("staged sources differ from the recorded snapshot").into(),
             );
         }
         Ok(())
@@ -1337,29 +1360,46 @@ fn source_snapshot(repository_root: &Path) -> TaskResult<SourceSnapshot> {
 /// # Errors
 /// Returns a failed Git invocation before any paths can be consumed.
 fn source_listing(repository_root: &Path) -> TaskResult<Vec<u8>> {
-    let mut command = Command::new("git");
-    command.arg("-C").arg(repository_root).args([
-        "ls-files",
-        "--cached",
-        "--others",
-        "--exclude-standard",
-        "-z",
-        "--",
-        "crates",
-        "tools",
-        ".cargo",
-        "Cargo.toml",
-        "Cargo.lock",
-        "rust-toolchain.toml",
-        "clippy.toml",
-        "LICENSE-MIT",
-        "LICENSE-APACHE",
-    ]);
-    let output = command.output()?;
+    git_listing(
+        repository_root,
+        &[
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+            "crates",
+            "tools",
+            ".cargo",
+            "Cargo.toml",
+            "Cargo.lock",
+            "rust-toolchain.toml",
+            "clippy.toml",
+            "LICENSE-MIT",
+            "LICENSE-APACHE",
+        ],
+    )
+}
+
+/// # Errors
+/// Returns a failed Git invocation before any paths can be consumed.
+#[cfg(windows)]
+fn tracked_listing(checkout: &Path) -> TaskResult<Vec<u8>> {
+    git_listing(checkout, &["--cached", "-z"])
+}
+
+/// # Errors
+/// Returns a Git start failure or unsuccessful exit.
+fn git_listing(root: &Path, arguments: &[&str]) -> TaskResult<Vec<u8>> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .arg("ls-files")
+        .args(arguments)
+        .output()?;
     if !output.status.success() {
         return Err(io::Error::other(format!("git ls-files failed with {}", output.status)).into());
     }
-
     Ok(output.stdout)
 }
 

@@ -2,7 +2,7 @@ name: benchmark
 
 # Measurements run alongside verification but never gate it: their outcome is evidence for
 # comparison, not a pass/fail contract of the selected revision. Only a dispatch can name a
-# mount baseline. The build job compares filesystems at the selected revision.
+# mount baseline. The build jobs compare filesystems at the selected revision.
 on:
   workflow_dispatch:
     inputs:
@@ -19,9 +19,27 @@ permissions:
 
 jobs:
   build:
-    name: Builds on NTFS, ext4win and WSL (WDK 28000)
+    name: build ${{ matrix.project }} (WDK 28000)
+    strategy:
+      fail-fast: false
+      # Projects run on separate runners. All locations of one project share a runner, so
+      # differences between runners do not enter the comparison.
+      matrix:
+        project:
+          - ext4win
+          - ripgrep
+          - nushell
+          - godot
+    # See the file I/O jobs: a running measurement completes, and only the newest one waits.
+    concurrency:
+      group: benchmark-build-${{ matrix.project }}-${{ github.ref }}
+      cancel-in-progress: false
     runs-on: windows-2025-vs2026
     timeout-minutes: 360
+    env:
+      BUILD_PROJECT: ${{ matrix.project }}
+      # Both systems must run the same release.
+      SCONS_VERSION: 4.11.1
     steps:
       - name: Checkout
         timeout-minutes: 5
@@ -33,37 +51,48 @@ jobs:
         timeout-minutes: 70
         uses: ./.github/actions/windows-driver-host
 
+      - name: Install SCons on Windows
+        if: matrix.project == 'godot'
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          python -m pip install "scons==$env:SCONS_VERSION"
+          if ($LASTEXITCODE -ne 0) { throw "SCons installation failed with exit code $LASTEXITCODE" }
+          scons --version
+          if ($LASTEXITCODE -ne 0) { throw "SCons is not on PATH" }
+
       - name: Provision Linux build tools in WSL
         timeout-minutes: 15
         shell: pwsh
         run: |
-          wsl.exe --user root --exec sh .github/scripts/provision-wsl-rust.sh
-          if ($LASTEXITCODE -ne 0) { throw "WSL Rust provisioning failed with exit code $LASTEXITCODE" }
+          wsl.exe --user root --exec sh .github/scripts/provision-wsl-build.sh $env:BUILD_PROJECT $env:SCONS_VERSION
+          if ($LASTEXITCODE -ne 0) { throw "WSL provisioning failed with exit code $LASTEXITCODE" }
 
       - name: Measure clean and unchanged builds on NTFS, through ext4win and through WSL
         timeout-minutes: 250
         shell: pwsh
         run: |
-          $session = [Guid]::NewGuid().ToString('N')
-          "BUILD_SESSION=$session" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          ./.github/scripts/invoke-cargo-with-log.ps1 -LogPath target/build-benchmark.log -CargoArguments @('xtask', 'benchmark-build', $session)
+          New-Item -ItemType Directory -Path target -Force | Out-Null
+          ./.github/scripts/invoke-cargo-with-log.ps1 -LogPath target/build-benchmark.log -CargoArguments @('xtask', 'benchmark-build', $env:BUILD_PROJECT)
           exit $LASTEXITCODE
 
       - name: Reconcile interrupted build session
-        if: always() && env.BUILD_SESSION != ''
+        if: always()
         timeout-minutes: 15
         shell: pwsh
         run: |
-          if (Test-Path -LiteralPath "target/live-vhdx-sessions/$env:BUILD_SESSION" -PathType Container) {
-            cargo xtask cleanup-live-vhdx-session $env:BUILD_SESSION
-            if ($LASTEXITCODE -ne 0) { throw "Build session cleanup failed for $env:BUILD_SESSION" }
+          if (Test-Path -LiteralPath target/live-vhdx-sessions -PathType Container) {
+            foreach ($session in Get-ChildItem -LiteralPath target/live-vhdx-sessions -Directory) {
+              cargo xtask cleanup-live-vhdx-session $session.Name
+              if ($LASTEXITCODE -ne 0) { throw "Build session cleanup failed for $($session.Name)" }
+            }
           }
 
       - name: Summarize verified build timings
         timeout-minutes: 2
         shell: pwsh
         run: |
-          ./.github/scripts/summarize-build.ps1 -Report "target/live-vhdx-sessions/$env:BUILD_SESSION/build-timing.json" -Session $env:BUILD_SESSION -Revision $env:GITHUB_SHA |
+          ./.github/scripts/summarize-build.ps1 -Sessions target/live-vhdx-sessions -Project $env:BUILD_PROJECT -Revision $env:GITHUB_SHA |
             Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
       - name: Upload build benchmark evidence
@@ -71,7 +100,7 @@ jobs:
         timeout-minutes: 5
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ext4-win-live-build-benchmark
+          name: ext4-win-live-build-${{ matrix.project }}
           path: |
             target/build-benchmark.log
             target/live-vhdx-sessions/*/build-timing.json

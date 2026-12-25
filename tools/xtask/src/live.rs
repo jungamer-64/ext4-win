@@ -64,7 +64,7 @@ pub(crate) fn benchmark_multi_file(root: &Path, _case: &OsStr) -> TaskResult<()>
 /// # Errors
 /// Requires native Windows build tools and a loaded ext4win image.
 #[cfg(not(windows))]
-pub(crate) fn benchmark_build(root: &Path, _id: &OsStr) -> TaskResult<()> {
+pub(crate) fn benchmark_build(root: &Path, _project: &OsStr) -> TaskResult<()> {
     check_live_driver_host(root)
 }
 /// Rejects mount benchmarking outside a live Windows host.

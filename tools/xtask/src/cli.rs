@@ -198,8 +198,8 @@ fn execute() -> TaskResult<()> {
             cleanup_live_vhdx_session(&repository_root, session_id)
         }
         Task::BenchmarkBuild => {
-            let session_id = task_argument.as_deref().ok_or_else(usage_error)?;
-            benchmark_build(&repository_root, session_id)
+            let project = task_argument.as_deref().ok_or_else(usage_error)?;
+            benchmark_build(&repository_root, project)
         }
         Task::BenchmarkMultiFile => {
             let case = task_argument.as_deref().ok_or_else(usage_error)?;
@@ -281,7 +281,7 @@ fn execute() -> TaskResult<()> {
 fn usage_error() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "usage: cargo xtask <verify-portable|verify-windows-host|verify-driver|verify-fuzz-replay|fuzz|verify-journal-interop|verify-retained-internal-interop|verify-ro-interop|verify-htree-interop|verify-journal-fixture-provenance|verify-production-driver|check-hosted-driver-host|prepare-hosted-driver-load SESSION_ID|verify-hosted-driver-load SESSION_ID|cleanup-driver-load-session SESSION_ID|quiesce-driver-mounts SESSION_ID|prepare-driver-unload SESSION_ID|resolve-driver-store-image OEM_INF|check-live-driver-host|prepare-live-vhdx SESSION_ID|verify-live-vhdx SESSION_ID|verify-live-vhdx-boot-verifier SESSION_ID|benchmark-build SESSION_ID|benchmark-multi-file CASE|benchmark-mount FIXTURE_DIR|cleanup-live-vhdx-session SESSION_ID>",
+        "usage: cargo xtask <verify-portable|verify-windows-host|verify-driver|verify-fuzz-replay|fuzz|verify-journal-interop|verify-retained-internal-interop|verify-ro-interop|verify-htree-interop|verify-journal-fixture-provenance|verify-production-driver|check-hosted-driver-host|prepare-hosted-driver-load SESSION_ID|verify-hosted-driver-load SESSION_ID|cleanup-driver-load-session SESSION_ID|quiesce-driver-mounts SESSION_ID|prepare-driver-unload SESSION_ID|resolve-driver-store-image OEM_INF|check-live-driver-host|prepare-live-vhdx SESSION_ID|verify-live-vhdx SESSION_ID|verify-live-vhdx-boot-verifier SESSION_ID|benchmark-build PROJECT|benchmark-multi-file CASE|benchmark-mount FIXTURE_DIR|cleanup-live-vhdx-session SESSION_ID>",
     )
 }
 

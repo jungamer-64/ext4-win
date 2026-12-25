@@ -100,19 +100,7 @@ impl Case {
     /// # Errors
     /// Rejects any other spelling and lists the accepted names.
     pub(super) fn parse(name: &OsStr) -> io::Result<Self> {
-        Self::NAMES
-            .iter()
-            .find(|(known, _)| name == *known)
-            .map(|(_, case)| *case)
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "file I/O benchmark case must be one of {}",
-                        Self::NAMES.map(|(known, _)| known).join(", ")
-                    ),
-                )
-            })
+        super::named("file I/O benchmark case", &Self::NAMES, name)
     }
 }
 /// Cache admission and acknowledgement semantics selected at native open.
