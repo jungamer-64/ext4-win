@@ -1223,7 +1223,10 @@ impl MountOperation {
             self.mount,
             recovery,
         );
-        let coordinator = MutationCoordinatorState::new(journal, &epoch);
+        let coordinator = match MutationCoordinatorState::new(journal, &epoch) {
+            Ok(coordinator) => coordinator,
+            Err(reason) => return failed(reason),
+        };
         MountTransition::Complete(Ok(Box::write(
             recovered.destination,
             CompletedMount {
@@ -1460,10 +1463,9 @@ impl MountOperation {
                 }
                 if !orphans.is_empty()
                     && let Some(journal) = &publication.journal
-                    && let Err(error) = journal.require_metadata_capacity(
-                        orphan_metadata_budget(publication.superblock),
-                        publication.superblock.block_size(),
-                    )
+                    && let Err(error) = journal.capacity().and_then(|capacity| {
+                        capacity.require_metadata(orphan_metadata_budget(publication.superblock))
+                    })
                 {
                     return MountStep::Yield(self.fail(error));
                 }

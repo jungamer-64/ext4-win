@@ -1414,15 +1414,18 @@ mod tests {
         )?;
         let durable = crate::CommittedEpoch::prepared(
             &initial,
-            installed_at,
-            superblock,
-            crate::FscryptKeySet::empty(),
-            Some(
-                ext4_shared::Shared::try_new(ClusterReferenceIndex::new())
-                    .map_err(memory::shared_failure)?,
-            ),
-            initial.homes.with_installed(alloc::vec![changed])?,
-            alloc::vec![BlockAddress::new(3)],
+            crate::volume::session::EpochSuccessor {
+                sequence: installed_at,
+                superblock,
+                fscrypt_keys: crate::FscryptKeySet::empty(),
+                clusters: Some(
+                    ext4_shared::Shared::try_new(ClusterReferenceIndex::new())
+                        .map_err(memory::shared_failure)?,
+                ),
+                homes: initial.homes.with_installed(alloc::vec![changed])?,
+                releases: crate::volume::pending_release::PendingReleases::none(),
+                installed: alloc::vec![BlockAddress::new(3)],
+            },
         )?;
         assert!(initial.is_passthrough());
         assert!(!durable.is_passthrough());
@@ -1515,19 +1518,8 @@ mod tests {
             0
         );
         assert_eq!(out, [1; 64]);
-        let settled_at = durable.sequence().next()?;
-        let checkpoint = crate::CommittedEpoch::prepared(
-            &durable,
-            settled_at,
-            superblock,
-            crate::FscryptKeySet::empty(),
-            Some(
-                ext4_shared::Shared::try_new(ClusterReferenceIndex::new())
-                    .map_err(memory::shared_failure)?,
-            ),
-            crate::volume::pending_home::PendingHomes::settled(settled_at),
-            Vec::new(),
-        )?;
+        let checkpoint = durable.checkpointed(installed_at)?;
+        assert!(checkpoint.is_passthrough());
         assert!(!checkpoint.preserves(before, ByteOffset::new(5120), 1024));
         // A consumer that missed the durable overlay cannot keep predecessor homes.
         let mut skipped = crate::MetadataCache::try_new(&initial)?;

@@ -13,6 +13,7 @@ use crate::disk_format::superblock::{ClusterAddress, Superblock};
 use crate::volume::block_group::{BitmapBitState, ClusterBitmapPosition, cluster_bitmap_bit_state};
 use alloc::vec::Vec;
 
+use super::pending_release::PendingReleases;
 use super::session::{
     CommittedEpoch, CommittedReadContext, EpochSequence, MountIdentity, MountedProfile,
     MutationCoordinatorState,
@@ -264,21 +265,51 @@ pub(super) struct TrimReservations {
     /// Prevents late completions from releasing a successor's ranges.
     next_identity: u64,
 }
-/// Provisional immutable snapshot; commit preparation still checks current reservations.
+/// Free clusters that one allocation pass must leave alone. The snapshot is provisional: a
+/// discard admitted later is checked again before the first write.
 #[derive(Debug)]
-pub(super) struct AllocationExclusions(Option<Shared<TrimClaim>>);
+pub(super) struct AllocationExclusions {
+    /// Ranges owned by the lower device.
+    discard: Option<Shared<TrimClaim>>,
+    /// Ranges whose former contents a crash could still need.
+    releases: PendingReleases,
+}
 impl AllocationExclusions {
-    /// Mount recovery has no concurrent discard owner.
+    /// Mount recovery has neither a discard owner nor an unfinished release.
     pub(super) const fn unreserved() -> Self {
-        Self(None)
+        Self {
+            discard: None,
+            releases: PendingReleases::none(),
+        }
     }
-    /// First reserved interval containing or following the allocation candidate.
+    /// Detaches both exclusions for a synchronous provisional pass.
+    /// # Errors
+    /// Returns reference exhaustion without changing either exclusion.
+    pub(super) fn observe(trims: &TrimReservations, releases: &PendingReleases) -> Result<Self> {
+        Ok(Self {
+            discard: trims
+                .active
+                .as_ref()
+                .map(Shared::try_acquire)
+                .transpose()
+                .map_err(crate::memory::shared_failure)?,
+            releases: releases.try_acquire()?,
+        })
+    }
+    /// First excluded interval containing or following the allocation candidate.
     pub(super) fn next_range(
         &self,
         cluster: ClusterAddress,
     ) -> Option<core::ops::Range<ClusterAddress>> {
-        let span = self.0.as_ref()?.get().next_span(cluster)?;
-        Some(span.first..span.end)
+        let discard = self
+            .discard
+            .as_ref()
+            .and_then(|claim| claim.get().next_span(cluster))
+            .map(|span| span.first..span.end);
+        discard
+            .into_iter()
+            .chain(self.releases.next_range(cluster))
+            .min_by_key(|range| range.start)
     }
 }
 impl TrimClaim {
@@ -302,18 +333,6 @@ impl TrimReservations {
             next_identity: 0,
         }
     }
-    /// Detaches only immutable allocation exclusions for a synchronous provisional pass.
-    /// # Errors
-    /// Returns reference exhaustion without changing allocation exclusions.
-    pub(super) fn observe(&self) -> Result<AllocationExclusions> {
-        Ok(AllocationExclusions(
-            self.active
-                .as_ref()
-                .map(Shared::try_acquire)
-                .transpose()
-                .map_err(crate::memory::shared_failure)?,
-        ))
-    }
     /// Tests current exclusions in `start..end`, revalidated immediately before effect-bearing
     /// mutation preparation.
     pub(super) fn intersects(&self, start: ClusterAddress, end: ClusterAddress) -> bool {
@@ -325,7 +344,7 @@ impl TrimReservations {
 
 impl MutationCoordinatorState {
     /// Whether an admitted discard still owns allocation exclusions and a completion obligation.
-    /// Close must wait for this owner even if the journal itself has no pending checkpoint.
+    /// Close must wait for this owner even if the journal itself is idle.
     pub fn has_pending_trim(&self) -> bool {
         self.trims.active.is_some()
     }
@@ -843,7 +862,7 @@ mod tests {
             Some(StorageTarget::ExternalJournal),
             crate::MediaAccess::ReadWrite,
         );
-        let coordinator = MutationCoordinatorState::new(None, epoch);
+        let coordinator = MutationCoordinatorState::new(None, epoch)?;
         let mut cache = crate::MetadataCache::try_new(epoch)?;
         let mut scan = TrimScanOperation::new(&profile, cursor, TrimAlignment::new(alignment)?);
         let mut event = StorageEvent::Admitted;

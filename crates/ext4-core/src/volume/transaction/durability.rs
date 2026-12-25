@@ -1,13 +1,19 @@
-//! Consume preallocated storage phases in barrier order. Only a confirmed
-//! journal flush can produce a publication. A durable home checkpoint
-//! leaves either a protected replay interval or a fully retired log.
+//! Preallocated storage phases consumed in barrier order. Only a confirmed journal flush
+//! yields a committed transaction. A durable home checkpoint leaves either a protected
+//! replay interval or a fully retired log.
 
 use super::*;
 
 use crate::disk::storage::{MAX_TRANSFER_PEERS, TransferGroup, TransferPeer};
-use crate::volume::ordered_tail::OrderedTail;
+use crate::disk_format::journal::{
+    Logged, PreparedCheckpointCommit, PreparedJournalCheckpoint, PreparedJournalCommit,
+    PreparedLoggedJournal,
+};
+use crate::volume::pending_home::PendingHomes;
+use crate::volume::session::{EpochSequence, MountIdentity};
 
-
+mod accept;
+pub use accept::{Acceptance, AcceptedMutation, WriteAdmission, WrittenMutation};
 
 /// Allocation-free iterator over one prebuilt storage-request sequence.
 #[derive(Debug)]
@@ -76,22 +82,16 @@ impl<Next> StorageRequestSequence<Next> {
     /// # Errors
     /// Returns pre-effect request allocation or checked-size failure.
     pub(in crate::volume) fn checkpoint(
-        prepared: crate::disk_format::journal::PreparedJournalCommit,
+        prepared: PreparedCheckpointCommit,
         flush_before: &[crate::StorageTarget],
         next: impl FnOnce(PreparedCleanJournal) -> Next,
     ) -> Result<Self> {
-        let (precommit, commit, target, _overlay, checkpoint) = prepared.into_parts();
-        let (homes, retirement) = checkpoint.into_parts();
-        let JournalRetirement::Clear {
-            write: clean,
-            successor: journal,
-        } = retirement
-        else {
-            return Err(Error::JournalCorrupt);
-        };
-        let capacity = precommit
+        let commit = prepared.commit_write.into_request();
+        let target = commit.target();
+        let capacity = prepared
+            .precommit
             .len()
-            .checked_add(homes.len())
+            .checked_add(prepared.home_writes.len())
             .and_then(|count| count.checked_add(6))
             .and_then(|count| count.checked_add(flush_before.len()))
             .ok_or(Error::ArithmeticOverflow)?;
@@ -102,21 +102,21 @@ impl<Next> StorageRequestSequence<Next> {
         for target in flush_before {
             requests.try_push(crate::StorageRequest::Flush { target: *target })?;
         }
-        for request in precommit {
+        for request in prepared.precommit {
             requests.try_push(request)?;
         }
         requests.try_push(crate::StorageRequest::Flush { target })?;
-        requests.try_push(commit.into_request())?;
+        requests.try_push(commit)?;
         requests.try_push(crate::StorageRequest::Flush { target })?;
-        for request in homes {
+        for request in prepared.home_writes {
             requests.try_push(request)?;
         }
         requests.try_push(crate::StorageRequest::Flush {
             target: crate::StorageTarget::Filesystem,
         })?;
-        requests.try_push(clean.into_request())?;
+        requests.try_push(prepared.clean_write.into_request())?;
         requests.try_push(crate::StorageRequest::Flush { target })?;
-        Ok(Self::new(requests, next(journal)))
+        Ok(Self::new(requests, next(prepared.successor)))
     }
 
     /// Transfers one request; its remaining sequence requires that exact completion.
@@ -172,6 +172,16 @@ impl From<crate::PendingStorageTransfer<StorageRequestSequence<JournalPayloadDur
 {
     fn from(
         pending: crate::PendingStorageTransfer<StorageRequestSequence<JournalPayloadDurability>>,
+    ) -> Self {
+        Self::new(pending)
+    }
+}
+
+impl From<crate::PendingStorageTransfer<StorageRequestSequence<WrittenMutation>>>
+    for PendingWrites<WrittenMutation>
+{
+    fn from(
+        pending: crate::PendingStorageTransfer<StorageRequestSequence<WrittenMutation>>,
     ) -> Self {
         Self::new(pending)
     }
@@ -284,6 +294,102 @@ impl<Next> PendingWrites<Next> {
     }
 }
 
+/// Log and home state that a transaction establishes once its commit record is durable.
+#[derive(Debug)]
+struct SealedTransaction {
+    /// Session whose journal lane carries this transaction.
+    mount: MountIdentity,
+    /// Last epoch of the transaction.
+    through: EpochSequence,
+    /// Log cursor after the commit record.
+    journal: PreparedLoggedJournal,
+    /// Latest logged image of each block that awaits a checkpoint.
+    homes: PendingHomes,
+}
+
+/// Transaction whose commit record is durable, not yet known to its session.
+#[derive(Debug)]
+#[must_use = "the journal lane stays occupied until the session learns of the commit"]
+pub struct CommittedTransaction(SealedTransaction);
+
+impl CommittedTransaction {
+    /// Consumes the proof of durability into the state that it authorizes.
+    pub(in crate::volume) fn into_parts(
+        self,
+    ) -> (MountIdentity, EpochSequence, Journal<Logged>, PendingHomes) {
+        let SealedTransaction {
+            mount,
+            through,
+            journal,
+            homes,
+        } = self.0;
+        (mount, through, journal.into_logged(), homes)
+    }
+
+    /// Lets the session extend the log and report the transaction's epochs as committed.
+    /// # Errors
+    /// Rejects lost media ownership and a foreign session. The transaction stays durable, but
+    /// this session can no longer log anything after it.
+    pub fn publish(self, coordinator: &mut MutationCoordinatorState) -> Result<()> {
+        coordinator.publish_commit(self)
+    }
+}
+
+impl StorageRequestSequence<JournalPayloadDurability> {
+    /// Orders the log writes of one transaction before its commit record.
+    /// # Errors
+    /// Returns allocation failure before the first write.
+    pub(in crate::volume) fn log_commit(
+        prepared: PreparedJournalCommit,
+        homes: PendingHomes,
+        mount: MountIdentity,
+        through: EpochSequence,
+    ) -> Result<Self> {
+        let mut requests = prepared.precommit;
+        // The payload barrier also covers ordered data that shares its device. A separate log
+        // cannot, so the filesystem device needs its own barrier first.
+        if prepared.journal_target == crate::StorageTarget::ExternalJournal {
+            requests.try_insert(
+                0,
+                crate::StorageRequest::Flush {
+                    target: crate::StorageTarget::Filesystem,
+                },
+            )?;
+        }
+        Ok(Self::new(
+            requests,
+            JournalPayloadDurability {
+                journal_target: prepared.journal_target,
+                commit_write: prepared.commit_write.into_request(),
+                transaction: SealedTransaction {
+                    mount,
+                    through,
+                    journal: prepared.logged,
+                    homes,
+                },
+            },
+        ))
+    }
+}
+
+impl StorageRequestSequence<HomeBlockDurability> {
+    /// Orders the home writes of every logged image before the journal obligation they release.
+    pub(in crate::volume) fn home_checkpoint(
+        prepared: PreparedJournalCheckpoint,
+        mount: MountIdentity,
+        through: EpochSequence,
+    ) -> Self {
+        let (home_writes, retirement) = prepared.into_parts();
+        Self::new(
+            home_writes,
+            HomeBlockDurability {
+                retirement,
+                scope: CheckpointScope { mount, through },
+            },
+        )
+    }
+}
+
 /// The journal barrier also persists ordered data when the log shares its device.
 #[derive(Debug)]
 pub struct JournalPayloadDurability {
@@ -292,7 +398,7 @@ pub struct JournalPayloadDurability {
     /// Preallocated commit record.
     commit_write: crate::StorageRequest,
     /// Sealed state revealed after commit durability.
-    durable: PreparedMutationPublication,
+    transaction: SealedTransaction,
 }
 
 impl JournalPayloadDurability {
@@ -310,7 +416,7 @@ impl JournalPayloadDurability {
         let next = CommitRecordPhase {
             request: self.commit_write,
             journal_target: self.journal_target,
-            durable: self.durable,
+            transaction: self.transaction,
         };
         crate::PendingStorageTransfer::submit(request, next)
     }
@@ -323,8 +429,8 @@ pub struct CommitRecordPhase {
     request: crate::StorageRequest,
     /// Journal device flushed after the commit record.
     journal_target: crate::StorageTarget,
-    /// Sealed durable mutation state.
-    durable: PreparedMutationPublication,
+    /// State revealed after commit durability.
+    transaction: SealedTransaction,
 }
 
 impl CommitRecordPhase {
@@ -338,7 +444,7 @@ impl CommitRecordPhase {
     ) {
         let next = CommitDurability {
             journal_target: self.journal_target,
-            durable: self.durable,
+            transaction: self.transaction,
         };
         crate::PendingStorageTransfer::submit(self.request, next)
     }
@@ -349,8 +455,8 @@ impl CommitRecordPhase {
 pub struct CommitDurability {
     /// Journal device selected for the final commit flush.
     journal_target: crate::StorageTarget,
-    /// Mutation revealed only after the flush succeeds.
-    durable: PreparedMutationPublication,
+    /// State revealed only after the flush succeeds.
+    transaction: SealedTransaction,
 }
 
 impl CommitDurability {
@@ -360,22 +466,31 @@ impl CommitDurability {
         let request = crate::StorageRequest::Flush {
             target: self.journal_target,
         };
-        let (request, pending) = crate::PendingStorageTransfer::submit(request, self.durable);
+        let (request, pending) = crate::PendingStorageTransfer::submit(request, self.transaction);
         (request, PendingCommitDurability(pending))
     }
 }
 
-/// Outstanding commit flush and the only continuation that can make the commit visible.
+/// Outstanding commit flush and the only continuation that can prove the commit.
 #[derive(Debug)]
-pub struct PendingCommitDurability(crate::PendingStorageTransfer<PreparedMutationPublication>);
+pub struct PendingCommitDurability(crate::PendingStorageTransfer<SealedTransaction>);
 
 impl PendingCommitDurability {
-    /// Constructs durable publication authority from the completed commit flush.
+    /// Turns the completed commit flush into proof of the transaction.
     /// # Errors
     /// A failed or mismatched completion consumes the continuation.
-    pub fn complete(self, completion: crate::StorageCompletion) -> Result<DurableMutation> {
-        self.0.complete(completion).map(DurableMutation)
+    pub fn complete(self, completion: crate::StorageCompletion) -> Result<CommittedTransaction> {
+        self.0.complete(completion).map(CommittedTransaction)
     }
+}
+
+/// Session and epochs that one checkpoint covers.
+#[derive(Clone, Copy, Debug)]
+struct CheckpointScope {
+    /// Session whose journal lane carries the checkpoint.
+    mount: MountIdentity,
+    /// Last epoch whose images reach their homes.
+    through: EpochSequence,
 }
 
 /// Only the filesystem flush can make home blocks replace the published overlay.
@@ -383,14 +498,14 @@ impl PendingCommitDurability {
 pub struct HomeBlockDurability {
     /// The log cannot be retired or reused before this barrier.
     retirement: JournalRetirement,
-    /// Overlay-free successor of the published mutation.
-    checkpointed_epoch: CommittedEpoch,
+    /// Coverage of the home writes.
+    scope: CheckpointScope,
 }
 
 /// Outcomes released by a successful home barrier.
 #[derive(Debug)]
 pub enum HomeBlockCompletion {
-    /// One checkpointed transaction remains reachable until the next tail publication.
+    /// The checkpointed interval stays reachable until the next tail publication.
     Checkpointed(CheckpointPublication),
     /// Clearing this journal still requires a write and final flush.
     Retire(CleanJournalRecordPhase),
@@ -409,7 +524,7 @@ impl HomeBlockDurability {
             JournalRetirement::Retain(prepared) => {
                 HomeBlockCompletion::Checkpointed(CheckpointPublication {
                     journal: prepared.into_checkpointed(),
-                    checkpointed_epoch: self.checkpointed_epoch,
+                    scope: self.scope,
                 })
             }
             JournalRetirement::Clear { write, successor } => {
@@ -418,7 +533,7 @@ impl HomeBlockDurability {
                     journal_target: request.target(),
                     request,
                     clean_journal: successor,
-                    checkpointed_epoch: self.checkpointed_epoch,
+                    scope: self.scope,
                 })
             }
         };
@@ -440,8 +555,8 @@ pub struct CleanJournalRecordPhase {
     journal_target: crate::StorageTarget,
     /// Clean journal coordinator state.
     clean_journal: PreparedCleanJournal,
-    /// Overlay-free committed epoch.
-    checkpointed_epoch: CommittedEpoch,
+    /// Coverage of the home writes.
+    scope: CheckpointScope,
 }
 
 impl CleanJournalRecordPhase {
@@ -456,7 +571,7 @@ impl CleanJournalRecordPhase {
         let next = CleanJournalDurability {
             journal_target: self.journal_target,
             clean_journal: self.clean_journal,
-            checkpointed_epoch: self.checkpointed_epoch,
+            scope: self.scope,
         };
         crate::PendingStorageTransfer::submit(self.request, next)
     }
@@ -469,8 +584,8 @@ pub struct CleanJournalDurability {
     journal_target: crate::StorageTarget,
     /// Clean journal coordinator state.
     clean_journal: PreparedCleanJournal,
-    /// Overlay-free epoch publication state.
-    checkpointed_epoch: CommittedEpoch,
+    /// Coverage of the home writes.
+    scope: CheckpointScope,
 }
 
 impl CleanJournalDurability {
@@ -485,7 +600,7 @@ impl CleanJournalDurability {
     }
 }
 
-/// Outstanding clean-journal flush and its overlay-free successor.
+/// Outstanding clean-journal flush and the checkpoint that it completes.
 #[derive(Debug)]
 pub struct PendingCleanJournalDurability(crate::PendingStorageTransfer<CleanJournalDurability>);
 
@@ -497,7 +612,7 @@ impl PendingCleanJournalDurability {
         let prepared = self.0.complete(completion)?;
         Ok(CheckpointPublication {
             journal: prepared.clean_journal.into_clean(),
-            checkpointed_epoch: prepared.checkpointed_epoch,
+            scope: prepared.scope,
         })
     }
 }
@@ -507,8 +622,36 @@ impl PendingCleanJournalDurability {
 pub struct CheckpointPublication {
     /// The cursor retains any interval still reachable from the durable tail.
     journal: Journal<Checkpointed>,
-    /// Overlay-free epoch corresponding to the completed home-block checkpoint.
-    checkpointed_epoch: CommittedEpoch,
+    /// Coverage of the home writes.
+    scope: CheckpointScope,
+}
+
+impl CheckpointPublication {
+    /// Prepares and publishes an epoch without the images and releases that reached storage.
+    /// # Errors
+    /// Returns the completed checkpoint with every failure. Exhausted memory permits another
+    /// attempt. Lost media ownership or a foreign session does not.
+    #[expect(
+        clippy::result_large_err,
+        reason = "a retry after exhausted memory needs the journal cursor that this checkpoint proved"
+    )]
+    pub fn publish(
+        self,
+        coordinator: &mut MutationCoordinatorState,
+        current: &CommittedEpoch,
+    ) -> core::result::Result<CommittedEpoch, (Error, Self)> {
+        let CheckpointScope { mount, through } = self.scope;
+        let successor = coordinator
+            .require_checkpoint(mount, through, current)
+            .and_then(|()| current.checkpointed(through));
+        match successor {
+            Ok(successor) => {
+                coordinator.publish_checkpoint(through, self.journal, &successor);
+                Ok(successor)
+            }
+            Err(error) => Err((error, self)),
+        }
+    }
 }
 
 #[cfg(test)]

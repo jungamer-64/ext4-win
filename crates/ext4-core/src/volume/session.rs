@@ -1,4 +1,4 @@
-//! Mounted metadata epochs, resource versions, and serialized publication.
+//! Mounted metadata epochs, resource versions, and publication.
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -7,6 +7,7 @@ use super::block_group::ClusterReferenceIndex;
 use super::node::{DirectoryNodeId, NodeId};
 use super::ordered_tail::OrderedTail;
 use super::pending_home::{PendingHomeOverlay, PendingHomes};
+use super::pending_release::PendingReleases;
 use crate::disk::block::{BlockAddress, BlockSize, ByteOffset, DeviceLength};
 use crate::disk::storage::{StorageReadOverlay, StorageTarget};
 use crate::disk_format::inode::InodeId;
@@ -19,7 +20,10 @@ use crate::protection::fscrypt::{FscryptKeyIdentifier, FscryptKeyPresence, Fscry
 use crate::{Error, Result};
 
 mod grant;
-pub use grant::MutationLease;
+mod journal;
+pub use grant::{DataWriteLease, MutationLease};
+use journal::JournalState;
+pub use journal::{JournalGoal, JournalWork};
 
 /// Process-local origin of one mount attempt, independent of UUIDs and allocation lifetimes.
 /// Copying this identity grants no access to mounted state and performs no allocation or counting.
@@ -355,7 +359,7 @@ impl ResourceVersionTable {
         Ok((slot, version))
     }
 
-    /// Consumes slot increments prepared under the serialized commit grant.
+    /// Consumes slot increments prepared in the same step.
     fn publish(&mut self, publication: ResourceVersionPublication) {
         for (slot, version) in publication.delta {
             if let Some(Some(entry)) = self.slots.get_mut(slot) {
@@ -588,8 +592,28 @@ pub struct CommittedEpoch {
     pub(super) homes: PendingHomes,
     /// Blocks whose image this epoch installed, for reuse layers that already hold the rest.
     pub(super) installed: Vec<BlockAddress>,
+    /// Free clusters that cannot be reused yet.
+    pub(super) releases: PendingReleases,
     /// Immutable virtual recovery bytes; absent for writable mounts.
     recovery: Option<ext4_shared::Shared<super::recovery::RecoveryOverlay>>,
+}
+
+/// Values in which a successor epoch can differ from its predecessor.
+pub(super) struct EpochSuccessor {
+    /// Identity that follows the predecessor.
+    pub(super) sequence: EpochSequence,
+    /// Counters, label and checksum policy.
+    pub(super) superblock: Superblock,
+    /// Mount-scoped keys.
+    pub(super) fscrypt_keys: FscryptKeySet,
+    /// Allocation ownership.
+    pub(super) clusters: Option<ext4_shared::Shared<ClusterReferenceIndex>>,
+    /// Images that home blocks do not hold yet.
+    pub(super) homes: PendingHomes,
+    /// Free clusters that cannot be reused yet.
+    pub(super) releases: PendingReleases,
+    /// Blocks whose image is new in this epoch.
+    pub(super) installed: Vec<BlockAddress>,
 }
 
 impl CommittedEpoch {
@@ -633,22 +657,24 @@ impl CommittedEpoch {
             clusters,
             homes: PendingHomes::settled(EpochSequence::INITIAL),
             installed: Vec::new(),
+            releases: PendingReleases::none(),
             recovery,
         }
     }
 
-    /// Builds a post-commit epoch from values allocated before the first lower write.
+    /// Combines successor values with the identity and authority of this mount.
     /// # Errors
-    /// Returns reference exhaustion before any effect or publication when retaining recovery data.
-    pub(super) fn prepared(
-        current: &Self,
-        sequence: EpochSequence,
-        superblock: Superblock,
-        fscrypt_keys: FscryptKeySet,
-        clusters: Option<ext4_shared::Shared<ClusterReferenceIndex>>,
-        homes: PendingHomes,
-        installed: Vec<BlockAddress>,
-    ) -> Result<Self> {
+    /// Returns reference exhaustion before any publication when retaining recovery data.
+    pub(super) fn prepared(current: &Self, successor: EpochSuccessor) -> Result<Self> {
+        let EpochSuccessor {
+            sequence,
+            superblock,
+            fscrypt_keys,
+            clusters,
+            homes,
+            releases,
+            installed,
+        } = successor;
         Ok(Self {
             mount: current.mount,
             access: current.access,
@@ -659,12 +685,68 @@ impl CommittedEpoch {
             clusters,
             homes,
             installed,
+            releases,
             recovery: current
                 .recovery
                 .as_ref()
                 .map(|overlay| overlay.try_acquire().map_err(crate::memory::shared_failure))
                 .transpose()?,
         })
+    }
+
+    /// Prepares a successor with the same contents and other keys.
+    /// # Errors
+    /// Returns allocation or reference exhaustion, or an exhausted epoch sequence.
+    pub(super) fn with_keys(&self, fscrypt_keys: FscryptKeySet) -> Result<Self> {
+        Self::prepared(
+            self,
+            EpochSuccessor {
+                sequence: self.sequence.next()?,
+                superblock: self.superblock,
+                fscrypt_keys,
+                clusters: self.shared_clusters()?,
+                homes: self.homes.with_installed(Vec::new())?,
+                releases: self.releases.try_acquire()?,
+                installed: Vec::new(),
+            },
+        )
+    }
+
+    /// Prepares a successor with the same contents after a checkpoint made the homes and the
+    /// freed clusters of earlier epochs current.
+    /// # Errors
+    /// Returns allocation or reference exhaustion, or an exhausted epoch sequence.
+    pub(super) fn checkpointed(&self, through: EpochSequence) -> Result<Self> {
+        let sequence = self.sequence.next()?;
+        Self::prepared(
+            self,
+            EpochSuccessor {
+                sequence,
+                superblock: self.superblock,
+                fscrypt_keys: self.fscrypt_keys.try_clone()?,
+                clusters: self.shared_clusters()?,
+                homes: self.homes.checkpointed(through, sequence)?,
+                releases: self.releases.checkpointed(through)?,
+                installed: Vec::new(),
+            },
+        )
+    }
+
+    /// Shares the allocation ownership of this epoch.
+    /// # Errors
+    /// Returns reference exhaustion.
+    fn shared_clusters(&self) -> Result<Option<ext4_shared::Shared<ClusterReferenceIndex>>> {
+        self.clusters
+            .as_ref()
+            .map(|clusters| clusters.try_acquire().map_err(memory::shared_failure))
+            .transpose()
+    }
+
+    /// Whether some free clusters become reusable only after a checkpoint. An allocation that
+    /// runs out of space can then succeed on a later attempt.
+    #[must_use]
+    pub const fn has_pending_releases(&self) -> bool {
+        !self.releases.is_empty()
     }
 
     /// Publication identity used to match a view with its coordinator.
@@ -921,7 +1003,7 @@ impl ResourceVersionTable {
 
 /// Mutable journal cursor, resource versions, and allocation reservations.
 ///
-/// The scheduler selects candidates; this coordinator acquires and consumes journal authority.
+/// The scheduler selects candidates; this coordinator validates and publishes them.
 /// Each grant belongs to this mount session and is consumed even when a transition rejects it.
 #[derive(Debug)]
 pub struct MutationCoordinatorState {
@@ -929,30 +1011,35 @@ pub struct MutationCoordinatorState {
     pub(super) trims: super::trim::TrimReservations,
     /// Fixed media authority; key-publication grants do not widen it.
     access: super::MediaAccess,
-    /// Current journal phase.
-    journal: PublicationState,
+    /// Current published epoch.
+    epoch: PublishedEpochId,
+    /// Log owner and the progress of accepted epochs.
+    journal: JournalState,
+    /// Mutations whose data writes may be in flight.
+    writers: usize,
+    /// Last data block of the newest accepted write. Its owner can extend it without a read
+    /// until another write or a checkpoint could give the block different contents.
+    ordered_tail: Option<OrderedTail>,
     /// Monotonic FIFO ticket assigned to the next mutation admission.
     next_ticket: u64,
-    /// Next non-reusable commit acquisition identity.
-    next_claim: grant::CommitGeneration,
-    /// Indexed committed resource versions, expanded before commit I/O.
+    /// Indexed committed resource versions, expanded before publication.
     resource_versions: ResourceVersionTable,
 }
 
 impl MutationCoordinatorState {
     /// Irreversibly revokes this session after loss of media ownership. A fresh mount must observe
-    /// ownership and recover storage; issued intent, commit, visibility and checkpoint grants do not
+    /// ownership and recover storage; issued grants and unfinished journal steps do not
     /// reconstruct the retired journal cursor or authorize another publication.
     pub fn revoke_media_ownership(&mut self) {
-        let epoch = self.journal.epoch();
-        self.journal = PublicationState::Fenced { epoch };
+        self.journal.fence();
+        self.ordered_tail = None;
     }
 
     /// Requires the mounted session's independently revocable media ownership.
     /// # Errors
     /// Returns ownership loss after the one-way fence transition.
     pub(super) const fn require_session_authority(&self) -> Result<()> {
-        if matches!(self.journal, PublicationState::Fenced { .. }) {
+        if self.journal.is_fenced() {
             return Err(Error::MmpOwnershipLost);
         }
         Ok(())
@@ -965,7 +1052,7 @@ impl MutationCoordinatorState {
 
     /// Published identity paired with the committed resource-version authority.
     pub(super) const fn published_epoch(&self) -> PublishedEpochId {
-        self.journal.epoch()
+        self.epoch
     }
 
     /// Identity of this session, including after its authority has been fenced.
@@ -974,19 +1061,33 @@ impl MutationCoordinatorState {
     }
 
     /// Pairs publication authority with the admitted media journal, when one exists.
-    pub(super) fn new(journal: Option<Journal<Checkpointed>>, current: &CommittedEpoch) -> Self {
-        Self {
+    /// # Errors
+    /// Returns a journal whose geometry cannot hold any transaction.
+    pub(super) fn new(
+        journal: Option<Journal<Checkpointed>>,
+        current: &CommittedEpoch,
+    ) -> Result<Self> {
+        Ok(Self {
             trims: super::trim::TrimReservations::new(),
             access: current.access,
-            journal: PublicationState::Ready {
-                admission: CommitAdmission::Available,
-                journal,
-                epoch: current.publication_id(),
-            },
+            epoch: current.publication_id(),
+            journal: JournalState::new(journal, current.sequence)?,
+            writers: 0,
+            ordered_tail: None,
             next_ticket: 0,
-            next_claim: Default::default(),
             resource_versions: ResourceVersionTable::empty(),
+        })
+    }
+
+    /// Requires the exact epoch that a publication would succeed.
+    /// # Errors
+    /// Rejects lost media ownership and a foreign or superseded epoch.
+    pub(super) fn require_current(&self, current: &CommittedEpoch) -> Result<()> {
+        self.require_session_authority()?;
+        if self.epoch != current.publication_id() {
+            return Err(Error::StaleReadContext);
         }
+        Ok(())
     }
 
     /// Admits a read pass against the coordinator's currently published epoch.
@@ -1029,7 +1130,7 @@ impl MutationCoordinatorState {
     /// Admits staging against this session's current writable epoch.
     /// # Errors
     /// Returns write protection, revoked ownership, a foreign/superseded metadata snapshot, or
-    /// reference exhaustion while retaining active discard exclusions.
+    /// reference exhaustion while retaining discard and release exclusions.
     pub fn mutation_context<'state>(
         &self,
         cache: crate::MetadataCacheAccess<'state>,
@@ -1043,7 +1144,7 @@ impl MutationCoordinatorState {
         Ok(MutationResolveContext {
             cache,
             versions: &self.resource_versions,
-            exclusions: self.trims.observe()?,
+            exclusions: super::trim::AllocationExclusions::observe(&self.trims, &epoch.releases)?,
         })
     }
 
@@ -1077,6 +1178,92 @@ impl MutationCoordinatorState {
             return Err(Error::ClusterReferenceConflict);
         }
         Ok(())
+    }
+
+    /// Transaction limits of this session's log.
+    /// # Errors
+    /// Returns write protection for a session without a journal.
+    pub(super) fn journal_capacity(&self) -> Result<crate::disk_format::journal::JournalCapacity> {
+        self.journal.capacity()
+    }
+
+    /// Last epoch that belongs to a sealed transaction.
+    pub(super) const fn sealed_epoch(&self) -> EpochSequence {
+        self.journal.sealed()
+    }
+
+    /// Counts a mutation whose data writes are about to start, and lets its first write continue
+    /// the block that the preceding write left incomplete.
+    /// # Errors
+    /// Returns an exhausted writer count or an inconsistent write list.
+    pub(super) fn admit_writes(
+        &mut self,
+        requests: &mut Vec<crate::StorageRequest>,
+    ) -> Result<DataWriteLease> {
+        let writers = self
+            .writers
+            .checked_add(1)
+            .ok_or(Error::ArithmeticOverflow)?;
+        if !requests.is_empty()
+            && let Some(tail) = self.ordered_tail.take()
+        {
+            tail.join_next_run(requests)?;
+        }
+        self.writers = writers;
+        Ok(DataWriteLease {
+            mount: self.mount(),
+        })
+    }
+
+    /// Ends the data writes of a mutation that is not going to be accepted. Every request that
+    /// was submitted must have completed.
+    /// # Errors
+    /// Rejects a lease of another mount.
+    pub fn abandon_writes(&mut self, lease: DataWriteLease) -> Result<()> {
+        if lease.mount != self.mount() {
+            return Err(Error::ClusterReferenceConflict);
+        }
+        self.writers = self
+            .writers
+            .checked_sub(1)
+            .ok_or(Error::ClusterReferenceConflict)?;
+        Ok(())
+    }
+
+    /// Size of the running transaction with the supplied blocks, or `None` if it has no room.
+    /// # Errors
+    /// Rejects lost ownership, a superseded epoch and a mutation that no transaction can hold.
+    pub(super) fn join_running(
+        &self,
+        current: &CommittedEpoch,
+        blocks: impl ExactSizeIterator<Item = BlockAddress>,
+    ) -> Result<Option<usize>> {
+        self.require_current(current)?;
+        self.journal.joined_size(current, blocks)
+    }
+
+    /// Makes a prepared successor current. The caller prepared every part in the same step.
+    pub(super) fn publish_accepted(
+        &mut self,
+        successor: &CommittedEpoch,
+        versions: ResourceVersionPublication,
+        running: usize,
+        ordered_tail: Option<OrderedTail>,
+    ) {
+        self.epoch = successor.publication_id();
+        self.journal.accept(successor.sequence, running);
+        self.ordered_tail = ordered_tail;
+        self.resource_versions.publish(versions);
+    }
+
+    /// Makes a successor current that differs only in its mount-local keys.
+    pub(super) fn publish_keys(
+        &mut self,
+        successor: &CommittedEpoch,
+        versions: ResourceVersionPublication,
+    ) {
+        self.epoch = successor.publication_id();
+        self.resource_versions.publish(versions);
     }
 
     /// Current committed version of one resource.
@@ -1120,22 +1307,6 @@ impl MutationCoordinatorState {
             epoch: self.published_epoch().sequence.next()?,
         })
     }
-
-    /// Snapshots the idle journal for an operation whose host has drained the session.
-    /// # Errors
-    /// Returns revoked ownership, a busy or absent journal, or snapshot allocation failure.
-    pub(super) fn drained_journal(&self) -> Result<Journal<Checkpointed>> {
-        self.require_session_authority()?;
-        let PublicationState::Ready {
-            journal: Some(journal),
-            admission: CommitAdmission::Available,
-            ..
-        } = &self.journal
-        else {
-            return Err(Error::ClusterReferenceConflict);
-        };
-        journal.try_clone()
-    }
 }
 
 #[cfg(test)]
@@ -1146,10 +1317,9 @@ impl MutationCoordinatorState {
 mod tests {
 
     use super::{
-        CommitAdmission, EpochSequence, FilesystemUuid, InodeId, MountIdentity,
-        MutationCoordinatorState, MutationResource, ObservedResourceVersionSet, PublicationState,
-        PublishedEpochId, ReadObservations, ResourceVersion, ResourceVersionPublication,
-        ResourceVersionTable,
+        EpochSequence, FilesystemUuid, InodeId, JournalState, MountIdentity,
+        MutationCoordinatorState, MutationResource, ObservedResourceVersionSet, PublishedEpochId,
+        ReadObservations, ResourceVersion, ResourceVersionPublication, ResourceVersionTable,
     };
     use crate::{Error, Result};
 
@@ -1229,17 +1399,15 @@ mod tests {
         Ok(MutationCoordinatorState {
             trims: super::super::trim::TrimReservations::new(),
             access: super::super::MediaAccess::ReadWrite,
-            journal: PublicationState::Ready {
-                journal: None,
-                admission: CommitAdmission::Available,
-                epoch: PublishedEpochId {
-                    mount: MountIdentity::new()?,
-                    sequence: EpochSequence::INITIAL,
-                    filesystem: FilesystemUuid::from_bytes([0x37; 16]),
-                },
+            epoch: PublishedEpochId {
+                mount: MountIdentity::new()?,
+                sequence: EpochSequence::INITIAL,
+                filesystem: FilesystemUuid::from_bytes([0x37; 16]),
             },
+            journal: JournalState::new(None, EpochSequence::INITIAL)?,
+            writers: 0,
+            ordered_tail: None,
             next_ticket: 0,
-            next_claim: Default::default(),
             resource_versions,
         })
     }

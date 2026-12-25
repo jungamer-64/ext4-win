@@ -100,12 +100,9 @@ fn descriptor_capacity_drives_multi_descriptor_credits() {
             assert_eq!(payloads.next(), None);
         }
         assert_eq!(original.next(), None);
-        let plan = journal.data.prepare_full_commit(
-            journal.data.geometry.block_size,
-            metadata,
-            JournalTailPublication::AdvanceCheckpoint,
-            JournalOverlayPolicy::CheckpointOnly,
-        )?;
+        let plan = journal
+            .data
+            .prepare_checkpointed_commit(metadata, ReplayTail::Advance)?;
         let [
             _,
             StorageRequest::Write {
@@ -233,6 +230,9 @@ fn commit_rejects_invalid_home_block_sets_before_serialization() {
 fn internal_journal(head: u32, blocks: u16) -> Result<Journal<LoadedJournal>> {
     let block_size = BlockSize::from_superblock_log(0)?;
     let length = u32::from(blocks);
+    let block_count = u64::from(blocks)
+        .checked_add(4096)
+        .ok_or(Error::ArithmeticOverflow)?;
     let superblock = test_superblock(block_size, 0, length, 1, 7, 0, head)?;
     let profile = JournalProfile::from_superblock(&superblock)?;
     let geometry = JournalGeometry::from_superblock(&superblock, block_size, length, 1)?;
@@ -242,7 +242,7 @@ fn internal_journal(head: u32, blocks: u16) -> Result<Journal<LoadedJournal>> {
             location: JournalLocation::Internal(InternalJournalLayout::new(
                 &[test_extent(0, blocks, 40)?],
                 length,
-                4096,
+                block_count,
             )?),
             cursor: JournalCursor::from_superblock(&superblock, ring)?,
             superblock,
@@ -251,7 +251,7 @@ fn internal_journal(head: u32, blocks: u16) -> Result<Journal<LoadedJournal>> {
             home_space: super::FilesystemHomeSpace {
                 uuid: crate::FilesystemUuid::from_bytes(TEST_UUID),
                 block_size,
-                block_count: 4096,
+                block_count,
                 mmp: None,
             },
         },
@@ -264,20 +264,17 @@ fn append_protects_replay_across_wrap_and_checkpoints_only_latest_images() {
     let outcome = (|| -> Result<()> {
         let journal = internal_journal(14, 16)?;
         let image = |block, byte| JournalBlock::new(BlockAddress::new(block), vec![byte; 1024]);
-        let prepared = journal.data.prepare_full_commit(
-            journal.data.geometry.block_size,
-            vec![image(5, 1), image(6, 2)],
-            JournalTailPublication::AdvanceCheckpoint,
-            JournalOverlayPolicy::Publish,
-        )?;
-        let (_, _, _, overlay, checkpoint) = prepared.into_parts();
-        let (_, retirement) = checkpoint.into_parts();
-        let window =
-            AppendWindow::prepare(&retirement, overlay.len())?.ok_or(Error::JournalCorrupt)?;
+        let logged = journal
+            .data
+            .prepare_logged_commit(&[image(5, 1), image(6, 2)], ReplayTail::Advance)?
+            .logged
+            .into_logged();
         let full = (1..=9).map(|block| image(block, 3)).collect::<Vec<_>>();
-        assert!(!window.fits(&overlay, &full));
-        let appended = window.extend(&overlay, vec![image(5, 3)])?;
-        let (payloads, _, _, overlay, checkpoint) = appended.into_parts();
+        assert!(logged.extend(&full)?.is_none());
+        let appended = logged
+            .extend(&[image(5, 3)])?
+            .ok_or(Error::JournalCorrupt)?;
+        let payloads = appended.precommit;
         // Only a descriptor and one payload enter the ring. The original
         // replay origin remains the only path to the block at offset 6144.
         assert_eq!(
@@ -287,12 +284,15 @@ fn append_protects_replay_across_wrap_and_checkpoints_only_latest_images() {
                 .sum::<usize>(),
             2048
         );
-        let (homes, retirement) = checkpoint.into_parts();
+        let (homes, retirement) = appended
+            .logged
+            .into_logged()
+            .prepare_checkpoint([image(5, 3), image(6, 2)].iter())?
+            .into_parts();
         let JournalRetirement::Retain(next) = retirement else {
             return Err(Error::JournalCorrupt);
         };
         assert_eq!(next.0.superblock.start(), 14);
-        assert_eq!(overlay.len(), 2);
         let [StorageRequest::Write { offset, buffer, .. }] = homes.as_slice() else {
             return Err(Error::DeviceIo);
         };
@@ -304,37 +304,28 @@ fn append_protects_replay_across_wrap_and_checkpoints_only_latest_images() {
     assert_eq!(outcome, Ok(()));
 }
 
+/// The first ring ends the replay interval before the byte limit does; the second does not.
 #[test]
-fn repeated_home_updates_consume_the_full_replay_interval_across_wrap() {
+fn repeated_home_updates_fill_the_replay_interval_across_wrap() {
     let outcome = (|| -> Result<()> {
-        let journal = internal_journal(2046, 2048)?;
-        let image = |block, byte| JournalBlock::new(BlockAddress::new(block), vec![byte; 1024]);
-        let mut prepared = journal.data.prepare_full_commit(
-            journal.data.geometry.block_size,
-            vec![image(5, 1), image(6, 2)],
-            JournalTailPublication::AdvanceCheckpoint,
-            JournalOverlayPolicy::Publish,
-        )?;
-        // Four blocks for the first transaction, then 340 three-block transactions.
-        // Only two destinations need home images throughout the entire 1 MiB log.
-        for index in 0..340 {
-            let (_, _, _, overlay, checkpoint) = prepared.into_parts();
-            let (_, retirement) = checkpoint.into_parts();
-            let window =
-                AppendWindow::prepare(&retirement, overlay.len())?.ok_or(Error::JournalCorrupt)?;
-            if index == 339 {
-                assert!(!window.fits(&overlay, &[image(5, 3), image(6, 4)]));
+        for (ring, transactions) in [(2048_u16, 680), (20_000, 5460)] {
+            let journal = internal_journal(u32::from(ring).saturating_sub(2), ring)?;
+            let image = |block, byte| JournalBlock::new(BlockAddress::new(block), vec![byte; 1024]);
+            let mut logged = journal
+                .data
+                .prepare_logged_commit(&[image(5, 1), image(6, 2)], ReplayTail::Advance)?
+                .logged
+                .into_logged();
+            // Four blocks for the first transaction, then three for each of the others.
+            for _ in 0..transactions {
+                logged = logged
+                    .extend(&[image(5, 3)])?
+                    .ok_or(Error::JournalCorrupt)?
+                    .logged
+                    .into_logged();
             }
-            prepared = window.extend(&overlay, vec![image(5, if index == 339 { 7 } else { 3 })])?;
+            assert!(logged.extend(&[image(5, 3)])?.is_none());
         }
-        let (_, _, _, overlay, checkpoint) = prepared.into_parts();
-        let (homes, retirement) = checkpoint.into_parts();
-        assert!(AppendWindow::prepare(&retirement, overlay.len())?.is_none());
-        let [StorageRequest::Write { buffer, .. }] = homes.as_slice() else {
-            return Err(Error::DeviceIo);
-        };
-        assert_eq!(buffer.get(..1024), Some([7; 1024].as_slice()));
-        assert_eq!(buffer.get(1024..), Some([2; 1024].as_slice()));
         Ok(())
     })();
     assert_eq!(outcome, Ok(()));

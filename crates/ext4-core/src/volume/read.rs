@@ -2456,7 +2456,7 @@ mod tests {
         output: &mut [u8],
         blocks: &[(u64, bool)],
     ) -> Result<crate::ClusterCount> {
-        let coordinator = MutationCoordinatorState::new(None, epoch);
+        let coordinator = MutationCoordinatorState::new(None, epoch)?;
         let mut observed = ReadObservations::new();
         for &(block, corrupt) in blocks {
             output.fill(0xa5);
@@ -2543,7 +2543,7 @@ mod tests {
         *tail &= 0x7f;
         assert_eq!(count.as_u64(), 16383);
         assert_eq!(output, expected);
-        let coordinator = MutationCoordinatorState::new(None, &epoch);
+        let coordinator = MutationCoordinatorState::new(None, &epoch)?;
         let mut observed = ReadObservations::new();
         let mut short = [0xa5; 19];
         let count = read_observing_cluster_bitmap(
@@ -2662,7 +2662,7 @@ mod tests {
         const BITMAP: u64 = 68 * 1024;
         let (mut image, length, epoch) = two_group_image(false)?;
         assert_eq!(epoch.superblock.inodes_per_group().as_u32(), 2048);
-        let coordinator = MutationCoordinatorState::new(None, &epoch);
+        let coordinator = MutationCoordinatorState::new(None, &epoch)?;
         // Group 0 has allocated and free entries. Group 1 has INODE_UNINIT, so even its
         // last in-range inode needs only the descriptor. A bad initialized bitmap must
         // fail before reading any record, even when a different bit is damaged.

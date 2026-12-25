@@ -122,11 +122,7 @@ fn semantic_recovery_obligation_survives_the_consuming_read_handoff() {
                     size,
                     vec![JournalBlock::new(BlockAddress::new(10), vec![0x44; 4096])],
                 )?;
-                assert!(full.overlay.is_empty());
-                let JournalRetirement::Clear { successor, .. } = full.checkpoint.retirement else {
-                    return Err(Error::JournalCorrupt);
-                };
-                assert_eq!(successor.0.cursor.sequence, JournalSequence::new(9));
+                assert_eq!(full.successor.0.cursor.sequence, JournalSequence::new(9));
             }
         }
         Ok(())
@@ -154,11 +150,17 @@ fn checkpoint_batches_adjacent_unescaped_homes_without_touching_gaps() {
             JournalBlock::new(BlockAddress::new(13), vec![0x33; 4096]),
             JournalBlock::new(BlockAddress::new(10), vec![0x11; 4096]),
         ];
-        let published = journal.prepare_commit(size, source.clone())?;
-        assert_eq!(published.overlay, source);
-        for plan in [
-            published,
-            journal.prepare_checkpoint_commit(size, source.clone())?,
+        let (logged_homes, _) = journal
+            .prepare_commit(&source)?
+            .logged
+            .into_logged()
+            .prepare_checkpoint(source.iter())?
+            .into_parts();
+        for homes in [
+            logged_homes,
+            journal
+                .prepare_checkpoint_commit(size, source.clone())?
+                .home_writes,
         ] {
             let [
                 StorageRequest::Write {
@@ -171,7 +173,7 @@ fn checkpoint_batches_adjacent_unescaped_homes_without_touching_gaps() {
                     offset: last,
                     buffer: tail,
                 },
-            ] = plan.checkpoint.home_writes.as_slice()
+            ] = homes.as_slice()
             else {
                 return Err(Error::DeviceIo);
             };
@@ -219,8 +221,7 @@ fn checkpoint_only_plans_move_unescaped_images_and_preserve_requests() {
             JournalBlock::new(BlockAddress::new(10), magic),
             JournalBlock::new(BlockAddress::new(14), vec![0x55; 4096]),
         ];
-        let published = journal.prepare_commit(size, source.clone())?;
-        assert_eq!(published.overlay, source);
+        let published = journal.prepare_commit(&source)?;
         let [
             _,
             StorageRequest::Write {
@@ -236,34 +237,27 @@ fn checkpoint_only_plans_move_unescaped_images_and_preserve_requests() {
         assert_eq!(buffer.len(), 3 * 4096);
         assert_eq!(be_u32(buffer, disk_offset(4096))?, 0);
         assert_eq!(buffer.get(8192..), Some(&[0x55; 4096][..]));
-        for tail in [
-            JournalTailPublication::AdvanceCheckpoint,
-            JournalTailPublication::RelocateRecoveryTail,
-        ] {
+        let published_commit = (published.commit_write.target, published.commit_write.offset);
+        let published_record = published.commit_write.bytes;
+        let (reference_homes, reference_retirement) = published
+            .logged
+            .into_logged()
+            .prepare_checkpoint(source.iter())?
+            .into_parts();
+        for tail in [ReplayTail::Advance, ReplayTail::Relocate] {
             let images = source.clone();
             let [magic, plain] = images.as_slice() else {
                 return Err(Error::DeviceIo);
             };
             let originals = [magic.bytes().as_ptr(), plain.bytes().as_ptr()];
-            let plan = match tail {
-                JournalTailPublication::AdvanceCheckpoint => {
-                    journal.prepare_checkpoint_commit(size, images)?
-                }
-                JournalTailPublication::RelocateRecoveryTail => journal.data.prepare_full_commit(
-                    size,
-                    images,
-                    tail,
-                    JournalOverlayPolicy::CheckpointOnly,
-                )?,
-            };
-            assert!(plan.overlay.is_empty());
-            assert_eq!(plan.journal_target, published.journal_target);
+            let plan = journal.data.prepare_checkpointed_commit(images, tail)?;
+            assert_eq!(plan.commit_write.target, published.journal_target);
             let (dirty, mut rest) = plan.precommit.split_first().ok_or(Error::DeviceIo)?;
-            if tail == JournalTailPublication::RelocateRecoveryTail {
+            if tail == ReplayTail::Relocate {
                 let [StorageRequest::Flush { target }, after_barrier @ ..] = rest else {
                     return Err(Error::DeviceIo);
                 };
-                assert_eq!(*target, plan.journal_target);
+                assert_eq!(*target, published.journal_target);
                 rest = after_barrier;
             }
             assert!(
@@ -273,18 +267,16 @@ fn checkpoint_only_plans_move_unescaped_images_and_preserve_requests() {
                     .eq(published.precommit.iter().map(wire))
             );
             let write = |planned: &PlannedStorageWrite| (planned.target, planned.offset);
-            assert_eq!(write(&plan.commit_write), write(&published.commit_write));
-            assert_eq!(plan.commit_write.bytes, published.commit_write.bytes);
-            let home = &plan.checkpoint;
-            let reference = &published.checkpoint;
+            assert_eq!(write(&plan.commit_write), published_commit);
+            assert_eq!(plan.commit_write.bytes, published_record);
             assert!(
-                home.home_writes
+                plan.home_writes
                     .iter()
                     .map(wire)
-                    .eq(reference.home_writes.iter().map(wire))
+                    .eq(reference_homes.iter().map(wire))
             );
-            assert_eq!(home.home_writes.len(), source.len());
-            for ((request, image), original) in home.home_writes.iter().zip(&source).zip(originals)
+            assert_eq!(plan.home_writes.len(), source.len());
+            for ((request, image), original) in plan.home_writes.iter().zip(&source).zip(originals)
             {
                 let StorageRequest::Write {
                     target,
@@ -300,22 +292,15 @@ fn checkpoint_only_plans_move_unescaped_images_and_preserve_requests() {
                 assert_eq!(buffer.as_ptr(), original);
             }
             let JournalRetirement::Clear {
-                write: clean,
-                successor,
-            } = &home.retirement
-            else {
-                return Err(Error::JournalCorrupt);
-            };
-            let JournalRetirement::Clear {
                 write: expected,
                 successor: expected_journal,
-            } = &reference.retirement
+            } = &reference_retirement
             else {
                 return Err(Error::JournalCorrupt);
             };
-            assert_eq!(write(clean), write(expected));
-            assert_eq!(clean.bytes, expected.bytes);
-            assert_eq!(successor.0, expected_journal.0);
+            assert_eq!(write(&plan.clean_write), write(expected));
+            assert_eq!(plan.clean_write.bytes, expected.bytes);
+            assert_eq!(plan.successor.0, expected_journal.0);
         }
         Ok(())
     })();
@@ -336,12 +321,9 @@ fn committed_full_transaction_invalidates_the_earlier_delta_tid() {
             2,
             1000,
         )?;
-        let size = journal.data.geometry.block_size;
         let old_delta = inode_delta_block();
-        let full = journal.prepare_commit(
-            size,
-            vec![JournalBlock::new(BlockAddress::new(10), vec![0x44; 4096])],
-        )?;
+        let full = journal
+            .prepare_commit(&[JournalBlock::new(BlockAddress::new(10), vec![0x44; 4096])])?;
         let mut operation = JournalRecoveryOperation::new(
             test_external_journal::<LoadedJournal>(
                 2,
@@ -498,12 +480,13 @@ fn internal_checkpoint_protects_the_reachable_ring_until_tail_publication() {
                 );
                 let size = journal.data.geometry.block_size;
                 let image = || JournalBlock::new(BlockAddress::new(10), vec![0x37; 4096]);
-                let prior = journal.prepare_commit(size, vec![image()])?;
-                let JournalRetirement::Retain(successor) = prior.checkpoint.retirement else {
+                let prior = journal.prepare_commit(&[image()])?.logged.into_logged();
+                let (_, retirement) = prior.prepare_checkpoint([image()].iter())?.into_parts();
+                let JournalRetirement::Retain(successor) = retirement else {
                     return Err(Error::JournalCorrupt);
                 };
                 let next = successor.into_checkpointed();
-                let fits = next.prepare_commit(size, vec![image()])?;
+                let fits = next.prepare_commit(&[image()])?;
                 assert!(fits.precommit.iter().all(|request| matches!(
                     request,
                     StorageRequest::Write {
@@ -515,13 +498,10 @@ fn internal_checkpoint_protects_the_reachable_ring_until_tail_publication() {
                     fits.commit_write.offset,
                     journal.data.offset_of(start, size)?
                 );
-                let larger = next.prepare_commit(
-                    size,
-                    vec![
-                        image(),
-                        JournalBlock::new(BlockAddress::new(11), vec![0xb1; 4096]),
-                    ],
-                )?;
+                let larger = next.prepare_commit(&[
+                    image(),
+                    JournalBlock::new(BlockAddress::new(11), vec![0xb1; 4096]),
+                ])?;
                 let [
                     StorageRequest::Write { offset, .. },
                     StorageRequest::Flush {
@@ -535,10 +515,7 @@ fn internal_checkpoint_protects_the_reachable_ring_until_tail_publication() {
                 };
                 assert_eq!(*offset, size.offset_of(BlockAddress::new(20))?);
                 let close = next.prepare_checkpoint_commit(size, vec![image()])?;
-                assert!(matches!(
-                    close.checkpoint.retirement,
-                    JournalRetirement::Clear { .. }
-                ));
+                assert_eq!(close.successor.0.superblock.start(), 0);
             }
             Ok(())
         })();

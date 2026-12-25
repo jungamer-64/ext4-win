@@ -1,16 +1,12 @@
-//! Mount-local key publication, serialized with filesystem commits but issuing no storage I/O.
+//! Mount-local key publication. It issues no storage I/O and joins no journal transaction.
 
 use crate::error::{Error, Result};
-use crate::memory;
 use crate::protection::fscrypt::{FscryptKeyIdentifier, FscryptKeySet, FscryptMasterKey};
 use crate::volume::session::{
-    CommitAcquisition, CommittedEpoch, MutationCoordinatorState, MutationResource,
-    ObservedResourceVersionSet, ResourceVersionPublication,
+    CommittedEpoch, MutationCoordinatorState, MutationResource, ObservedResourceVersionSet,
 };
-use alloc::vec::Vec;
 
-use super::session::PublishedEpochId;
-use super::{CommitLease, MutationLease, VisibilityLease};
+use super::MutationLease;
 
 /// Replacement key snapshot resolved against one committed key-set version.
 ///
@@ -100,6 +96,25 @@ impl ResolvedKeyChange {
 /// Key successor protected by its exclusive key-set resource intent.
 #[derive(Debug)]
 pub struct ReservedKeyChange {
-    /// Version-revalidated successor owned until commit preparation or abandonment.
+    /// Version-revalidated successor owned until publication or abandonment.
     resolved: ResolvedKeyChange,
+}
+
+impl ReservedKeyChange {
+    /// Publishes the keys and their dependency version in one step. Accepted changes that still
+    /// await the journal stay where they are.
+    /// # Errors
+    /// Rejects lost session authority, a superseded epoch or a changed key set. Version and
+    /// epoch preparation can also fail. No failure changes the visible keys.
+    pub fn publish(
+        self,
+        coordinator: &mut MutationCoordinatorState,
+        current: &CommittedEpoch,
+    ) -> Result<CommittedEpoch> {
+        coordinator.require_current(current)?;
+        let versions = coordinator.prepare_version_publication(&self.resolved.observed)?;
+        let successor = current.with_keys(self.resolved.keys)?;
+        coordinator.publish_keys(&successor, versions);
+        Ok(successor)
+    }
 }

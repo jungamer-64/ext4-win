@@ -444,9 +444,11 @@ impl JournalCapacity {
         })
     }
 
-    /// Whether one transaction can log this many images.
-    pub(crate) fn admits(self, payloads: usize) -> bool {
-        self.credits(payloads).is_ok()
+    /// Checks that one transaction can log this many images.
+    /// # Errors
+    /// Rejects an empty transaction and one that exceeds the ring.
+    pub(crate) fn require_transaction(self, payloads: usize) -> Result<()> {
+        self.credits(payloads).map(|_| ())
     }
 
     /// Images that one transaction may gather from several mutations. A quarter of the ring
@@ -495,7 +497,9 @@ impl Journal<Logged> {
         // keeps the replay interval at one full transaction.
         if data.location.storage_target() != StorageTarget::Filesystem
             || data.geometry.fast_commits()?.is_some()
-            || data.journal_credits(images.len(), data.geometry.block_size)?.total
+            || data
+                .journal_credits(images.len(), data.geometry.block_size)?
+                .total
                 > self.remaining_blocks()?
         {
             return Ok(None);
@@ -556,12 +560,7 @@ impl Journal<Logged> {
 fn home_requests(block_size: BlockSize, mut homes: Vec<RangeWrite>) -> Result<Vec<StorageRequest>> {
     crate::order::heap_sort_by(&mut homes, |left, right| left.offset.cmp(&right.offset))?;
     let mut requests = Vec::new();
-    append_write_runs(
-        &mut requests,
-        StorageTarget::Filesystem,
-        block_size,
-        homes,
-    )?;
+    append_write_runs(&mut requests, StorageTarget::Filesystem, block_size, homes)?;
     Ok(requests)
 }
 

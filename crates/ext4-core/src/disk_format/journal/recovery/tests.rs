@@ -503,11 +503,8 @@ fn terminal_recovery_releases_scan_storage_before_durability_requests() -> Resul
             3,
             100,
         )?;
-        let block_size = journal.data.geometry.block_size;
-        let full = journal.prepare_commit(
-            block_size,
-            vec![JournalBlock::new(BlockAddress::new(10), vec![0x44; 4096])],
-        )?;
+        let full = journal
+            .prepare_commit(&[JournalBlock::new(BlockAddress::new(10), vec![0x44; 4096])])?;
         let loaded = test_external_journal::<LoadedJournal>(
             2,
             JBD2_FEATURE_INCOMPAT_CSUM_V3,

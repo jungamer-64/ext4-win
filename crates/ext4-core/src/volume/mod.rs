@@ -12,7 +12,7 @@ pub use directory_read::{DirectoryReadOperation, DirectoryReadTransition, Direct
 mod event;
 mod inode_record;
 mod keys;
-pub use keys::{PreparedKeyChange, ReservedKeyChange, ResolvedKeyChange};
+pub use keys::{ReservedKeyChange, ResolvedKeyChange};
 mod fast_commit;
 mod htree;
 mod media_verification;
@@ -34,6 +34,7 @@ mod operation;
 mod ordered_tail;
 mod orphan;
 mod pending_home;
+mod pending_release;
 mod quota;
 mod read;
 mod recovery;
@@ -69,19 +70,19 @@ pub use operation::{
     ReadTransition,
 };
 pub use session::{
-    CheckpointLease, CommitAcquisition, CommitLease, CommittedEpoch, CommittedOpenContext,
-    CommittedReadContext, EpochSequence, MountedProfile, MutationCoordinatorState, MutationLease,
+    CommittedEpoch, CommittedOpenContext, CommittedReadContext, DataWriteLease, EpochSequence,
+    JournalGoal, JournalWork, MountedProfile, MutationCoordinatorState, MutationLease,
     MutationResolveContext, MutationResource, ObservedResourceVersionSet, ResourceVersion,
-    VisibilityLease, VolumeGeometry, VolumeIdentity,
+    VolumeGeometry, VolumeIdentity,
 };
 pub use transaction::{
-    CheckpointOperation, CheckpointPublication, CleanJournalDurability, CleanJournalRecordPhase,
-    CommitDurability, CommitReadyMutation, CommitRecordPhase, DurableMutation,
-    DurableRetainedMutation, HomeBlockCompletion, HomeBlockDurability, JournalPayloadDurability,
+    Acceptance, AcceptedMutation, CheckpointPublication, CleanJournalDurability,
+    CleanJournalRecordPhase, CommitDurability, CommitRecordPhase, CommittedTransaction,
+    HomeBlockCompletion, HomeBlockDurability, JournalPayloadDurability,
     MutationCompletionDurability, MutationResolution, MutationResolvePass, NamespaceDestination,
-    PendingCleanJournalDurability, PendingCommitDurability, PendingWrites, PublishedMutation,
-    ReservedMutation, ResolvedMutation, RetainedLinkIdentity, RetainedNode, RetainedNodeReclaim,
-    RetainedTimeUpdate, RetainedWriteAttribute, RetainedWriteTimes, StorageRequestSequence,
-    StorageRequestSequenceStep, TransactionDirectory, TransactionFile, TransactionHardLinkSource,
-    TransactionNode, TransactionSymlink, ZeroRangeAllocation,
+    PendingCleanJournalDurability, PendingCommitDurability, PendingWrites, ReservedMutation,
+    ResolvedMutation, RetainedLinkIdentity, RetainedNode, RetainedNodeReclaim, RetainedTimeUpdate,
+    RetainedWriteAttribute, RetainedWriteTimes, StorageRequestSequence, StorageRequestSequenceStep,
+    TransactionDirectory, TransactionFile, TransactionHardLinkSource, TransactionNode,
+    TransactionSymlink, WriteAdmission, WrittenMutation, ZeroRangeAllocation,
 };

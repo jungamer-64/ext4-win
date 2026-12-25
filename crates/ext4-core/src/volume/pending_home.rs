@@ -36,10 +36,15 @@ impl PendingImage {
         })
     }
 
-    /// Shares the same bytes and provenance with another epoch.
+    /// First epoch whose readers see these bytes.
+    pub(super) const fn since(&self) -> EpochSequence {
+        self.since
+    }
+
+    /// Shares the same bytes and provenance with another epoch or journal step.
     /// # Errors
     /// Returns reference-count exhaustion.
-    fn acquire(&self) -> Result<Self> {
+    pub(super) fn acquire(&self) -> Result<Self> {
         Ok(Self {
             block: self.block,
             bytes: self.bytes.try_acquire().map_err(memory::shared_failure)?,
@@ -83,11 +88,6 @@ impl PendingHomes {
             images: 0,
             settled: at,
         }
-    }
-
-    /// Number of blocks with a pending image.
-    pub(super) const fn len(&self) -> usize {
-        self.images
     }
 
     /// Whether every home is current.
@@ -220,6 +220,26 @@ impl PendingHomes {
             next.append(&mut merged, image)?;
         }
         next.close(merged)?;
+        Ok(next)
+    }
+
+    /// Prepares the set that remains after a checkpoint through one epoch, for publication at a
+    /// later one.
+    /// # Errors
+    /// Returns allocation or reference exhaustion without changing the current set.
+    pub(super) fn checkpointed(&self, through: EpochSequence, at: EpochSequence) -> Result<Self> {
+        let mut next = Self::settled(at);
+        for leaf in &self.leaves {
+            if leaf.get().iter().all(|image| image.since > through) {
+                next.share(leaf)?;
+                continue;
+            }
+            let mut kept = Leaf::new();
+            for image in leaf.get().iter().filter(|image| image.since > through) {
+                next.append(&mut kept, image.acquire()?)?;
+            }
+            next.close(kept)?;
+        }
         Ok(next)
     }
 

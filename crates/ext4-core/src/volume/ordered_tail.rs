@@ -1,6 +1,6 @@
-//! A short-lived physical postimage for consecutive ordered writes. Only the
-//! coordinator's published, extendible journal interval grants reuse. This is
-//! never a source for reads, inode lookup, or recovery.
+//! A short-lived physical postimage for consecutive ordered writes. Only the coordinator
+//! grants reuse, until the next write or checkpoint. This is never a source for reads, inode
+//! lookup, or recovery.
 
 use super::pending_home::PendingHomes;
 use crate::disk::block::{BlockSize, ByteOffset};
@@ -9,8 +9,7 @@ use crate::{Error, Result, StorageRequest, StorageTarget};
 use alloc::vec::Vec;
 use zeroize::Zeroize;
 
-/// Last complete block of the final ordered transfer. Keep at most one per
-/// publication, even when many files share the replay interval.
+/// Last complete block of the final ordered transfer. Keep at most one per mount.
 pub(super) struct OrderedTail {
     /// Physical start of the retained block, in filesystem device bytes.
     offset: ByteOffset,
@@ -33,14 +32,9 @@ impl Drop for OrderedTail {
 }
 
 impl OrderedTail {
-    /// A pending journal home can supersede ordered initialization bytes.
-    /// Retain only the final block of a multi-block run with no such alias.
+    /// Retain only the final block of a multi-block run.
     /// If reservation fails the device can still supply the preceding sector.
-    pub(super) fn capture(
-        size: BlockSize,
-        last: &StorageRequest,
-        homes: &PendingHomes,
-    ) -> Option<Self> {
+    pub(super) fn capture(size: BlockSize, last: &StorageRequest) -> Option<Self> {
         let StorageRequest::Write {
             target: StorageTarget::Filesystem,
             offset,
@@ -58,18 +52,18 @@ impl OrderedTail {
             return None;
         }
         let offset = ByteOffset::new(offset.get().checked_add(u64::try_from(start).ok()?)?);
-        if homes
-            .intersecting(size, offset, width)
-            .ok()?
-            .next()
-            .is_some()
-        {
-            return None;
-        }
         Some(Self {
             offset,
             bytes: memory::copied_slice(buffer.get(start..)?).ok()?,
         })
+    }
+
+    /// Whether the block still holds these bytes. A journaled image of the same block
+    /// supersedes ordered initialization bytes.
+    pub(super) fn is_current(&self, size: BlockSize, homes: &PendingHomes) -> bool {
+        homes
+            .intersecting(size, self.offset, self.bytes.len())
+            .is_ok_and(|mut images| images.next().is_none())
     }
 
     /// Only the leading suffix can borrow the prefix: no earlier write in the
@@ -159,8 +153,9 @@ mod tests {
             JournalBlock::new(BlockAddress::new(3), vec![0x81; 4096]),
             EpochSequence::INITIAL,
         )?])?;
-        assert!(OrderedTail::capture(size, &previous, &alias).is_none());
-        let tail = OrderedTail::capture(size, &previous, &homes).ok_or(Error::InvalidWriteRange)?;
+        let tail = OrderedTail::capture(size, &previous).ok_or(Error::InvalidWriteRange)?;
+        assert!(!tail.is_current(size, &alias));
+        assert!(tail.is_current(size, &homes));
         let mut writes = vec![
             write(12288 + 513, 3583, 0x6c),
             write(16384, 65536, 0xa1),

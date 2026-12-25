@@ -32,3 +32,13 @@ impl MutationLease {
         self.ticket
     }
 }
+
+/// Permission to write file data into clusters that no accepted epoch describes yet.
+/// Discard and session close stay excluded until the mutation is accepted or
+/// [`super::MutationCoordinatorState::abandon_writes`] returns the lease.
+#[derive(Debug)]
+#[must_use = "a lost lease keeps discard and session close excluded for the rest of the mount"]
+pub struct DataWriteLease {
+    /// Mount whose coordinator counts this writer.
+    pub(super) mount: MountIdentity,
+}

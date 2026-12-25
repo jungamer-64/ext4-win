@@ -683,8 +683,7 @@ impl Journal<Checkpointed> {
         &self,
         images: &[impl Postimage],
     ) -> Result<PreparedJournalCommit> {
-        self.data
-            .prepare_logged_commit(images, ReplayTail::Advance)
+        self.data.prepare_logged_commit(images, ReplayTail::Advance)
     }
 
     /// Prepares a transaction that goes straight to checkpoint without a published overlay.

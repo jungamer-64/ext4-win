@@ -42,8 +42,8 @@ use crate::volume::node::{
     SymlinkNodeId,
 };
 use crate::volume::session::{
-    CommitAcquisition, CommittedEpoch, MutationCoordinatorState, MutationResource,
-    ObservedResourceVersionSet, ResourceVersion, ResourceVersionPublication,
+    CommittedEpoch, EpochSuccessor, MutationCoordinatorState, MutationResource,
+    ObservedResourceVersionSet, ResourceVersion,
 };
 use crate::volume::view::EpochReadView;
 use alloc::{boxed::Box, vec::Vec};
@@ -80,11 +80,11 @@ pub(super) use orphan::{OrphanBatchCompletion, prepare_orphan_batch};
 
 mod durability;
 pub use durability::{
-    CheckpointOperation, CheckpointPublication, CleanJournalDurability, CleanJournalRecordPhase,
-    CommitDurability, CommitReadyMutation, CommitRecordPhase, DurableMutation,
-    DurableRetainedMutation, HomeBlockCompletion, HomeBlockDurability, JournalPayloadDurability,
-    PendingCleanJournalDurability, PendingCommitDurability, PendingWrites, PublishedMutation,
-    StorageRequestSequence, StorageRequestSequenceStep,
+    Acceptance, AcceptedMutation, CheckpointPublication, CleanJournalDurability,
+    CleanJournalRecordPhase, CommitDurability, CommitRecordPhase, CommittedTransaction,
+    HomeBlockCompletion, HomeBlockDurability, JournalPayloadDurability,
+    PendingCleanJournalDurability, PendingCommitDurability, PendingWrites, StorageRequestSequence,
+    StorageRequestSequenceStep, WriteAdmission, WrittenMutation,
 };
 mod images;
 use staging::{
@@ -484,8 +484,8 @@ pub struct ResolvedMutation {
     completion_durability: MutationCompletionDurability,
     /// Resource set and versions observed by this resolve pass.
     observed: ObservedResourceVersionSet,
-    /// Read dependency, revalidated at reservation and commit without serializing disjoint files.
-    /// The commit lane excludes key publication after preparation begins.
+    /// Read dependency, revalidated until the data writes start without serializing disjoint
+    /// files. A key change after that point cannot alter ciphertext that is already prepared.
     key_version: Option<ResourceVersion>,
     /// Pre-commit node projections and optional ownership held until durable visibility.
     outputs: MutationOutputs,
