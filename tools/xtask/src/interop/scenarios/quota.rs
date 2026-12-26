@@ -139,7 +139,7 @@ fn quota_growth_until_boundary(
         },
     )?;
     let prepared = prepared.ok_or_else(|| std::io::Error::other("crash cut requires a commit"))?;
-    run_prepared_mutation_until_boundary(&mut storage, &mut coordinator, ticket, prepared, cut)
+    run_prepared_mutation_until_boundary(&mut storage, &mut coordinator, epoch, prepared, cut)
 }
 
 /// Checks both authoritative endpoints at every flush through quota tree allocation and checkpoint.

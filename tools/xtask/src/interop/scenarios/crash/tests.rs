@@ -137,12 +137,12 @@ fn commit_flush_crashes_require_the_durable_successor() -> TaskResult<()> {
             fs::copy(fixtures.join("external-4k-v3-64.journal.img"), &journal)?;
             let mut storage = CrashStorageAdapter::open_external(&filesystem, &journal)?;
             let completed = mount_external_core(&mut storage)?;
-            let (prepared, mut coordinator, ticket) =
+            let (prepared, mut coordinator, epoch) =
                 prepare_volume_label_commit(&mut storage, completed, b"durable-cut")?;
             run_prepared_mutation_until_boundary(
                 &mut storage,
                 &mut coordinator,
-                ticket,
+                epoch,
                 prepared,
                 cut,
             )

@@ -872,7 +872,7 @@ fn overwrite_until_boundary(image: &Path, cut: Option<EffectCut>) -> TaskResult<
         },
     )?;
     let prepared = prepared.ok_or_else(|| std::io::Error::other("crash cut requires a commit"))?;
-    run_prepared_mutation_until_boundary(&mut storage, &mut coordinator, ticket, prepared, cut)
+    run_prepared_mutation_until_boundary(&mut storage, &mut coordinator, epoch, prepared, cut)
 }
 
 /// Every sector-prefix/flush cut must recover all old bytes or all new bytes, independently read.

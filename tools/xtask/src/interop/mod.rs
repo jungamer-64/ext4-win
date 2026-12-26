@@ -503,7 +503,7 @@ impl EffectBoundaryController {
             ext4_core::StorageRequest,
             ext4_core::PendingCommitDurability,
         ),
-    ) -> TaskResult<Option<ext4_core::DurableMutation>> {
+    ) -> TaskResult<Option<ext4_core::CommittedTransaction>> {
         let journal_target = if storage.external_journal.is_some() {
             ext4_core::StorageTarget::ExternalJournal
         } else {
@@ -1198,22 +1198,35 @@ fn run_external_clean_close_until_boundary(
     }
 }
 
-/// Drives one preallocated production mutation through every durability boundary or one exact cut.
+/// Drives one prepared mutation, its commit and its checkpoint through every durability boundary
+/// or one exact cut.
 ///
 /// # Errors
 ///
 /// Returns an error for controller construction, host storage effects, completion identity,
-/// publication, checkpoint, or final durable materialization failure.
+/// acceptance, publication, checkpoint, or final durable materialization failure.
 fn run_prepared_mutation_until_boundary(
     storage: &mut CrashStorageAdapter,
     coordinator: &mut ext4_core::MutationCoordinatorState,
-    ticket: u64,
-    prepared: ext4_core::CommitReadyMutation,
+    current: ext4_core::CommittedEpoch,
+    prepared: PreparedCoreMutation,
     cut: Option<EffectCut>,
 ) -> TaskResult<EffectBoundaryRun> {
     let mut controller = EffectBoundaryController::new(cut)?;
 
-    let payloads = match complete_boundary_sequence(storage, &mut controller, prepared.start())? {
+    let PreparedCoreMutation { writes, lease } = prepared;
+    let written = match complete_boundary_sequence(storage, &mut controller, writes)? {
+        BoundarySequence::Stopped => return Ok(controller.stopped()),
+        BoundarySequence::Finished(written) => written,
+    };
+    let epoch = accept_written_mutation(coordinator, &current, written, lease)?.epoch;
+    let ext4_core::JournalWork::Commit(payload) = coordinator
+        .advance_journal(ext4_core::JournalGoal::Committed(epoch.sequence()), &epoch)
+        .map_err(core_task_error)?
+    else {
+        return Err(io::Error::other("accepted mutation did not start a commit").into());
+    };
+    let payloads = match complete_boundary_sequence(storage, &mut controller, payload)? {
         BoundarySequence::Stopped => return Ok(controller.stopped()),
         BoundarySequence::Finished(payloads) => payloads,
     };
@@ -1227,11 +1240,19 @@ fn run_prepared_mutation_until_boundary(
     else {
         return Ok(controller.stopped());
     };
-    let Some(durable) = controller.complete_commit(storage, commit_durability.submit())? else {
+    let Some(committed) = controller.complete_commit(storage, commit_durability.submit())? else {
         return Ok(controller.stopped());
     };
-    let published = publish_mutation(coordinator, ticket, durable)?;
-    let sequence = start_checkpoint(coordinator, published)?;
+    committed.publish(coordinator).map_err(core_task_error)?;
+    let ext4_core::JournalWork::Checkpoint(sequence) = coordinator
+        .advance_journal(
+            ext4_core::JournalGoal::Checkpointed(epoch.sequence()),
+            &epoch,
+        )
+        .map_err(core_task_error)?
+    else {
+        return Err(io::Error::other("committed mutation did not start a checkpoint").into());
+    };
     let home = match complete_boundary_sequence(storage, &mut controller, sequence)? {
         BoundarySequence::Stopped => return Ok(controller.stopped()),
         BoundarySequence::Finished(home) => home,
@@ -1258,7 +1279,7 @@ fn run_prepared_mutation_until_boundary(
     };
 
     let _checkpointed_epoch = publication
-        .publish(coordinator)
+        .publish(coordinator, &epoch)
         .map_err(|(error, _publication)| core_task_error(error))?;
     storage.materialize(CrashPersistence::DurableOnly)?;
     Ok(controller.completed())
@@ -1388,6 +1409,15 @@ fn drive_external_probe<S: HostStorage>(
     }
 }
 
+/// Mutation whose ordered data writes have not started.
+#[derive(Debug)]
+struct PreparedCoreMutation {
+    /// File data that must reach the filesystem before acceptance.
+    writes: ext4_core::StorageRequestSequence<ext4_core::WrittenMutation>,
+    /// Permission that these writes hold until acceptance.
+    lease: ext4_core::DataWriteLease,
+}
+
 /// Resolves and fully preallocates one production mutation against an explicit committed epoch.
 ///
 /// The mutation closure is restarted after lower reads exactly as it is in the driver. Its owned
@@ -1396,7 +1426,7 @@ fn drive_external_probe<S: HostStorage>(
 /// # Errors
 ///
 /// Returns an error for resolve I/O, mutation rejection, reservation conflict, or fallible
-/// preallocation before the first commit write.
+/// preallocation before the first data write.
 fn prepare_core_mutation<S, F, R>(
     storage: &mut S,
     profile: &ext4_core::MountedProfile,
@@ -1404,45 +1434,30 @@ fn prepare_core_mutation<S, F, R>(
     coordinator: &mut ext4_core::MutationCoordinatorState,
     ticket: u64,
     mutate: F,
-) -> TaskResult<(Option<ext4_core::CommitReadyMutation>, R)>
+) -> TaskResult<(Option<PreparedCoreMutation>, R)>
 where
     S: HostStorage,
     F: for<'storage, 'epoch, 'crypto> FnMut(
         &mut ext4_core::MutationResolvePass<'storage, 'epoch, 'crypto>,
     ) -> ext4_core::Result<R>,
 {
-    prepare_core_mutation_with_receiver(
-        storage,
-        profile,
-        epoch,
-        coordinator,
-        ticket,
-        CoreMutationReceiver::Ordinary,
-        mutate,
-    )
+    prepare_core_mutation_with_receiver(storage, profile, epoch, coordinator, ticket, None, mutate)
 }
 
-/// Selects the output authority of a host verifier before any lower mutation I/O.
-#[derive(Clone, Copy, Debug)]
-enum CoreMutationReceiver<'a> {
-    /// Ordinary verifiers have no place to keep a retained stream owner.
-    Ordinary,
-    /// This scenario will take ownership after durable visibility.
-    Retaining(&'a ext4_core::RetainedLinkIdentity),
-}
-
-/// Resolves and preallocates a mutation for the selected publication receiver.
+/// Resolves and preallocates a mutation. `receiver` names the retained stream that the caller
+/// takes over at acceptance; ordinary verifiers have no place to keep one.
 /// # Errors
-/// Propagates preparation/admission errors; a retained owner cannot enter the ordinary lane.
+/// Propagates preparation and admission errors, a receiver that the mutation does not match, and
+/// data writes that would first need a checkpoint.
 fn prepare_core_mutation_with_receiver<S, F, R>(
     storage: &mut S,
     profile: &ext4_core::MountedProfile,
     epoch: &ext4_core::CommittedEpoch,
     coordinator: &mut ext4_core::MutationCoordinatorState,
     ticket: u64,
-    receiver: CoreMutationReceiver<'_>,
+    receiver: Option<&ext4_core::RetainedLinkIdentity>,
     mut mutate: F,
-) -> TaskResult<(Option<ext4_core::CommitReadyMutation>, R)>
+) -> TaskResult<(Option<PreparedCoreMutation>, R)>
 where
     S: HostStorage,
     F: for<'storage, 'epoch, 'crypto> FnMut(
@@ -1504,24 +1519,21 @@ where
     let reserved = resolved
         .reserve(coordinator.grant_intent(ticket), coordinator)
         .map_err(core_task_error)?;
-    let claim = if coordinator.checkpoint_can_extend(epoch) {
-        reserved.acquire_append(coordinator, epoch)
-    } else {
-        coordinator.acquire_commit(ticket)
-    }
-    .map_err(core_task_error)?
-    .ok_or(ext4_core::Error::ClusterReferenceConflict)
-    .map_err(core_task_error)?;
-    let prepared = match receiver {
-        CoreMutationReceiver::Ordinary => {
-            reserved.prepare_ordinary_commit(claim, coordinator, epoch, &mut cache)
+    match reserved
+        .prepare_writes(receiver, coordinator, epoch, &mut cache)
+        .map_err(core_task_error)?
+    {
+        ext4_core::WriteAdmission::Prepared { sequence, lease } => Ok((
+            Some(PreparedCoreMutation {
+                writes: sequence,
+                lease,
+            }),
+            output,
+        )),
+        ext4_core::WriteAdmission::AwaitCheckpoint(_) => {
+            Err(io::Error::other("verifier wrote over a block that awaits its home write").into())
         }
-        CoreMutationReceiver::Retaining(origin) => {
-            reserved.prepare_retained_commit(claim, coordinator, epoch, &mut cache, origin)
-        }
     }
-    .map_err(core_task_error)?;
-    Ok((Some(prepared), output))
 }
 
 /// Resolves and fully preallocates one volume-label commit from an owned completed mount.
@@ -1538,9 +1550,9 @@ fn prepare_volume_label_commit<S: HostStorage>(
     completed: Box<ext4_core::CompletedMount>,
     label: &[u8],
 ) -> TaskResult<(
-    ext4_core::CommitReadyMutation,
+    PreparedCoreMutation,
     ext4_core::MutationCoordinatorState,
-    u64,
+    ext4_core::CommittedEpoch,
 )> {
     let (profile, epoch, mut coordinator, _mmp) = (*completed).into_parts();
     let ticket = coordinator.admit_mutation().map_err(core_task_error)?;
@@ -1556,91 +1568,104 @@ fn prepare_volume_label_commit<S: HostStorage>(
         },
     )?;
     let prepared = prepared.ok_or_else(|| io::Error::other("label scenario requires a commit"))?;
-    Ok((prepared, coordinator, ticket))
+    Ok((prepared, coordinator, epoch))
 }
 
-/// Completes a fully preallocated mutation through commit publication and home checkpoint.
+/// Completes a prepared mutation up to its home checkpoint.
 ///
 /// # Errors
 ///
-/// Returns an error for any lower write/flush failure or completion identity mismatch.
+/// Returns an error for refused acceptance, any lower write/flush failure or completion identity
+/// mismatch.
 fn complete_prepared_mutation<S: HostStorage>(
     storage: &mut S,
     coordinator: &mut ext4_core::MutationCoordinatorState,
-    ticket: u64,
-    prepared: ext4_core::CommitReadyMutation,
+    current: &ext4_core::CommittedEpoch,
+    prepared: PreparedCoreMutation,
 ) -> TaskResult<ext4_core::CommittedEpoch> {
-    let durable = finish_core_commit(storage, prepared)?;
-    let published = publish_mutation(coordinator, ticket, durable)?;
-    complete_published_checkpoint(storage, coordinator, published)
+    let epoch = accept_prepared_mutation(storage, coordinator, current, prepared)?.epoch;
+    checkpoint_core_epoch(storage, coordinator, &epoch)
 }
 
-/// Completes commit durability using the adapter selected by the mounted filesystem.
+/// Writes the ordered data of a mutation and makes it part of the running transaction.
 /// # Errors
-/// Propagates a failed lower I/O or commit-barrier completion.
-fn finish_core_commit<S: HostStorage>(
+/// Propagates a failed data write or refused acceptance.
+fn accept_prepared_mutation<S: HostStorage>(
     storage: &mut S,
-    prepared: ext4_core::CommitReadyMutation,
-) -> TaskResult<ext4_core::DurableMutation> {
-    let payloads = complete_storage_sequence(storage, prepared.start())?;
+    coordinator: &mut ext4_core::MutationCoordinatorState,
+    current: &ext4_core::CommittedEpoch,
+    prepared: PreparedCoreMutation,
+) -> TaskResult<ext4_core::AcceptedMutation> {
+    let written = complete_storage_sequence(storage, prepared.writes)?;
+    accept_written_mutation(coordinator, current, written, prepared.lease)
+}
+
+/// Makes a mutation visible after its data writes returned.
+/// # Errors
+/// Rejects changed dependencies, exhausted memory and a transaction without room.
+fn accept_written_mutation(
+    coordinator: &mut ext4_core::MutationCoordinatorState,
+    current: &ext4_core::CommittedEpoch,
+    written: ext4_core::WrittenMutation,
+    lease: ext4_core::DataWriteLease,
+) -> TaskResult<ext4_core::AcceptedMutation> {
+    match written
+        .accept(lease, coordinator, current)
+        .map_err(core_task_error)?
+    {
+        ext4_core::Acceptance::Accepted(accepted) => Ok(accepted),
+        ext4_core::Acceptance::Full { .. } => {
+            Err(io::Error::other("verifier mutation did not fit the running transaction").into())
+        }
+    }
+}
+
+/// Commits every accepted mutation but leaves the images in the log.
+/// # Errors
+/// Propagates lower I/O and publication failures, or a log that needed a checkpoint first.
+fn commit_core_epoch<S: HostStorage>(
+    storage: &mut S,
+    coordinator: &mut ext4_core::MutationCoordinatorState,
+    epoch: &ext4_core::CommittedEpoch,
+) -> TaskResult<()> {
+    let ext4_core::JournalWork::Commit(payload) = coordinator
+        .advance_journal(ext4_core::JournalGoal::Committed(epoch.sequence()), epoch)
+        .map_err(core_task_error)?
+    else {
+        return Err(io::Error::other("accepted mutations did not start a commit").into());
+    };
+    let payloads = complete_storage_sequence(storage, payload)?;
     let commit_record = complete_file_transfer(storage, payloads.submit())?;
     let commit_durability = complete_file_transfer(storage, commit_record.submit())?;
     let (request, pending) = commit_durability.submit();
-    let durable = pending
+    pending
         .complete(complete_file_request(storage, request)?)
+        .map_err(core_task_error)?
+        .publish(coordinator)
         .map_err(core_task_error)?;
-    Ok(durable)
+    Ok(())
 }
 
-/// Only the matching writer may publish the durable mutation, including during fault injection.
+/// Commits and checkpoints every accepted mutation, and returns the overlay-free successor.
 /// # Errors
-/// Rejects a missing visibility grant or a revoked epoch.
-fn publish_mutation(
-    coordinator: &mut ext4_core::MutationCoordinatorState,
-    ticket: u64,
-    durable: ext4_core::DurableMutation,
-) -> TaskResult<ext4_core::PublishedMutation> {
-    let published = durable
-        .publish(
-            coordinator
-                .acquire_visibility(ticket)
-                .ok_or(ext4_core::Error::ClusterReferenceConflict)
-                .map_err(core_task_error)?,
-            coordinator,
-        )
-        .map_err(|(error, _durable)| core_task_error(error))?;
-    Ok(published)
-}
-
-/// Acquires the checkpoint for the published epoch before issuing any home writes.
-/// # Errors
-/// Rejects a mismatched or revoked checkpoint grant.
-fn start_checkpoint(
-    coordinator: &mut ext4_core::MutationCoordinatorState,
-    published: ext4_core::PublishedMutation,
-) -> TaskResult<ext4_core::StorageRequestSequence<ext4_core::HomeBlockDurability>> {
-    let (epoch, checkpoint) = published.into_parts();
-    let sequence = checkpoint
-        .start(
-            coordinator
-                .acquire_checkpoint(epoch.sequence())
-                .ok_or(ext4_core::Error::ClusterReferenceConflict)
-                .map_err(core_task_error)?,
-            coordinator,
-        )
-        .map_err(|(error, _checkpoint)| core_task_error(error))?;
-    Ok(sequence)
-}
-
-/// Checkpoints an already visible epoch and returns its overlay-free successor.
-/// # Errors
-/// Propagates checkpoint admission, storage and clean-publication failures.
-fn complete_published_checkpoint<S: HostStorage>(
+/// Propagates commit, storage and clean-publication failures.
+fn checkpoint_core_epoch<S: HostStorage>(
     storage: &mut S,
     coordinator: &mut ext4_core::MutationCoordinatorState,
-    published: ext4_core::PublishedMutation,
+    epoch: &ext4_core::CommittedEpoch,
 ) -> TaskResult<ext4_core::CommittedEpoch> {
-    let sequence = start_checkpoint(coordinator, published)?;
+    if !coordinator.has_reached(ext4_core::JournalGoal::Committed(epoch.sequence())) {
+        commit_core_epoch(storage, coordinator, epoch)?;
+    }
+    let ext4_core::JournalWork::Checkpoint(sequence) = coordinator
+        .advance_journal(
+            ext4_core::JournalGoal::Checkpointed(epoch.sequence()),
+            epoch,
+        )
+        .map_err(core_task_error)?
+    else {
+        return Err(io::Error::other("committed mutations did not start a checkpoint").into());
+    };
     let home = complete_storage_sequence(storage, sequence)?;
     let publication = match complete_file_transfer(storage, home.submit())? {
         ext4_core::HomeBlockCompletion::Checkpointed(publication) => publication,
@@ -1653,7 +1678,7 @@ fn complete_published_checkpoint<S: HostStorage>(
         }
     };
     Ok(publication
-        .publish(coordinator)
+        .publish(coordinator, epoch)
         .map_err(|(error, _publication)| core_task_error(error))?)
 }
 
@@ -1679,7 +1704,7 @@ where
         prepare_core_mutation(storage, &profile, &epoch, &mut coordinator, ticket, mutate)?;
     if let Some(prepared) = prepared {
         let _checkpointed_epoch =
-            complete_prepared_mutation(storage, &mut coordinator, ticket, prepared)?;
+            complete_prepared_mutation(storage, &mut coordinator, &epoch, prepared)?;
     }
     complete_core_clean_close(storage, &profile, &coordinator)?;
     Ok(output)
@@ -1853,11 +1878,17 @@ fn drive_core_commit_without_checkpoint(image: &Path, label: &[u8]) -> TaskResul
         ext4_core::MountAccess::ReadWrite,
         ext4_core::DeviceWriteAccess::Writable,
     )?;
-    let (prepared, _coordinator, _ticket) =
+    let (prepared, mut coordinator, current) =
         prepare_volume_label_commit(&mut storage, completed, label)?;
+    let epoch = accept_prepared_mutation(&mut storage, &mut coordinator, &current, prepared)?.epoch;
+    let ext4_core::JournalWork::Commit(mut sequence) = coordinator
+        .advance_journal(ext4_core::JournalGoal::Committed(epoch.sequence()), &epoch)
+        .map_err(core_task_error)?
+    else {
+        return Err(io::Error::other("accepted label did not start a commit").into());
+    };
     // On this fresh internal log all writes preceding the commit share one
     // persistence domain. Fail the fixture on either an early or a missing fence.
-    let mut sequence = prepared.start();
     let mut reversed_group = false;
     let payloads = loop {
         match sequence.advance() {

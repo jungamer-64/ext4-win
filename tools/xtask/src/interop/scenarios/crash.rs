@@ -88,23 +88,14 @@ fn checkpoint_cuts(
                 label.ok_or_else(|| io::Error::other("missing predecessor label update"))?;
             epoch = match predecessor {
                 Predecessor::AtHome => {
-                    complete_prepared_mutation(&mut storage, &mut coordinator, ticket, label)?
+                    complete_prepared_mutation(&mut storage, &mut coordinator, &epoch, label)?
                 }
                 Predecessor::InLog => {
-                    let durable = finish_core_commit(&mut storage, label)?;
-                    let grant = coordinator
-                        .acquire_visibility(ticket)
-                        .ok_or_else(|| io::Error::other("label visibility denied"))?;
-                    let (epoch, _pending) = durable
-                        .publish(grant, &mut coordinator)
-                        .map_err(|(error, _)| core_task_error(error))?
-                        .into_parts();
-                    if !coordinator.checkpoint_can_extend(&epoch) {
-                        return Err(
-                            io::Error::other("label has no protected append interval").into()
-                        );
-                    }
-                    epoch
+                    let logged =
+                        accept_prepared_mutation(&mut storage, &mut coordinator, &epoch, label)?
+                            .epoch;
+                    commit_core_epoch(&mut storage, &mut coordinator, &logged)?;
+                    logged
                 }
             };
         }
@@ -122,17 +113,14 @@ fn checkpoint_cuts(
                     pass.write_file_range(inode, ext4_core::FileOffset::ZERO, &original)
                 },
             )?;
-            let durable = finish_core_commit(
+            epoch = accept_prepared_mutation(
                 &mut storage,
+                &mut coordinator,
+                &epoch,
                 create.ok_or_else(|| io::Error::other("missing ordered predecessor"))?,
-            )?;
-            let grant = coordinator
-                .acquire_visibility(ticket)
-                .ok_or_else(|| io::Error::other("predecessor visibility denied"))?;
-            (epoch, _) = durable
-                .publish(grant, &mut coordinator)
-                .map_err(|(error, _)| core_task_error(error))?
-                .into_parts();
+            )?
+            .epoch;
+            commit_core_epoch(&mut storage, &mut coordinator, &epoch)?;
         }
         let ticket = coordinator.admit_mutation().map_err(core_task_error)?;
         let (file, ()) = prepare_core_mutation(
@@ -157,13 +145,8 @@ fn checkpoint_cuts(
             },
         )?;
         let file = file.ok_or_else(|| io::Error::other("missing ordered file creation"))?;
-        let run = run_prepared_mutation_until_boundary(
-            &mut storage,
-            &mut coordinator,
-            ticket,
-            file,
-            cut,
-        )?;
+        let run =
+            run_prepared_mutation_until_boundary(&mut storage, &mut coordinator, epoch, file, cut)?;
         Ok((run, storage.filesystem))
     };
     let (probe, _) = execute(None)?;
@@ -897,5 +880,5 @@ fn run_external_file_mutation_until_boundary(
         },
     )?;
     let prepared = prepared.ok_or_else(|| std::io::Error::other("crash cut requires a commit"))?;
-    run_prepared_mutation_until_boundary(&mut storage, &mut coordinator, ticket, prepared, cut)
+    run_prepared_mutation_until_boundary(&mut storage, &mut coordinator, epoch, prepared, cut)
 }

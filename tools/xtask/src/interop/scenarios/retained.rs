@@ -1,9 +1,9 @@
 //! Opt-in retained-file lifecycle on internally journaled images.
 
 use super::{
-    CoreMutationReceiver, FileStorageAdapter, LinuxEnvironment, TaskResult,
-    complete_core_clean_close, complete_prepared_mutation, complete_published_checkpoint,
-    core_task_error, create_task_directory, drive_internal_core_read, finish_core_commit,
+    FileStorageAdapter, LinuxEnvironment, PreparedCoreMutation, TaskResult,
+    accept_prepared_mutation, checkpoint_core_epoch, commit_core_epoch, complete_core_clean_close,
+    complete_prepared_mutation, core_task_error, create_task_directory, drive_internal_core_read,
     journal_fixture_directory, mount_internal_core, parse_journal_fixture_manifest,
     prepare_core_mutation, prepare_core_mutation_with_receiver, read_core_epoch,
     remove_task_directory, run_checked,
@@ -11,9 +11,9 @@ use super::{
 use ext4_core::{
     ChildLookup, CommittedEpoch, CommittedReadPass, DeviceWriteAccess, DirectoryNodeId,
     EpochReadPass, Ext4Name, FileNodeId, FileOffset, MountAccess, MountedProfile,
-    MutationCoordinatorState, MutationResolvePass, NodeId, PublishedMutation, ReadBytes,
-    RetainedLinkIdentity, RetainedNode, RetainedTimeUpdate, RetainedWriteAttribute,
-    RetainedWriteTimes, XattrName, XattrNamespace, XattrValue,
+    MutationCoordinatorState, MutationResolvePass, NodeId, ReadBytes, RetainedLinkIdentity,
+    RetainedNode, RetainedTimeUpdate, RetainedWriteAttribute, RetainedWriteTimes, XattrName,
+    XattrNamespace, XattrValue,
 };
 use std::{
     fs::{self, File},
@@ -206,9 +206,7 @@ fn verify_retained_restart(linux: LinuxEnvironment, image: &Path) -> TaskResult<
     let _original = mounted.write_new_file(&name, OLD)?;
     let origin =
         mounted.read(|pass| pass.open_retained_link_identity(DirectoryNodeId::ROOT, &name))?;
-    let (published, owner) = mounted.publish_retention(&name, &origin, false)?;
-    let (epoch, not_started) = published.into_parts();
-    mounted.epoch = epoch;
+    let owner = mounted.commit_retention(&name, &origin, false)?;
     if !matches!(
         mounted.read(|pass| pass.lookup_child(DirectoryNodeId::ROOT, &name))?,
         ChildLookup::NotFound
@@ -219,9 +217,9 @@ fn verify_retained_restart(linux: LinuxEnvironment, image: &Path) -> TaskResult<
     }
     mounted.require_retained_payload(&owner, FileOffset::ZERO, OLD)?;
 
-    // The commit is durable; abandon the host owner and drop the unstarted home checkpoint.
+    // The commit is durable; abandon the host owner before any home write.
     // Reopening this ordinary image now has to replay JBD2 and reclaim the tracked inode.
-    drop((owner, not_started, mounted));
+    drop((owner, mounted));
     let mut reopened = RetainedImageMount::open(image)?;
     if reopened.epoch.geometry().free_cluster_count() != free_before_create
         || !matches!(
@@ -278,9 +276,7 @@ fn verify_archive_replay(linux: LinuxEnvironment, scratch: &Path) -> TaskResult<
     }
 
     let before = debugfs_request_output(linux, &image, &format!("stat {inode}"))?;
-    let published = mounted.publish_archive_overwrite(&owner)?;
-    let (epoch, not_started) = published.into_parts();
-    mounted.epoch = epoch;
+    mounted.commit_archive_overwrite(&owner)?;
     mounted.require_retained_payload(&owner, FileOffset::ZERO, OVERWRITTEN)?;
     debugfs_require_file(
         linux,
@@ -339,7 +335,7 @@ fn verify_archive_replay(linux: LinuxEnvironment, scratch: &Path) -> TaskResult<
         ).into());
     }
 
-    drop((owner, not_started, mounted));
+    drop((owner, mounted));
     let mut recovered = RetainedImageMount::open(&image)?;
     if !matches!(
         recovered.read(|pass| pass.lookup_child(DirectoryNodeId::ROOT, &name))?,
@@ -400,7 +396,7 @@ struct RetainedImageMount {
     storage: FileStorageAdapter,
     /// Trusted mounted read/write policy and geometry.
     profile: MountedProfile,
-    /// Latest checkpointed committed snapshot.
+    /// Latest accepted snapshot.
     epoch: CommittedEpoch,
     /// Same session across unlink, old I/O, filename reuse and retirement.
     coordinator: MutationCoordinatorState,
@@ -467,7 +463,7 @@ impl RetainedImageMount {
             self.epoch = complete_prepared_mutation(
                 &mut self.storage,
                 &mut self.coordinator,
-                ticket,
+                &self.epoch,
                 prepared,
             )?;
         }
@@ -486,30 +482,44 @@ impl RetainedImageMount {
         })
     }
 
-    /// Publishes the retained unlink and finishes its home checkpoint for live I/O.
+    /// Commits the retained unlink and finishes its home checkpoint for live I/O.
     /// # Errors
-    /// Returns a failed publish or home checkpoint without retrying persistent effects.
+    /// Returns a failed commit or home checkpoint without retrying persistent effects.
     fn retain(
         &mut self,
         name: &Ext4Name,
         origin: &RetainedLinkIdentity,
         archive: bool,
     ) -> TaskResult<RetainedNode> {
-        let (published, owner) = self.publish_retention(name, origin, archive)?;
-        self.epoch =
-            complete_published_checkpoint(&mut self.storage, &mut self.coordinator, published)?;
+        let owner = self.commit_retention(name, origin, archive)?;
+        self.checkpoint()?;
         Ok(owner)
     }
 
-    /// Takes the retained owner and independent journal checkpoint at durable visibility.
+    /// Accepts one prepared change and commits it without a home write.
     /// # Errors
-    /// Returns actual admission, persistent effects, visibility or absent owner failures.
-    fn publish_retention(
+    /// Propagates refused acceptance and lower I/O failures.
+    fn commit(&mut self, prepared: PreparedCoreMutation) -> TaskResult<Option<RetainedNode>> {
+        let accepted = accept_prepared_mutation(
+            &mut self.storage,
+            &mut self.coordinator,
+            &self.epoch,
+            prepared,
+        )?;
+        self.epoch = accepted.epoch;
+        commit_core_epoch(&mut self.storage, &mut self.coordinator, &self.epoch)?;
+        Ok(accepted.retained)
+    }
+
+    /// Takes the retained owner of an unlink that the log holds but no home block shows yet.
+    /// # Errors
+    /// Returns admission, acceptance, commit or absent owner failures.
+    fn commit_retention(
         &mut self,
         name: &Ext4Name,
         origin: &RetainedLinkIdentity,
         archive: bool,
-    ) -> TaskResult<(PublishedMutation, RetainedNode)> {
+    ) -> TaskResult<RetainedNode> {
         let ticket = self.coordinator.admit_mutation().map_err(core_task_error)?;
         let (prepared, ()) = prepare_core_mutation_with_receiver(
             &mut self.storage,
@@ -517,7 +527,7 @@ impl RetainedImageMount {
             &self.epoch,
             &mut self.coordinator,
             ticket,
-            CoreMutationReceiver::Retaining(origin),
+            Some(origin),
             |pass| {
                 let root = pass.directory(DirectoryNodeId::ROOT)?;
                 let attribute = archive
@@ -533,22 +543,22 @@ impl RetainedImageMount {
         )?;
         let prepared = prepared
             .ok_or_else(|| io::Error::other("retained unlink prepared no journal transaction"))?;
-        let durable = finish_core_commit(&mut self.storage, prepared)?
-            .bind_retained_receiver(origin)
-            .map_err(|(error, _durable)| core_task_error(error))?;
-        let visibility = self
-            .coordinator
-            .acquire_visibility(ticket)
-            .ok_or_else(|| core_task_error(ext4_core::Error::ClusterReferenceConflict))?;
-        Ok(durable
-            .publish(visibility, &mut self.coordinator)
-            .map_err(|(error, _durable)| core_task_error(error))?)
+        self.commit(prepared)?
+            .ok_or_else(|| io::Error::other("retained unlink returned no owner").into())
     }
 
-    /// Returns the durable overwrite before the connector can run any home I/O.
+    /// Moves every accepted change to its home blocks.
     /// # Errors
-    /// Propagates exact owner, staging, commit or visibility failure.
-    fn publish_archive_overwrite(&mut self, owner: &RetainedNode) -> TaskResult<PublishedMutation> {
+    /// Propagates commit, home-write and journal-clearing failures.
+    fn checkpoint(&mut self) -> TaskResult<()> {
+        self.epoch = checkpoint_core_epoch(&mut self.storage, &mut self.coordinator, &self.epoch)?;
+        Ok(())
+    }
+
+    /// Commits the overwrite but writes no home block, so that the log alone holds it.
+    /// # Errors
+    /// Propagates exact owner, staging, acceptance or commit failure.
+    fn commit_archive_overwrite(&mut self, owner: &RetainedNode) -> TaskResult<()> {
         let ticket = self.coordinator.admit_mutation().map_err(core_task_error)?;
         let (plan, ()) = prepare_core_mutation(
             &mut self.storage,
@@ -570,14 +580,8 @@ impl RetainedImageMount {
         )?;
         let plan =
             plan.ok_or_else(|| io::Error::other("archive overwrite did not prepare a change"))?;
-        let durable = finish_core_commit(&mut self.storage, plan)?;
-        let visibility = self
-            .coordinator
-            .acquire_visibility(ticket)
-            .ok_or_else(|| core_task_error(ext4_core::Error::ClusterReferenceConflict))?;
-        Ok(durable
-            .publish(visibility, &mut self.coordinator)
-            .map_err(|(error, _durable)| core_task_error(error))?)
+        self.commit(plan)?;
+        Ok(())
     }
 
     /// Reads using retained authority, independently of the current namespace.
