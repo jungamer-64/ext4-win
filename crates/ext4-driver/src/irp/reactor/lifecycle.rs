@@ -258,12 +258,14 @@ impl CompletionReactor {
             crate::irp::notification::NotificationPool::try_new(device, reactor_storage)?;
         let finalization = crate::request::operation::prepare_finalization()?;
         #[cfg(not(test))]
-        let finalization_work = PassiveWorkEnvelope::prepare_reserve(
-            device,
-            completion_rundown
-                .acquire()?
-                .ok_or(DriverError::InvalidDeviceRequest)?,
-        )?;
+        let finalization_work = crate::irp::finalization::FinalizationReserve::try_new(|| {
+            PassiveWorkEnvelope::prepare_reserve(
+                device,
+                completion_rundown
+                    .acquire()?
+                    .ok_or(DriverError::InvalidDeviceRequest)?,
+            )
+        })?;
         let wake_event = match &target {
             ReactorTarget::MountedVolume(binding) => binding.acquire_reactor_wake()?,
             ReactorTarget::ControlDevice(_) => ReactorWake::try_new()?,
@@ -312,7 +314,7 @@ impl CompletionReactor {
             deferred_notification_head: UnsafeCell::new(LIST_ENTRY::default()),
             finalization: UnsafeCell::new(finalization),
             #[cfg(not(test))]
-            finalization_work: UnsafeCell::new(Some(finalization_work)),
+            finalization_work: UnsafeCell::new(finalization_work),
             #[cfg(not(test))]
             journal_close_work: UnsafeCell::new(journal_close_work),
             incoming: PendingInbox::default(),
@@ -635,8 +637,8 @@ impl CompletionReactor {
 
         #[cfg(not(test))]
         unsafe {
-            // SAFETY: Actor join proves no request or native callback owns the finalization reserve.
-            drop((&mut *reactor.finalization_work.get()).take());
+            // SAFETY: Actor join proves no request or native callback owns a finalization reserve.
+            (&mut *reactor.finalization_work.get()).release();
         }
         #[cfg(not(test))]
         unsafe {

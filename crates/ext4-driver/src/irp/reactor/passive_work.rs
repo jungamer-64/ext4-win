@@ -74,12 +74,9 @@ impl CompletionReactor {
             }
             if ExecutionClass::Finalization.slots().contains(&index) {
                 let reserve = unsafe {
-                    // SAFETY: The sole finalization slot and actor own this preallocated worker reserve.
+                    // SAFETY: Only the actor touches the reserve, which has storage for each slot.
                     (&mut *self.finalization_work.get()).take()
-                }
-                .unwrap_or_else(|| {
-                    KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
-                });
+                };
                 let prepared = reserve.bind(NonNull::from(self), identity, work, suspended);
                 self.publish_slot(identity, Phase::Passive, SlotPayload::Empty);
                 PassiveWorkEnvelope::queue(prepared);
@@ -320,13 +317,8 @@ impl CompletionReactor {
             };
             if let Some(reserve) = reserve {
                 unsafe {
-                    // SAFETY: The sole actor reclaims its finalization reserve after exact generation validation.
-                    if (&mut *self.finalization_work.get())
-                        .replace(reserve)
-                        .is_some()
-                    {
-                        KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
-                    }
+                    // SAFETY: The sole actor reclaims this slot's storage after exact generation validation.
+                    (&mut *self.finalization_work.get()).restore(reserve);
                 }
             }
             if let crate::irp::PassiveWorkCompletion::MediaVerificationRequired(work) = completion {

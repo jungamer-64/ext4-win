@@ -14,9 +14,12 @@ use crate::memory::DriverVec;
 /// Fixed execution storage on one device, partitioned to preserve paging and finalization progress.
 pub(crate) const MAX_OPERATIONS: usize = 64;
 /// Physical ownership maintenance cannot depend on any user, paging or finalization request slot.
-const OWNERSHIP_SLOTS: core::ops::Range<usize> = 45..46;
+const OWNERSHIP_SLOTS: core::ops::Range<usize> = 42..43;
 /// Requests of every class can wait for the journal, so its writer needs a slot that none holds.
-const JOURNAL_SLOTS: core::ops::Range<usize> = 42..43;
+const JOURNAL_SLOTS: core::ops::Range<usize> = 39..40;
+/// Handles released at the same time. One release waits for a passive worker, and its deletion
+/// for storage or another handle's oplock, so unrelated files must not wait behind it.
+pub(super) const FINALIZATION_CAPACITY: usize = 4;
 
 /// Execution capacity belongs to independent progress responsibilities.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -31,7 +34,7 @@ pub(crate) enum ExecutionClass {
     Release,
     /// I/O Manager verification may unblock paging while release work is waiting for it.
     Verification,
-    /// Non-cancellable handle release, serialized over reusable terminal resources.
+    /// Non-cancellable handle release over reusable terminal resources, one set per slot.
     Finalization,
 }
 
@@ -39,12 +42,12 @@ impl ExecutionClass {
     /// Disjoint execution slots also determine each class's independent notification budget.
     pub(crate) const fn slots(self) -> core::ops::Range<usize> {
         match self {
-            Self::Ordinary => 0..42,
-            Self::Writeback => 43..44,
-            Self::Verification => 44..45,
-            Self::Paging => 47..63,
-            Self::Release => 46..47,
-            Self::Finalization => 63..64,
+            Self::Ordinary => 0..39,
+            Self::Writeback => 40..41,
+            Self::Verification => 41..42,
+            Self::Release => 43..44,
+            Self::Paging => 44..60,
+            Self::Finalization => 60..60 + FINALIZATION_CAPACITY,
         }
     }
 
@@ -132,6 +135,17 @@ impl HandleId {
     }
 }
 
+/// Pointer-free identity of one inode stream, valid while an unclosed handle retains it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct StreamId(usize);
+
+impl StreamId {
+    /// Builds an opaque identity from a shell-owned address value.
+    pub(crate) const fn from_address(address: usize) -> Self {
+        Self(address)
+    }
+}
+
 /// Exact per-handle scheduler lane selected at operation admission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum HandleOperationLane {
@@ -142,7 +156,14 @@ pub(crate) enum HandleOperationLane {
     /// May outlive cleanup and still orders against preceding writes.
     Flush,
     /// Drains every preceding operation, including releases, before the first callback.
-    Finalize(super::FinalizationRequest),
+    Finalize {
+        /// Terminal boundary of this handle.
+        kind: super::FinalizationRequest,
+        /// Stream whose active share claim this turn removes. Such turns run one at a time per
+        /// stream: a deletion that still counts another handle as active leaves its link to
+        /// that handle's cleanup, which must therefore start after the deletion has published.
+        share: Option<StreamId>,
+    },
 }
 
 /// Pointer-free operation admission classification.
@@ -183,14 +204,15 @@ impl Admission {
     pub(super) const fn finalization(self) -> Option<super::FinalizationRequest> {
         match self {
             Self::Handle {
-                lane: HandleOperationLane::Finalize(kind),
+                lane: HandleOperationLane::Finalize { kind, .. },
                 ..
             } => Some(kind),
             _ => None,
         }
     }
 
-    /// Releases bypass ordered work; terminal lifecycle operations drain every earlier request.
+    /// Releases bypass ordered work; terminal lifecycle operations drain every earlier request
+    /// of their handle, and earlier share removals of their stream.
     /// Ordinary ordering does not depend on releases, which may be needed by its current owner.
     fn waits_for(self, earlier: Self) -> bool {
         let (
@@ -203,14 +225,22 @@ impl Admission {
         else {
             return false;
         };
-        handle == earlier_handle
-            && match lane {
-                HandleOperationLane::Release => false,
-                HandleOperationLane::Ordinary | HandleOperationLane::Flush => {
-                    !matches!(earlier_lane, HandleOperationLane::Release)
-                }
-                HandleOperationLane::Finalize(_) => true,
+        if handle != earlier_handle {
+            return matches!(
+                (lane, earlier_lane),
+                (
+                    HandleOperationLane::Finalize { share: Some(stream), .. },
+                    HandleOperationLane::Finalize { share: Some(earlier), .. },
+                ) if stream == earlier
+            );
+        }
+        match lane {
+            HandleOperationLane::Release => false,
+            HandleOperationLane::Ordinary | HandleOperationLane::Flush => {
+                !matches!(earlier_lane, HandleOperationLane::Release)
             }
+            HandleOperationLane::Finalize { .. } => true,
+        }
     }
 }
 
@@ -1095,7 +1125,7 @@ mod tests {
     use super::{
         Admission, AdmissionStart, Barrier, CancelDisposition, ExecutionClass, GroupEffect,
         HandleId, HandleOperationLane, IntentRequest, MAX_OPERATIONS, Phase, READ_GROUP_HEADROOM,
-        Scheduler, SlotId, WaitCondition,
+        Scheduler, SlotId, StreamId, WaitCondition,
     };
 
     /// Extracts required fixture state while preserving assertion-based test failure.
@@ -1707,7 +1737,10 @@ mod tests {
                 terminal,
                 Admission::Handle {
                     handle: HandleId::from_address(23),
-                    lane: HandleOperationLane::Finalize(FinalizationRequest::Cleanup),
+                    lane: HandleOperationLane::Finalize {
+                        kind: FinalizationRequest::Cleanup,
+                        share: None
+                    },
                 },
                 false,
             ),
@@ -1774,7 +1807,10 @@ mod tests {
                 cleanup,
                 Admission::Handle {
                     handle,
-                    lane: HandleOperationLane::Finalize(FinalizationRequest::Cleanup),
+                    lane: HandleOperationLane::Finalize {
+                        kind: FinalizationRequest::Cleanup,
+                        share: None
+                    },
                 },
                 false,
             ),
@@ -1897,7 +1933,10 @@ mod tests {
                 cleanup,
                 Admission::Handle {
                     handle: issuer,
-                    lane: HandleOperationLane::Finalize(FinalizationRequest::Cleanup),
+                    lane: HandleOperationLane::Finalize {
+                        kind: FinalizationRequest::Cleanup,
+                        share: None
+                    },
                 },
                 false
             ),
@@ -1922,7 +1961,10 @@ mod tests {
                 close,
                 Admission::Handle {
                     handle: victim,
-                    lane: HandleOperationLane::Finalize(FinalizationRequest::Close),
+                    lane: HandleOperationLane::Finalize {
+                        kind: FinalizationRequest::Close,
+                        share: None
+                    },
                 },
                 false
             ),
@@ -1938,10 +1980,43 @@ mod tests {
         assert!(!scheduler.has_active());
     }
 
+    /// A slow release delays only the handles of its own stream, whose deletion it can still
+    /// hand over. Close of a cleaned handle removes no share and never waits for another handle.
+    #[test]
+    fn share_removals_are_serial_per_stream_and_parallel_across_streams() {
+        let mut scheduler = initialized_scheduler();
+        let mut finalize = |handle, kind, share: Option<usize>| {
+            let slot = scheduler.reserve(ExecutionClass::Finalization)?;
+            let admission = Admission::Handle {
+                handle: HandleId::from_address(handle),
+                lane: HandleOperationLane::Finalize {
+                    kind,
+                    share: share.map(StreamId::from_address),
+                },
+            };
+            Some((slot, scheduler.install(slot, admission, false)?))
+        };
+        let (first, start) = require_some!(finalize(1, FinalizationRequest::Cleanup, Some(100)));
+        assert_eq!(start, AdmissionStart::Admitted);
+        let (same, start) = require_some!(finalize(2, FinalizationRequest::Cleanup, Some(100)));
+        assert_eq!(start, AdmissionStart::HandleTurn);
+        let (_, start) = require_some!(finalize(3, FinalizationRequest::Cleanup, Some(200)));
+        assert_eq!(start, AdmissionStart::Admitted);
+        let (_, start) = require_some!(finalize(4, FinalizationRequest::Close, None));
+        assert_eq!(start, AdmissionStart::Admitted);
+
+        // The first handle's deletion runs in its slot after the release, until it publishes.
+        assert_eq!(scheduler.take_ready(), Some(first));
+        assert!(scheduler.set_phase(first, Phase::Passive));
+        assert_eq!(scheduler.ready_handle_turns(), 0);
+        assert!(scheduler.release_handle_lane(first));
+        assert_eq!(scheduler.ready_handle_turns(), 1_u64 << same.index());
+    }
+
     #[test]
     fn terminal_handle_admission_drains_ordered_work_and_releases() {
         for kind in [FinalizationRequest::Cleanup, FinalizationRequest::Close] {
-            let lane = HandleOperationLane::Finalize(kind);
+            let lane = HandleOperationLane::Finalize { kind, share: None };
             let mut scheduler = initialized_scheduler();
             let handle = HandleId::from_address(1);
             let release = require_some!(scheduler.reserve(ExecutionClass::Release));

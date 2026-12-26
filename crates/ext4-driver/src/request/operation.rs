@@ -76,10 +76,7 @@ pub(crate) use pnp::query_remove;
 /// # Errors
 /// Returns allocation failure while device initialization can still roll back.
 pub(crate) fn prepare_finalization() -> DriverResult<crate::irp::FinalizationPool> {
-    Ok(crate::irp::FinalizationPool::new(
-        cleanup::CleanupOperation::prepare()?,
-        close::prepare()?,
-    ))
+    crate::irp::FinalizationPool::try_new(cleanup::CleanupOperation::prepare, close::prepare)
 }
 
 /// Admission failure that preserves the unique top-level completion authority.

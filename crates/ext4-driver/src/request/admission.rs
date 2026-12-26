@@ -11,7 +11,7 @@ use crate::{
         PreparedOplockControl, PreparedRequest, PreparedSetInformation,
         reactor::{
             AdmittedOperation, CompletionOperation, HandleOperationLane, OperationAdmission,
-            ReactorTarget,
+            ReactorTarget, StreamId,
         },
     },
     kernel::{
@@ -103,14 +103,17 @@ fn finalize(
         }
         let opened = OpenedFileObject::decode(file)?;
         opened.begin_finalization(kind)?;
-        Ok(Some(file.address()))
+        let share = opened
+            .removed_share(kind)
+            .map(|stream| StreamId::from_address(stream.addr().get()));
+        Ok(Some((file.address(), share)))
     });
     match result {
-        Ok(Some(file_object)) => Ok(AdmittedRequest::Operation(AdmittedOperation::new(
+        Ok(Some((file_object, share))) => Ok(AdmittedRequest::Operation(AdmittedOperation::new(
             reserved.activate(owned),
             OperationAdmission::Handle {
                 file_object,
-                lane: HandleOperationLane::Finalize(kind),
+                lane: HandleOperationLane::Finalize { kind, share },
             },
         ))),
         Ok(None) => {

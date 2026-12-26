@@ -1494,6 +1494,16 @@ fn finalization_uses_the_active_file_context_and_preserves_cleanup_ownership()
                 );
                 CloseReleasePlan::CleanedHandle
             };
+            // Only an open that never reached Cleanup still holds a share for Close to remove.
+            let stream = node.file_control_block_address();
+            assert_eq!(
+                opened.removed_share(FinalizationRequest::Cleanup),
+                Some(stream)
+            );
+            assert_eq!(
+                opened.removed_share(FinalizationRequest::Close),
+                cancelled.then_some(stream)
+            );
             opened.begin_finalization(FinalizationRequest::Close)?;
             assert_eq!(
                 opened.admission_state(),

@@ -911,7 +911,7 @@ fn cleanup_cancels_observation_before_terminal_barriers_release() -> Result<(), 
         for kind in [FinalizationRequest::Cleanup, FinalizationRequest::Close] {
             install(
                 ExecutionClass::Finalization,
-                HandleOperationLane::Finalize(kind),
+                HandleOperationLane::Finalize { kind, share: None },
             )?;
             assert!(reactor.drive_ready_operations());
             if kind == FinalizationRequest::Cleanup {
@@ -1004,22 +1004,27 @@ fn queued_finalization_waits_for_flush_and_reuses_both_reserves() -> Result<(), 
 
                 let mut irps = [wdk_sys::IRP::default(); 4];
                 let mut stacks = [wdk_sys::IO_STACK_LOCATION::default(); 4];
-                for ((irp, stack), major) in irps.iter_mut().zip(&mut stacks).zip([
+                let mut requests = irps.iter_mut().zip(&mut stacks).zip([
                     DispatchMajor::SetEa,
                     DispatchMajor::Cleanup,
                     DispatchMajor::Cleanup,
                     DispatchMajor::Close,
-                ]) {
-                    let status = unsafe {
-                        // SAFETY: Every request has distinct storage retained through Close.
-                        queue_request(reactor, irp, stack, file_object.as_ptr(), major)
-                    }?;
-                    assert_eq!(status, wdk_sys::STATUS_PENDING);
-                }
+                ]);
+                let mut queue = |count| {
+                    for ((irp, stack), major) in requests.by_ref().take(count) {
+                        let status = unsafe {
+                            // SAFETY: Every request has distinct storage retained through Close.
+                            queue_request(reactor, irp, stack, file_object.as_ptr(), major)
+                        }?;
+                        assert_eq!(status, wdk_sys::STATUS_PENDING);
+                    }
+                    Ok::<_, DriverError>(())
+                };
+                queue(2)?;
                 // Cleanup cancels queued ordinary work, but cannot preempt the preceding flush.
                 assert!(reactor.admit_pending_requests());
                 assert_eq!(reactor.ordinary_pending.load(Ordering::Acquire), 0);
-                assert_eq!(reactor.terminal_pending.load(Ordering::Acquire), 2);
+                assert_eq!(reactor.terminal_pending.load(Ordering::Acquire), 0);
                 assert!(!reactor.admit_pending_requests());
                 assert!(!reactor.drive_ready_operations());
                 assert_eq!(file.Flags & wdk_sys::FO_CLEANUP_COMPLETE, 0);
@@ -1031,7 +1036,9 @@ fn queued_finalization_waits_for_flush_and_reuses_both_reserves() -> Result<(), 
                 assert!(!file.FsContext2.is_null());
                 assert!(!reactor.has_active());
 
-                // The repeated Cleanup is rejected inline. Close takes the same slot immediately.
+                // The I/O Manager sends Close only after Cleanup has completed. A repeated Cleanup
+                // is rejected inline and returns its continuation.
+                queue(2)?;
                 assert!(reactor.admit_pending_requests());
                 assert_eq!(reactor.terminal_pending.load(Ordering::Acquire), 0);
                 assert!(reactor.drive_ready_operations());

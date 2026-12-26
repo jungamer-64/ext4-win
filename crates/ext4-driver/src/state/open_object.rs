@@ -2029,6 +2029,22 @@ impl<'owner> OpenedFileObject<'owner> {
         Ok(())
     }
 
+    /// Stream whose active share claim this terminal request removes. A Close removes one only
+    /// for a cancelled open, because every other handle gave up its claim in Cleanup.
+    pub(crate) fn removed_share(
+        &self,
+        kind: FinalizationRequest,
+    ) -> Option<NonNull<FileControlBlock>> {
+        let Self::Node(opened) = self else {
+            return None;
+        };
+        let removes = match kind {
+            FinalizationRequest::Cleanup => true,
+            FinalizationRequest::Close => !opened.file_object.cleanup_complete(),
+        };
+        removes.then(|| opened.file_control_block_address())
+    }
+
     /// Uses the volume-open flag to select the node or direct-volume decoder.
     ///
     /// # Errors

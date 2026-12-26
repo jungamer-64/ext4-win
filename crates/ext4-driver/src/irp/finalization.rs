@@ -1,6 +1,7 @@
-//! Preallocated continuations for the single non-cancellable handle-finalization lane.
+//! Preallocated storage for the bounded, non-cancellable handle-finalization slots.
 
-use super::{OwnedIrp, reactor::CompletionOperation};
+use super::{OwnedIrp, reactor::CompletionOperation, scheduler::FINALIZATION_CAPACITY};
+use crate::kernel::{fatal::KernelWideInconsistency, status::DriverResult};
 use alloc::boxed::Box;
 use core::fmt;
 
@@ -21,48 +22,91 @@ pub(crate) enum FinalizationRequest {
     Close,
 }
 
-/// One continuation per terminal boundary, prepared before the reactor is published.
+/// One resource for every finalization slot. A slot takes at most one and returns it before
+/// retiring, so a reserved slot always finds its resource without allocating.
+#[derive(Debug)]
+pub(super) struct FinalizationReserve<T>([Option<T>; FINALIZATION_CAPACITY]);
+
+impl<T> FinalizationReserve<T> {
+    /// Prepares the full budget before the reactor is published.
+    /// # Errors
+    /// Returns the first preparation failure; earlier resources are released with the reserve.
+    pub(super) fn try_new(mut prepare: impl FnMut() -> DriverResult<T>) -> DriverResult<Self> {
+        let mut reserve = Self([const { None }; FINALIZATION_CAPACITY]);
+        for entry in &mut reserve.0 {
+            *entry = Some(prepare()?);
+        }
+        Ok(reserve)
+    }
+
+    /// Transfers one idle resource to the slot that was reserved for it.
+    pub(super) fn take(&mut self) -> T {
+        self.0.iter_mut().find_map(Option::take).unwrap_or_else(|| {
+            KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
+        })
+    }
+
+    /// Returns a slot's idle resource before that slot can be reserved again.
+    pub(super) fn restore(&mut self, resource: T) {
+        let Some(entry) = self.0.iter_mut().find(|entry| entry.is_none()) else {
+            KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
+        };
+        *entry = Some(resource);
+    }
+
+    /// Releases every resource after the actor has joined and no slot holds one.
+    #[cfg(not(test))]
+    pub(super) fn release(&mut self) {
+        for entry in &mut self.0 {
+            drop(entry.take());
+        }
+    }
+}
+
+/// Continuations of both terminal boundaries. Every slot can hold either kind, so each kind
+/// has the full slot budget.
 #[derive(Debug)]
 pub(crate) struct FinalizationPool {
-    /// Present only while no Cleanup owns this reusable continuation.
-    cleanup: Option<Box<dyn FinalizationOperation>>,
-    /// Present only while no Close owns this reusable continuation.
-    close: Option<Box<dyn FinalizationOperation>>,
+    /// Idle Cleanup continuations.
+    cleanup: FinalizationReserve<Box<dyn FinalizationOperation>>,
+    /// Idle Close continuations.
+    close: FinalizationReserve<Box<dyn FinalizationOperation>>,
 }
 
 impl FinalizationPool {
-    /// Takes ownership of prepared continuations without publishing native effects.
-    pub(crate) fn new(
-        cleanup: Box<dyn FinalizationOperation>,
-        close: Box<dyn FinalizationOperation>,
-    ) -> Self {
-        Self {
-            cleanup: Some(cleanup),
-            close: Some(close),
+    /// Prepares every continuation without publishing native effects.
+    /// # Errors
+    /// Returns the first continuation allocation failure.
+    pub(crate) fn try_new(
+        cleanup: impl FnMut() -> DriverResult<Box<dyn FinalizationOperation>>,
+        close: impl FnMut() -> DriverResult<Box<dyn FinalizationOperation>>,
+    ) -> DriverResult<Self> {
+        Ok(Self {
+            cleanup: FinalizationReserve::try_new(cleanup)?,
+            close: FinalizationReserve::try_new(close)?,
+        })
+    }
+
+    /// Selects the reserve of one terminal boundary.
+    fn reserve(
+        &mut self,
+        kind: FinalizationRequest,
+    ) -> &mut FinalizationReserve<Box<dyn FinalizationOperation>> {
+        match kind {
+            FinalizationRequest::Cleanup => &mut self.cleanup,
+            FinalizationRequest::Close => &mut self.close,
         }
     }
+
     /// The actor reserves the exact continuation before closing the handle gate. A rejected
     /// request must return it unused. Accepted requests return it at terminal completion.
     pub(crate) fn take(&mut self, kind: FinalizationRequest) -> Box<dyn FinalizationOperation> {
-        let slot = match kind {
-            FinalizationRequest::Cleanup => &mut self.cleanup,
-            FinalizationRequest::Close => &mut self.close,
-        };
-        slot.take().unwrap_or_else(|| {
-            crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()
-                .bugcheck()
-        })
+        self.reserve(kind).take()
     }
+
     /// Restores a cleared continuation before the request releases its execution slot.
     pub(crate) fn restore(&mut self, operation: Box<dyn FinalizationOperation>) {
-        let slot = match operation.kind() {
-            FinalizationRequest::Cleanup => &mut self.cleanup,
-            FinalizationRequest::Close => &mut self.close,
-        };
-        if slot.replace(operation).is_some() {
-            crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()
-                .bugcheck();
-        }
+        self.reserve(operation.kind()).restore(operation);
     }
 }
 
@@ -135,18 +179,21 @@ mod tests {
             release: fn(&mut OwnedIrp, FinalizationRequest) -> DriverResult<()>,
         ) -> DriverResult<Self> {
             let prepare = |kind| {
-                crate::memory::boxed_try_with(|| {
-                    Ok(ReleasedHandle {
-                        kind,
-                        request: None,
-                        release,
+                move || {
+                    crate::memory::boxed_try_with(|| {
+                        Ok(ReleasedHandle {
+                            kind,
+                            request: None,
+                            release,
+                        })
                     })
-                })
+                    .map(|operation| -> Box<dyn FinalizationOperation> { operation })
+                }
             };
-            Ok(Self::new(
-                prepare(FinalizationRequest::Cleanup)?,
-                prepare(FinalizationRequest::Close)?,
-            ))
+            Self::try_new(
+                prepare(FinalizationRequest::Cleanup),
+                prepare(FinalizationRequest::Close),
+            )
         }
     }
 

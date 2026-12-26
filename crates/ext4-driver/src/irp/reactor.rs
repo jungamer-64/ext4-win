@@ -83,7 +83,7 @@ use super::scheduler::{
     Admission as SchedulerAdmission, AdmissionStart, CancelDisposition, HandleId, IntentDisposition,
 };
 pub(crate) use super::scheduler::{
-    Barrier, HandleOperationLane, IntentRequest, MAX_OPERATIONS, WaitCondition,
+    Barrier, HandleOperationLane, IntentRequest, MAX_OPERATIONS, StreamId, WaitCondition,
 };
 use super::scheduler::{ExecutionClass, Phase, Scheduler, SlotId};
 use super::{CancelDestination, CancelTarget, PendingInbox};
@@ -999,11 +999,12 @@ pub(crate) struct CompletionReactor {
     finalization_queue: FinalizationQueue,
     /// Actor-owned terminal statuses awaiting an available outer notification worker.
     deferred_notification_head: UnsafeCell<LIST_ENTRY>,
-    /// Single actor-owned mandatory-release continuation reserve.
+    /// Actor-owned mandatory-release continuations, one of each kind per finalization slot.
     finalization: UnsafeCell<super::FinalizationPool>,
-    /// Preallocated private-cache-map work storage for the finalization execution lane.
+    /// Preallocated native-release work storage, one per finalization slot.
     #[cfg(not(test))]
-    finalization_work: UnsafeCell<Option<Box<PassiveWorkEnvelope>>>,
+    finalization_work:
+        UnsafeCell<super::finalization::FinalizationReserve<Box<PassiveWorkEnvelope>>>,
     /// One-shot journal-handle close storage, allocated before mounted-device publication.
     /// Aborted preparations retain it; terminal close consumes it without post-durability allocation.
     #[cfg(not(test))]
@@ -1292,7 +1293,11 @@ impl CompletionReactor {
 
         if let OperationAdmission::Handle {
             file_object,
-            lane: HandleOperationLane::Finalize(super::FinalizationRequest::Cleanup),
+            lane:
+                HandleOperationLane::Finalize {
+                    kind: super::FinalizationRequest::Cleanup,
+                    ..
+                },
         } = admission
         {
             self.cancel_active_ordinary_for_cleanup(index, file_object);
