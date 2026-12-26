@@ -1891,6 +1891,10 @@ mod tests {
 
     /// A staged tree compiles only when every module that a source names by path is staged too.
     #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "an unreadable source tree propagates to the harness while assertions name the source whose module is missing from the listing"
+    )]
     fn source_listing_covers_modules_named_by_path() -> TaskResult<()> {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
