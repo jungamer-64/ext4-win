@@ -392,6 +392,23 @@ exits with status 1 when a request fails or is not implemented.
 
 ## Ext4 durability and interoperability
 
+A change succeeds once it has joined the running journal transaction and later
+requests observe it. That success does not promise durability: a crash can lose
+recent successful changes. Recovery restores the metadata of whole transactions
+only, and file data is written before the metadata that makes it reachable is
+committed. Data overwritten in place is not atomic across a crash.
+
+The [journal schedule](crates/ext4-driver/src/state/volume_runtime/journal.rs)
+bounds how long a change stays uncommitted when no caller waits for it. Success
+does promise durability for `FlushFileBuffers`, which covers every change that
+succeeded before it, for write-through handles, and for volume lock, dismount and
+shutdown. Clusters freed by a change are reused only after a checkpoint, so
+replay cannot overwrite their new contents.
+
+If a commit fails after its changes were reported as successful, the volume
+rejects waiting flushes and later changes until a new mount recovers the last
+durable transaction.
+
 Interoperability uses e2fsprogs as an independent oracle on newly formatted or
 freshly copied images. Linux-local fixture mutations run an executable built
 from current source, including when invoked through WSL. Tested profiles and
@@ -400,9 +417,9 @@ and [orphan recovery cases](tools/xtask/src/interop/scenarios/orphan.rs).
 
 External-journal crash recovery is accepted only when `e2fsck -f` is clean and
 the observable namespace, content, links, xattrs, and allocation state are
-wholly old or wholly new before commit durability. After the commit's journal
-flush succeeds, recovery must retain the complete new state, including when
-the flush acknowledgement is lost. Interrupted orphan recovery must checkpoint tracker
+wholly before or wholly after the interrupted transaction. After the commit's
+journal flush succeeds, recovery must retain the complete new state, including
+when the flush acknowledgement is lost. Interrupted orphan recovery must checkpoint tracker
 cleanup before remount publication; clean close must leave an `e2fsck`-clean
 allocation and namespace endpoint.
 
@@ -429,8 +446,8 @@ bundle to the same source snapshot throughout verification and signing.
 Session preparation verifies the artifact independently. Release evidence
 requires passing source checks for the snapshot recorded in the bundle.
 The [reachability audit](tools/production-reachability/src/main.rs) checks
-allocation-free durable publication and required native entry points. Live
-behavior requires separate execution.
+allocation-free publication of accepted and committed changes, and required native
+entry points. Live behavior requires separate execution.
 
 Successful bundles are atomically published below
 `target/verified-production/<artifact-id>/`, with a manifest binding the produced
