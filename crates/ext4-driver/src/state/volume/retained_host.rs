@@ -32,6 +32,20 @@ use ext4_core::{
     WriteAdmission, WrittenMutation,
 };
 
+/// Counts one direct-volume open whose share claim is gone, and returns its detached contexts.
+/// Native share admission needs the I/O Manager, so the fixture starts after Cleanup.
+pub(crate) fn closed_volume_handle(
+    access: &mut MountedVolumeAccess<'_>,
+) -> DriverResult<ClosedHandle> {
+    let handle = Box::try_new(OpenedVolumeHandle::new(RawVolumeAccess::MetadataOnly))
+        .map_err(|_| DriverError::InsufficientResources)?;
+    access.volume_control.volume_file_objects = 1;
+    Ok(ClosedHandle::Volume {
+        volume: access.file_object_owner(),
+        handle: NonNull::from(Box::leak(handle)),
+    })
+}
+
 /// Runs one committed actor pass with real lower completion boundaries.
 fn read<R>(
     access: &mut MountedVolumeAccess<'_>,

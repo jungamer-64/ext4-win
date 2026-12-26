@@ -133,9 +133,8 @@ pub(super) fn irp_status(irp: &wdk_sys::IRP) -> wdk_sys::NTSTATUS {
     clippy::expect_used,
     reason = "terminal admission requires a prepared finalization pool and a captured IRP with a live file object"
 )]
-fn context_free_close_completes_and_cleanup_returns_the_irp_to_its_caller()
--> Result<(), DriverError> {
-    use crate::request::admission::{AdmittedRequest, admit_owned};
+fn context_free_finalization_returns_the_irp_to_its_caller() {
+    use crate::request::admission::admit_owned;
 
     let mut raw_device = wdk_sys::DEVICE_OBJECT::default();
     let device = kernel_device_fixture(&mut raw_device).expect("fixture device is live");
@@ -143,7 +142,7 @@ fn context_free_close_completes_and_cleanup_returns_the_irp_to_its_caller()
         crate::administration::ControlCatalog::empty(),
     );
     let mut finalization = crate::request::operation::prepare_finalization()
-        .expect("the fixture prepares a finalization reserve before dispatching close");
+        .expect("the fixture prepares a finalization reserve before dispatching cleanup");
     for flags in [0, wdk_sys::FO_CLEANUP_COMPLETE, wdk_sys::FO_VOLUME_OPEN] {
         let mut file = wdk_sys::FILE_OBJECT {
             Flags: flags,
@@ -151,7 +150,6 @@ fn context_free_close_completes_and_cleanup_returns_the_irp_to_its_caller()
         };
         for (major, file_present) in [
             (super::DispatchMajor::Close, false),
-            (super::DispatchMajor::Close, true),
             (super::DispatchMajor::Cleanup, true),
         ] {
             let mut stack = wdk_sys::IO_STACK_LOCATION {
@@ -194,25 +192,17 @@ fn context_free_close_completes_and_cleanup_returns_the_irp_to_its_caller()
                 crate::kernel::operational_trace::OperationalTrace::host_test(),
                 &mut finalization,
             );
-            let (completion, expected) = if major == super::DispatchMajor::Cleanup {
-                let failure = admitted.expect_err("cleanup requires a handle context");
-                let (error, owned) = failure.into_parts();
-                assert_eq!(error, DriverError::InvalidParameter);
-                assert_eq!(irp_status(&irp), wdk_sys::STATUS_PENDING);
-                (owned.prepare_result(Err(error)), STATUS_INVALID_PARAMETER)
-            } else {
-                let Ok(AdmittedRequest::Complete(completion)) = admitted else {
-                    return Err(DriverError::InternalInvariantViolation);
-                };
-                (completion, wdk_sys::STATUS_SUCCESS)
-            };
-            assert_eq!(irp_status(&irp), expected);
-            assert_eq!(completion.notify(), expected);
-            assert_eq!(irp_status(&irp), expected);
+            let failure = admitted.expect_err("cleanup requires a handle context");
+            let (error, owned) = failure.into_parts();
+            assert_eq!(error, DriverError::InvalidParameter);
+            assert_eq!(irp_status(&irp), wdk_sys::STATUS_PENDING);
+            let completion = owned.prepare_result(Err(error));
+            assert_eq!(irp_status(&irp), STATUS_INVALID_PARAMETER);
+            assert_eq!(completion.notify(), STATUS_INVALID_PARAMETER);
+            assert_eq!(irp_status(&irp), STATUS_INVALID_PARAMETER);
             assert!(file.FsContext.is_null() && file.FsContext2.is_null());
         }
     }
-    Ok(())
 }
 
 #[test]

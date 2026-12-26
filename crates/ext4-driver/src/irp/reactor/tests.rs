@@ -270,15 +270,21 @@ fn terminal_queue_survives_deep_ordinary_backlog_and_cleanup_cancellation()
                 // SAFETY: Each request has distinct storage retained through the terminal pass.
                 queue_request(reactor, irp, stack, object, major)
             }?;
-            assert_eq!(status, wdk_sys::STATUS_PENDING);
+            // Neither file has contexts, so its Close owes the actor nothing.
+            let expected = if major == DispatchMajor::Close {
+                wdk_sys::STATUS_SUCCESS
+            } else {
+                wdk_sys::STATUS_PENDING
+            };
+            assert_eq!(status, expected);
         }
-        assert_eq!(reactor.terminal_pending.load(Ordering::Acquire), 4);
+        assert_eq!(reactor.terminal_pending.load(Ordering::Acquire), 2);
         reactor.cancel_pending_ordinary(file);
-        assert_eq!(reactor.terminal_pending.load(Ordering::Acquire), 4);
+        assert_eq!(reactor.terminal_pending.load(Ordering::Acquire), 2);
         assert_eq!(reactor.ordinary_pending.load(Ordering::Acquire), BACKLOG);
 
-        // During drain only the terminal lane can run. Neither file has contexts. Both
-        // immediate outcomes must free the reserve and slot for the next pair in this pass.
+        // During drain only the terminal lane can run. Each rejected Cleanup must
+        // free the reserve and slot for the next one in this pass.
         reactor.with_scheduler(super::Scheduler::begin_drain);
         assert!(reactor.admit_pending_requests());
         assert!(!reactor.admit_pending_requests());
@@ -937,7 +943,7 @@ fn release_directory(
     owned: &mut super::OwnedIrp,
     kind: FinalizationRequest,
 ) -> Result<(), DriverError> {
-    use crate::state::{CleanupStart, CloseReleasePlan, OpenedObject};
+    use crate::state::{CleanupStart, OpenedObject};
 
     assert!(matches!(
         owned.actor_request(),
@@ -953,10 +959,7 @@ fn release_directory(
                 file.mark_cleanup_complete();
             }
             FinalizationRequest::Close => {
-                assert_eq!(
-                    opened.close_release_plan(file.close_kind_or_bugcheck()),
-                    CloseReleasePlan::CleanedHandle
-                );
+                opened.finish_cancelled_close();
                 let _contexts = opened.take_node_contexts();
             }
         }
@@ -969,13 +972,14 @@ fn release_directory(
 #[test]
 #[expect(
     clippy::panic_in_result_fn,
-    reason = "each handle must receive exactly one cleanup and close turn in FIFO order"
+    reason = "each handle must receive one cleanup turn, then surrender its contexts to one release"
 )]
 #[expect(
     unsafe_code,
     reason = "the synchronous actor returns every fixture IRP before its file and stack are released"
 )]
-fn queued_finalization_waits_for_flush_and_reuses_both_reserves() -> Result<(), DriverError> {
+fn cleanup_waits_for_flush_and_cleaned_close_completes_without_the_actor() -> Result<(), DriverError>
+{
     use super::DispatchMajor;
     with_actor(|reactor| {
         let pool = crate::irp::FinalizationPool::for_test(release_directory)?;
@@ -1002,14 +1006,25 @@ fn queued_finalization_waits_for_flush_and_reuses_both_reserves() -> Result<(), 
                 assert!(reactor.drive_ready_operations());
                 assert_eq!(observed.try_recv(), Ok(Observed::Admitted));
 
-                let mut irps = [wdk_sys::IRP::default(); 4];
-                let mut stacks = [wdk_sys::IO_STACK_LOCATION::default(); 4];
+                let mut irps = [wdk_sys::IRP::default(); 3];
+                let mut stacks = [wdk_sys::IO_STACK_LOCATION::default(); 3];
                 let mut requests = irps.iter_mut().zip(&mut stacks).zip([
                     DispatchMajor::SetEa,
                     DispatchMajor::Cleanup,
                     DispatchMajor::Cleanup,
-                    DispatchMajor::Close,
                 ]);
+                let mut close_irp = wdk_sys::IRP::default();
+                let mut close_stack = wdk_sys::IO_STACK_LOCATION::default();
+                let mut close = || unsafe {
+                    // SAFETY: The Close IRP has distinct storage and completes before returning.
+                    queue_request(
+                        reactor,
+                        &mut close_irp,
+                        &mut close_stack,
+                        file_object.as_ptr(),
+                        DispatchMajor::Close,
+                    )
+                };
                 let mut queue = |count| {
                     for ((irp, stack), major) in requests.by_ref().take(count) {
                         let status = unsafe {
@@ -1036,25 +1051,85 @@ fn queued_finalization_waits_for_flush_and_reuses_both_reserves() -> Result<(), 
                 assert!(!file.FsContext2.is_null());
                 assert!(!reactor.has_active());
 
-                // The I/O Manager sends Close only after Cleanup has completed. A repeated Cleanup
-                // is rejected inline and returns its continuation.
-                queue(2)?;
+                // A repeated Cleanup is rejected inline and returns its continuation.
+                queue(1)?;
                 assert!(reactor.admit_pending_requests());
                 assert_eq!(reactor.terminal_pending.load(Ordering::Acquire), 0);
-                assert!(reactor.drive_ready_operations());
+                assert!(!reactor.has_active());
+
+                // Close finishes in its dispatch and leaves the contexts to the actor.
+                let contexts = file.FsContext2;
+                assert_eq!(close()?, wdk_sys::STATUS_SUCCESS);
+                assert_eq!(reactor.terminal_pending.load(Ordering::Acquire), 0);
                 assert!(!reactor.has_active());
                 assert!(file.FsContext.is_null());
                 assert!(file.FsContext2.is_null());
                 assert!(file.SectionObjectPointer.is_null());
+                let mut released = reactor.closed_handles.take();
+                assert!(matches!(
+                    released.next(),
+                    Some(crate::state::ClosedHandle::Node { handle, .. })
+                        if handle.as_ptr().cast() == contexts
+                ));
+                assert!(released.next().is_none());
+                assert!(!reactor.release_closed_handles());
                 assert_eq!(
                     irps.each_ref().map(irp_status),
                     [
                         wdk_sys::STATUS_CANCELLED,
                         wdk_sys::STATUS_SUCCESS,
                         DriverError::FileClosed.ntstatus(),
-                        wdk_sys::STATUS_SUCCESS,
                     ]
                 );
+                assert_eq!(irp_status(&close_irp), wdk_sys::STATUS_SUCCESS);
+                Ok(())
+            })?;
+        }
+        Ok(())
+    })
+}
+
+/// # Errors
+/// Propagates reactor, directory and IRP setup failures.
+#[test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "the FILE_OBJECT address must stay reserved until the actor removes the share claim"
+)]
+#[expect(
+    unsafe_code,
+    reason = "the synchronous actor returns the fixture IRP before its file and stack are released"
+)]
+fn cancelled_open_keeps_its_file_object_until_the_actor_releases_the_share()
+-> Result<(), DriverError> {
+    use super::DispatchMajor;
+    with_actor(|reactor| {
+        let pool = crate::irp::FinalizationPool::for_test(release_directory)?;
+        reactor.with_finalization(|current| *current = pool);
+        // More rounds than finalization slots, so every continuation must return to its reserve.
+        for _ in 0..8 {
+            crate::state::with_test_directory(|file| {
+                file.Flags |= wdk_sys::FO_FILE_OPEN_CANCELLED;
+                let mut irp = wdk_sys::IRP::default();
+                let mut stack = wdk_sys::IO_STACK_LOCATION::default();
+                let status = unsafe {
+                    // SAFETY: The file, IRP and stack outlive the actor turn that completes them.
+                    queue_request(
+                        reactor,
+                        &mut irp,
+                        &mut stack,
+                        core::ptr::from_mut(file),
+                        DispatchMajor::Close,
+                    )
+                }?;
+                assert_eq!(status, wdk_sys::STATUS_PENDING);
+                assert!(reactor.closed_handles.is_empty());
+                assert!(!file.FsContext2.is_null());
+                assert!(reactor.admit_pending_requests());
+                assert!(reactor.drive_ready_operations());
+                assert!(!reactor.has_active());
+                assert!(file.FsContext2.is_null());
+                assert_eq!(irp_status(&irp), wdk_sys::STATUS_SUCCESS);
                 Ok(())
             })?;
         }
@@ -1152,6 +1227,76 @@ impl super::PreparedPublication for PublishingOperation {
         assert!(self.events.send(Observed::Published).is_ok());
         super::PublicationOutcome::Published(OperationTransition::Retired)
     }
+}
+
+/// # Errors
+/// Propagates mount, handle and IRP setup failures.
+#[test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "a dismounted volume must outlive every closed handle and retire after the last one"
+)]
+#[expect(
+    unsafe_code,
+    reason = "the fixture files and IRP outlive the one actor pass that uses their addresses"
+)]
+fn admission_releases_closed_handles_that_retain_a_dismounted_volume() -> Result<(), DriverError> {
+    use crate::state::{StorageSubmissionSource, VolumeCloseTarget, VolumeRetirement};
+    crate::state::with_mounted_volume(|mounted| {
+        with_mounted_host_actor(mounted, |MountedHostActor(reactor)| {
+            let mut file = wdk_sys::FILE_OBJECT::default();
+            let owner = unsafe {
+                // SAFETY: The local FILE_OBJECT outlives every use of its address here.
+                super::KernelFileObject::from_raw(core::ptr::from_mut(&mut file))
+            }
+            .ok_or(DriverError::InvalidParameter)?;
+            let closed = reactor.with_mounted_access(|access| {
+                let closed = crate::state::closed_volume_handle(access)?;
+                // An unhealthy session ends without the lower writes of a clean close.
+                access.record_durability_unknown();
+                let preparation =
+                    access.prepare_volume_close(VolumeCloseTarget::Dismount(owner))?;
+                let transition = access.seal_volume_close(preparation)?;
+                access.abandon_session();
+                assert!(access.finish_abandoned_session().is_none());
+                let ended =
+                    access.finish_volume_close(transition, Err(DriverError::VolumeDismounted));
+                assert_eq!(ended.result, Err(DriverError::VolumeDismounted));
+                assert!(
+                    access
+                        .authorize_storage_submission(StorageSubmissionSource::Filesystem)
+                        .is_err()
+                );
+                Ok::<_, DriverError>(closed)
+            })?;
+            reactor.closed_handles.push(closed);
+            let retirement =
+                || reactor.with_mounted_access(|access| access.recheck_terminal_retirement());
+            assert_eq!(retirement(), VolumeRetirement::Retained);
+
+            // The next admitted request finds the handle gone, whatever that request does.
+            let mut next = wdk_sys::FILE_OBJECT::default();
+            let mut irp = wdk_sys::IRP::default();
+            let mut stack = wdk_sys::IO_STACK_LOCATION::default();
+            let status = unsafe {
+                // SAFETY: The file, IRP and stack outlive the admission pass that completes them.
+                queue_request(
+                    reactor,
+                    &mut irp,
+                    &mut stack,
+                    core::ptr::from_mut(&mut next),
+                    super::DispatchMajor::Cleanup,
+                )
+            }?;
+            assert_eq!(status, wdk_sys::STATUS_PENDING);
+            assert!(reactor.admit_pending_requests());
+            assert_eq!(irp_status(&irp), wdk_sys::STATUS_INVALID_PARAMETER);
+            assert!(reactor.closed_handles.is_empty());
+            assert_eq!(retirement(), VolumeRetirement::Start);
+            assert_eq!(retirement(), VolumeRetirement::Retained);
+            Ok(())
+        })
+    })
 }
 
 /// # Errors

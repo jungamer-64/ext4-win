@@ -18,7 +18,8 @@ pub(crate) trait FinalizationOperation: fmt::Debug + Send + 'static {
 pub(crate) enum FinalizationRequest {
     /// Releases handle resources while shared stream storage remains live until Close.
     Cleanup,
-    /// Reclaims FILE_OBJECT contexts after all prior handle work has drained.
+    /// Removes the share claim and contexts of a cancelled open, which never received Cleanup.
+    /// The Close of a cleaned handle completes in its dispatch and does not enter the queue.
     Close,
 }
 

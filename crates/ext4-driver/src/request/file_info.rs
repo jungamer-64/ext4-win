@@ -25,7 +25,7 @@ use crate::irp::{
 use crate::kernel::status::{DriverError, DriverResult};
 use crate::memory::{self, DriverVec};
 use crate::state::{
-    AutomaticTimeUpdate, CleanupStart, CloseReleasePlan, DeleteReadonlyPolicy, DirectoryChange,
+    AutomaticTimeUpdate, CleanupStart, ClosedHandle, DeleteReadonlyPolicy, DirectoryChange,
     DirectoryChangeAction, DirectoryCursor, DirectoryNotificationRegistration, DirectoryPattern,
     DirectoryScanKind, DirectoryScanPlan, FileCleanupDisposition, FileControlBlock,
     FileDeleteTarget, HandleReleaseGeneration, HandleTimestampPolicy, LinkDeletionInformation,
@@ -33,7 +33,7 @@ use crate::state::{
     OpenedFileObject, OpenedLocation, OpenedObject, OpenedRegularFile, PagingStreamLease,
     PendingFileDeletion, PreparedFilePositionPublication, PreparedLinkRename,
     PreparedStreamDeletion, RawVolumeOperationKind, RawVolumeTarget, VolumeHandleCleanup,
-    VolumeRetirement, release_cancelled_file_control_block, release_file_control_block,
+    release_cancelled_file_control_block, release_file_control_block,
 };
 use crate::wire::{LittleEndianInput, LittleEndianOutput, WireByteLen, WireOffset, WireRange};
 

@@ -96,12 +96,12 @@ impl CapturedFileReference {
 #[cfg(not(test))]
 impl Drop for CapturedFileReference {
     /// The request completes on the reactor, and user mode may already have closed the handle,
-    /// leaving this as the last reference. Deleting the object here would send a synchronous
-    /// IRP_MJ_CLOSE to the same volume from the thread that must process it, so the deletion
-    /// runs on a system worker.
+    /// leaving this as the last reference. Deleting the object here would send IRP_MJ_CLOSE
+    /// through every filter of its volume, which need not be this one, and stall the reactor
+    /// until they return. The deletion runs on a system worker instead.
     #[expect(
         unsafe_code,
-        reason = "deferred dereference avoids making the reactor wait on its own close when the captured file reference is last"
+        reason = "deferred dereference keeps the close path of other drivers off the reactor when the captured file reference is last"
     )]
     fn drop(&mut self) {
         unsafe {

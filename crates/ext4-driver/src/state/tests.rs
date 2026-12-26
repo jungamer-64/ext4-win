@@ -28,13 +28,13 @@ use crate::kernel::fatal::KernelWideInconsistency;
 use crate::kernel::status::DriverError;
 
 use super::{
-    CleanupStart, CloseReleasePlan, ControlDeviceLifecycle, ControlDevicePhase, DataTransferMode,
-    DeviceExtensionKind, DirectoryPattern, DismountedAccess, DriverDeviceKind, FileControlBlock,
-    FileControlBlockLedger, FileControlBlockOpenState, FileObjectCloseKind, HandleDeletion,
-    HandleLifecycleState, KernelDevice, KernelFileObject, MountedVolumeState, NativeFileByteRange,
-    NativeResidencyRecheck, NoIntermediateTransfer, OpenedDirectory, OpenedFileObject,
-    OpenedHandle, OpenedLocation, OpenedNodeMode, OpenedObject, OpenedRegularFile,
-    OpenedVolumeHandle, RawExtentPolicy, RawVolumeAccess, RawVolumeIoPermit,
+    CleanupStart, CloseReleasePlan, ClosedHandle, ControlDeviceLifecycle, ControlDevicePhase,
+    DataTransferMode, DeviceExtensionKind, DirectoryPattern, DismountedAccess, DriverDeviceKind,
+    FileControlBlock, FileControlBlockLedger, FileControlBlockOpenState, FileObjectCloseKind,
+    HandleDeletion, HandleLifecycleState, KernelDevice, KernelFileObject, MountedVolumeState,
+    NativeFileByteRange, NativeResidencyRecheck, NoIntermediateTransfer, OpenedDirectory,
+    OpenedFileObject, OpenedHandle, OpenedLocation, OpenedNodeMode, OpenedObject,
+    OpenedRegularFile, OpenedVolumeHandle, RawExtentPolicy, RawVolumeAccess, RawVolumeIoPermit,
     RawVolumeOperationKind, RawWriteOutcome, RetirementAdmission, StreamLifetimeState,
     TransferBufferAlignment, TransferSectorSize, UninitializedFileObject, VolumeCloseTarget,
     VolumeControlBlock, VolumeHandleCleanup, VolumeRetirement, select_close_release_plan,
@@ -1472,9 +1472,7 @@ fn finalization_uses_the_active_file_context_and_preserves_cleanup_ownership()
             let OpenedFileObject::Node(node) = &opened else {
                 return Err(DriverError::ObjectTypeMismatch);
             };
-            let expected = if cancelled {
-                CloseReleasePlan::CancelledOpen
-            } else {
+            if !cancelled {
                 opened.begin_finalization(FinalizationRequest::Cleanup)?;
                 assert_eq!(
                     opened.admission_state(),
@@ -1492,27 +1490,29 @@ fn finalization_uses_the_active_file_context_and_preserves_cleanup_ownership()
                     opened.admission_state(),
                     HandleLifecycleState::CleanedHandle
                 );
-                CloseReleasePlan::CleanedHandle
-            };
-            // Only an open that never reached Cleanup still holds a share for Close to remove.
+            }
             let stream = node.file_control_block_address();
-            assert_eq!(
-                opened.removed_share(FinalizationRequest::Cleanup),
-                Some(stream)
-            );
-            assert_eq!(
-                opened.removed_share(FinalizationRequest::Close),
-                cancelled.then_some(stream)
-            );
+            assert_eq!(opened.removed_share(), Some(stream));
+            if !cancelled {
+                assert!(matches!(
+                    opened.detach_cleaned(),
+                    Some(ClosedHandle::Node { fcb, .. }) if fcb == stream
+                ));
+                assert!(active.has_no_file_system_contexts());
+                return Ok(());
+            }
+            // The contexts stay attached until the reactor has removed the share claim.
+            assert!(opened.detach_cleaned().is_none());
+            let opened = OpenedFileObject::decode(active)?;
             opened.begin_finalization(FinalizationRequest::Close)?;
             assert_eq!(
                 opened.admission_state(),
                 HandleLifecycleState::ClosingHandle
             );
-            assert_eq!(
-                node.close_release_plan(active.close_kind_or_bugcheck()),
-                expected
-            );
+            let OpenedFileObject::Node(node) = &opened else {
+                return Err(DriverError::ObjectTypeMismatch);
+            };
+            node.finish_cancelled_close();
             assert_eq!(opened.admission_state(), HandleLifecycleState::ClosedHandle);
             Ok(())
         };

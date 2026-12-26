@@ -761,15 +761,13 @@ impl MountedVolumeDevice {
     }
 
     /// Queues the preallocated work item that retires this device after its actor returns.
+    #[cfg(not(test))]
     pub(crate) fn schedule_retirement(device: KernelDevice) {
-        let work_item = Self::retirement_work_item(device);
-        #[cfg(not(test))]
-        queue_retirement_work_item(work_item);
-        #[cfg(test)]
-        let _work_item = work_item;
+        queue_retirement_work_item(Self::retirement_work_item(device));
     }
 
     /// Returns the mount-preallocated retirement work item from a live mounted extension.
+    #[cfg(not(test))]
     #[expect(
         unsafe_code,
         reason = "the retirement work item lives in the mounted device's raw extension, reached from the device pointer"

@@ -999,22 +999,13 @@ pub(crate) enum VolumeHandleCleanup {
     ExclusionReleased,
 }
 
-/// Physical-retirement decision produced by one actor-owned Close transition.
+/// Physical-retirement decision of the volume actor.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum VolumeRetirement {
     /// At least one FILE_OBJECT remains or the volume has not logically dismounted.
     Retained,
     /// The last FILE_OBJECT closed after dismount and teardown must be queued exactly once.
     Start,
-}
-
-/// Direct-volume Close effects published after typed context release.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct VolumeCloseOutcome {
-    /// Whether a cancelled open also released the visible VPB lock.
-    cleanup: VolumeHandleCleanup,
-    /// Whether this Close owns the one physical-retirement transition.
-    retirement: VolumeRetirement,
 }
 
 /// An admitted lock may finish or reopen only for the exact initiating FILE_OBJECT.
@@ -1068,18 +1059,6 @@ impl PreparedVolumeLock {
     }
 }
 
-impl VolumeCloseOutcome {
-    /// Returns the VPB-visible cleanup effect.
-    pub(crate) const fn cleanup(self) -> VolumeHandleCleanup {
-        self.cleanup
-    }
-
-    /// Returns the physical-retirement decision.
-    pub(crate) const fn retirement(self) -> VolumeRetirement {
-        self.retirement
-    }
-}
-
 impl MountedVolumeAccess<'_> {
     /// Returns the stable raw identity stored in FCB and open-handle lifetime records.
     pub(crate) fn file_object_owner(&self) -> NonNull<VolumeControlBlock> {
@@ -1129,47 +1108,21 @@ impl MountedVolumeAccess<'_> {
         effect
     }
 
-    /// Releases one direct-volume FILE_OBJECT and selects terminal physical retirement.
-    pub(crate) fn close_volume_file_object(
-        &mut self,
-        file_object: KernelFileObject,
-        release_plan: CloseReleasePlan,
-    ) -> VolumeCloseOutcome {
-        let cleanup = {
-            let control = &mut self.volume_control;
-            let cleanup = match release_plan {
-                CloseReleasePlan::CleanedHandle => VolumeHandleCleanup::Released,
-                CloseReleasePlan::CancelledOpen => {
-                    control
-                        .handles
-                        .cleanup(file_object, HandleRelease::Retained);
-                    let (state, cleanup) = control.state.cleanup(file_object);
-                    control.state = state;
-                    cleanup
-                }
-            };
-            control.volume_file_objects = control
+    /// Stops counting one direct-volume FILE_OBJECT whose share claim is already gone.
+    pub(crate) fn close_volume_file_object(&mut self) {
+        let control = &mut self.volume_control;
+        control.volume_file_objects =
+            control
                 .volume_file_objects
                 .checked_sub(1)
                 .unwrap_or_else(|| {
                     KernelWideInconsistency::file_object_lifecycle_corruption().bugcheck()
                 });
-            cleanup
-        };
-        VolumeCloseOutcome {
-            cleanup,
-            retirement: self.begin_retirement(),
-        }
     }
 
-    /// Rechecks physical retirement after one namespace FILE_OBJECT has closed.
-    pub(crate) fn close_node_file_object(&mut self) -> VolumeRetirement {
-        self.begin_retirement()
-    }
-
-    /// A terminal operation may finish after the last Close, so actor progress must also select
-    /// retirement. Ordinary mounted operation does not acquire the stream ledger for this check.
-    #[cfg(not(test))]
+    /// Selects retirement after any actor progress, because the last Close and the last terminal
+    /// operation can finish in either order. Ordinary mounted operation does not acquire the
+    /// stream ledger for this check.
     pub(crate) fn recheck_terminal_retirement(&mut self) -> VolumeRetirement {
         if self.volume_control.state.permits_retirement() {
             self.begin_retirement()
@@ -2969,4 +2922,4 @@ mod query_removal_tests {
 #[cfg(test)]
 mod retained_host;
 #[cfg(test)]
-pub(crate) use retained_host::with_released_clusters;
+pub(crate) use retained_host::{closed_volume_handle, with_released_clusters};

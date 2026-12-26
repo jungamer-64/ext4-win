@@ -104,19 +104,76 @@ impl PreparedCleanupPublication {
 // token is moved only through reactor-owned operation state.
 unsafe impl Send for PreparedCleanupPublication {}
 
-/// Releases the close IRP's file contexts and schedules volume retirement if requested.
-/// # Errors
+/// How the dispatching thread disposes of one Close.
+#[derive(Debug)]
+pub(crate) enum CloseAdmission {
+    /// The FILE_OBJECT never received filesystem contexts.
+    Unopened,
+    /// The contexts no longer need the FILE_OBJECT, so its Close completes at once.
+    Detached(ClosedHandle),
+    /// The reactor must remove a share claim keyed by the FILE_OBJECT before it goes away.
+    CancelledOpen,
+}
+
+/// Detaches the contexts of a cleaned handle in the closing thread.
 ///
-/// Returns an error if the current stack location or its file object is unavailable.
-pub(crate) fn close(
-    target: &mut ActiveIrp<'_>,
-    operations: &mut MountedVolumeAccess<'_>,
-) -> DriverResult<IrpCompletion> {
+/// The I/O Manager sends Close after the last reference to the FILE_OBJECT is gone. Every IRP
+/// held one, and the reactor retires an operation before completing its IRP, so no operation of
+/// this handle can still use the contexts when the reactor receives them.
+/// # Errors
+/// Returns a missing FILE_OBJECT or a stream header that cannot be decoded. Nothing is detached.
+pub(crate) fn admit_close(target: &ActiveIrp<'_>) -> DriverResult<CloseAdmission> {
     let file_object = target.current_stack()?.file_object()?;
-    if release_file_contexts(target.device(), file_object, operations) == VolumeRetirement::Start {
-        MountedVolumeDevice::schedule_retirement(target.device());
+    if file_object.has_no_file_system_contexts() {
+        return Ok(CloseAdmission::Unopened);
     }
-    Ok(IrpCompletion::EMPTY)
+    Ok(OpenedFileObject::decode(file_object)?
+        .detach_cleaned()
+        .map_or(CloseAdmission::CancelledOpen, CloseAdmission::Detached))
+}
+
+/// Releases the contexts of one handle whose Close has already completed.
+#[expect(
+    unsafe_code,
+    reason = "detachment transferred the contexts that create leaked into the FILE_OBJECT"
+)]
+pub(crate) fn release_closed_handle(
+    closed: ClosedHandle,
+    operations: &mut MountedVolumeAccess<'_>,
+) {
+    match closed {
+        ClosedHandle::Node { fcb, handle } => {
+            let volume = unsafe {
+                // SAFETY: The detached reference retains the FCB until the release below.
+                fcb.as_ref()
+            }
+            .volume();
+            require_owned_volume(volume, operations);
+            release_file_control_block(fcb);
+            drop(unsafe {
+                // SAFETY: Successful node create published this Box, and detachment took it once.
+                Box::from_raw(handle.as_ptr())
+            });
+        }
+        ClosedHandle::Volume { volume, handle } => {
+            require_owned_volume(volume, operations);
+            operations.close_volume_file_object();
+            drop(unsafe {
+                // SAFETY: Successful volume create published this Box, and detachment took it once.
+                Box::from_raw(handle.as_ptr())
+            });
+        }
+    }
+}
+
+/// Contexts of another mount cannot be released against this one's ledger.
+fn require_owned_volume(
+    volume: NonNull<crate::state::VolumeControlBlock>,
+    operations: &MountedVolumeAccess<'_>,
+) {
+    if !operations.owns_volume(volume) {
+        crate::kernel::fatal::KernelWideInconsistency::file_object_context_corruption().bugcheck();
+    }
 }
 
 /// Cleanup work selected after all synchronous FILE_OBJECT state has been released.
@@ -688,74 +745,52 @@ fn cleanup_directory_notification(opened_file: &OpenedObject<'_>) {
     };
     vcb.directory_change_notifier().cleanup(owner);
 }
-/// Detaches and releases heap-owned FCB and CCB pointers stored on a FILE_OBJECT.
+
+/// Removes the share claim of a cancelled open and releases its contexts before Close completes.
+/// # Errors
+/// Returns a missing FILE_OBJECT. Contexts that no longer decode are terminal corruption.
 #[expect(
     unsafe_code,
     reason = "close consumes the unique Box pointers detached from the active FILE_OBJECT contexts"
 )]
-fn release_file_contexts(
-    device: crate::state::KernelDevice,
-    file_object: ActiveFileObject<'_>,
+pub(crate) fn close_cancelled_open(
+    target: &ActiveIrp<'_>,
     operations: &mut MountedVolumeAccess<'_>,
-) -> VolumeRetirement {
-    if file_object.has_no_file_system_contexts() {
-        return VolumeRetirement::Retained;
-    }
-    let close_kind = file_object.close_kind_or_bugcheck();
-    let opened = match OpenedFileObject::decode(file_object) {
-        Ok(opened) => opened,
-        Err(_) => {
-            crate::kernel::fatal::KernelWideInconsistency::file_object_context_corruption()
-                .bugcheck();
-        }
-    };
+) -> DriverResult<IrpCompletion> {
+    let file_object = target.current_stack()?.file_object()?;
+    let opened = OpenedFileObject::decode(file_object).unwrap_or_else(|_| {
+        crate::kernel::fatal::KernelWideInconsistency::file_object_context_corruption().bugcheck()
+    });
     match opened {
         OpenedFileObject::Node(opened) => {
-            let volume = opened.volume();
-            let release_plan = opened.close_release_plan(close_kind);
-            if let CloseReleasePlan::CancelledOpen = release_plan {
-                cleanup_directory_notification(&opened);
-            }
-            let file_object_address = file_object.address();
+            opened.finish_cancelled_close();
+            require_owned_volume(opened.volume(), operations);
+            cleanup_directory_notification(&opened);
             let retained_share = opened.retained_share();
             let (fcb, handle) = opened.take_node_contexts();
-            match release_plan {
-                CloseReleasePlan::CleanedHandle => release_file_control_block(fcb),
-                CloseReleasePlan::CancelledOpen => {
-                    release_cancelled_file_control_block(fcb, file_object_address, retained_share);
-                }
-            }
-            unsafe {
-                // SAFETY: Successful node create stores Box<OpenedHandle> in FsContext2. Close
-                // detached the unique owning pointer before this terminal drop.
-                drop(Box::from_raw(handle.as_ptr()));
-            }
-            if !operations.owns_volume(volume) {
-                crate::kernel::fatal::KernelWideInconsistency::file_object_context_corruption()
-                    .bugcheck();
-            }
-            operations.close_node_file_object()
+            release_cancelled_file_control_block(fcb, file_object.address(), retained_share);
+            drop(unsafe {
+                // SAFETY: Successful node create published this Box, and detachment took it once.
+                Box::from_raw(handle.as_ptr())
+            });
         }
         OpenedFileObject::Volume(opened) => {
-            let release_plan = opened.close_release_plan(close_kind);
-            let file_object_address = opened.file_object();
-            let (volume, handle) = opened.take_volume_contexts();
-            if !operations.owns_volume(volume) {
-                crate::kernel::fatal::KernelWideInconsistency::file_object_context_corruption()
-                    .bugcheck();
+            opened.finish_cancelled_close();
+            require_owned_volume(opened.volume(), operations);
+            let (_volume, handle) = opened.take_volume_contexts();
+            if operations.cleanup_volume_handle(file_object.address())
+                == VolumeHandleCleanup::ExclusionReleased
+            {
+                MountedVolumeDevice::publish_volume_lock(target.device(), false);
             }
-            let outcome = operations.close_volume_file_object(file_object_address, release_plan);
-            if outcome.cleanup() == VolumeHandleCleanup::ExclusionReleased {
-                MountedVolumeDevice::publish_volume_lock(device, false);
-            }
-            unsafe {
-                // SAFETY: Successful volume create stores Box<OpenedVolumeHandle> in FsContext2.
-                // Close detached the unique owning pointer before this terminal drop.
-                drop(Box::from_raw(handle.as_ptr()));
-            }
-            outcome.retirement()
+            operations.close_volume_file_object();
+            drop(unsafe {
+                // SAFETY: Successful volume create published this Box, and detachment took it once.
+                Box::from_raw(handle.as_ptr())
+            });
         }
     }
+    Ok(IrpCompletion::EMPTY)
 }
 
 #[cfg(test)]

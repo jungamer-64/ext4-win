@@ -997,6 +997,8 @@ pub(crate) struct CompletionReactor {
     terminal_pending: AtomicUsize,
     /// Unbounded by scheduler slots. Each pending Cleanup or Close supplies its own node.
     finalization_queue: FinalizationQueue,
+    /// Contexts of handles whose Close has completed. Each handle supplies its own node.
+    closed_handles: crate::state::ClosedHandles,
     /// Actor-owned terminal statuses awaiting an available outer notification worker.
     deferred_notification_head: UnsafeCell<LIST_ENTRY>,
     /// Actor-owned mandatory-release continuations, one of each kind per finalization slot.
@@ -1232,7 +1234,6 @@ impl CompletionReactor {
                 self.install_ordered_mutation(index, request)
             }
             Ok(AdmittedRequest::Operation(operation)) => self.install_admitted_at(index, operation),
-            Ok(AdmittedRequest::Complete(completion)) => return Some(completion),
             Err(error) => {
                 let (error, owned) = error.into_parts();
                 return Some(owned.prepare_result(Err(error)));
@@ -1429,6 +1430,7 @@ impl CompletionReactor {
             progressed |= self.drain_active_cancels();
             progressed |= self.drain_retry_events();
             progressed |= self.maintain_media_ownership();
+            progressed |= self.release_closed_handles();
             progressed |= self.admit_pending_requests();
             progressed |= self.drive_ready_operations();
             progressed |= self.maintain_journal();
@@ -1447,6 +1449,7 @@ impl CompletionReactor {
                 && self.verification_pending.load(Ordering::Acquire) == 0
                 && self.paging_pending.load(Ordering::Acquire) == 0
                 && self.terminal_pending.load(Ordering::Acquire) == 0
+                && self.closed_handles.is_empty()
                 && !self.has_active()
                 && self.journal_settled()
                 && self.delayed_close_timer_state() == ActorTimerState::Idle

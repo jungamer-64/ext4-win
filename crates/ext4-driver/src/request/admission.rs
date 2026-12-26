@@ -6,9 +6,9 @@ use super::operation::{
 };
 use crate::{
     irp::{
-        ActorRequest, ExecutionClass, FinalizationPool, FinalizationRequest, IrpCompletion,
-        OwnedIrp, PreparedDirectoryControl, PreparedFsControl, PreparedIrpCompletion,
-        PreparedOplockControl, PreparedRequest, PreparedSetInformation,
+        ActorRequest, ExecutionClass, FinalizationPool, FinalizationRequest, OwnedIrp,
+        PreparedDirectoryControl, PreparedFsControl, PreparedOplockControl, PreparedRequest,
+        PreparedSetInformation,
         reactor::{
             AdmittedOperation, CompletionOperation, HandleOperationLane, OperationAdmission,
             ReactorTarget, StreamId,
@@ -37,15 +37,13 @@ pub(crate) struct OrderedMutation {
     pub(crate) file_object: crate::state::KernelFileObject,
 }
 
-/// Admission either owns a scheduled operation or has already prepared terminal completion.
+/// Work the scheduler owns after admission.
 #[derive(Debug)]
 pub(crate) enum AdmittedRequest {
     /// The scheduler must grant this handle before filesystem admission.
     OrderedMutation(OrderedMutation),
     /// An opened handle or device request retains its operation and scheduler lane.
     Operation(AdmittedOperation),
-    /// A context-free Close has no handle resources or predecessor barrier to drain.
-    Complete(PreparedIrpCompletion),
 }
 
 /// Finalization bypasses snapshot, storage and media admission so a failed volume cannot strand a FILE_OBJECT.
@@ -98,30 +96,21 @@ fn finalize(
     let reserved = pool.take(kind);
     let result = owned.request().with_active(|active| {
         let file = active.current_stack()?.file_object()?;
-        if kind == FinalizationRequest::Close && file.has_no_file_system_contexts() {
-            return Ok(None);
-        }
         let opened = OpenedFileObject::decode(file)?;
         opened.begin_finalization(kind)?;
         let share = opened
-            .removed_share(kind)
+            .removed_share()
             .map(|stream| StreamId::from_address(stream.addr().get()));
-        Ok(Some((file.address(), share)))
+        Ok((file.address(), share))
     });
     match result {
-        Ok(Some((file_object, share))) => Ok(AdmittedRequest::Operation(AdmittedOperation::new(
+        Ok((file_object, share)) => Ok(AdmittedRequest::Operation(AdmittedOperation::new(
             reserved.activate(owned),
             OperationAdmission::Handle {
                 file_object,
                 lane: HandleOperationLane::Finalize { kind, share },
             },
         ))),
-        Ok(None) => {
-            pool.restore(reserved);
-            Ok(AdmittedRequest::Complete(
-                owned.prepare_result(Ok(IrpCompletion::EMPTY)),
-            ))
-        }
         Err(error) => {
             pool.restore(reserved);
             Err(AdmitOperationError::new(error, owned))

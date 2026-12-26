@@ -1,4 +1,4 @@
-//! Reusable FILE_OBJECT reclamation after the terminal per-handle barrier.
+//! Reusable reclamation of cancelled opens, whose share claims must go before Close completes.
 use super::*;
 use crate::irp::{FinalizationOperation, FinalizationRequest};
 
@@ -56,9 +56,9 @@ impl MountedVolumeOperation for CloseOperation {
                 CloseState::Ready(mut owned),
                 CompletionEvent::HandleDrained(crate::irp::FinalizationRequest::Close),
             ) => {
-                let result = owned
-                    .request()
-                    .with_active(|active| crate::request::file_info::close(active, access));
+                let result = owned.request().with_active(|active| {
+                    crate::request::file_info::close_cancelled_open(active, access)
+                });
                 OperationTransition::CompleteFinalization {
                     completion: owned.prepare_result(result),
                     reusable: self,

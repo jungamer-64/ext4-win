@@ -157,6 +157,7 @@ impl CompletionReactor {
             verification_pending: _,
             paging_pending: _,
             finalization_queue: _,
+            closed_handles: _,
             terminal_pending: _,
             deferred_notification_head: _,
             finalization: _,
@@ -310,6 +311,7 @@ impl CompletionReactor {
         initialize_fields! {
             paging_pending: AtomicUsize::new(0),
             finalization_queue: FinalizationQueue::default(),
+            closed_handles: Default::default(),
             terminal_pending: AtomicUsize::new(0),
             deferred_notification_head: UnsafeCell::new(LIST_ENTRY::default()),
             finalization: UnsafeCell::new(finalization),

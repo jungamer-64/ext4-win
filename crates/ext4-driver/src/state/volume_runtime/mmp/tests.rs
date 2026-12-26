@@ -715,7 +715,10 @@ fn unhealthy_sessions_drain_and_retire_without_clean_publication()
                     .authorize_storage_submission(StorageSubmissionSource::Filesystem)
                     .is_err()
             );
-            assert_eq!(access.close_node_file_object(), VolumeRetirement::Start);
+            assert_eq!(
+                access.recheck_terminal_retirement(),
+                VolumeRetirement::Start
+            );
             Ok::<_, DriverError>(())
         })?;
     }

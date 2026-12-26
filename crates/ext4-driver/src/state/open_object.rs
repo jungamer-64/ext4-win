@@ -1,5 +1,6 @@
 //! Opened-handle typestates, raw-volume authority, and file-object decoding.
 
+use super::closed_handle::CloseLink;
 use super::*;
 use crate::irp::FinalizationRequest;
 use core::cell::{OnceCell, Ref};
@@ -346,7 +347,7 @@ pub(crate) enum HandleLifecycleState {
     CleanupDraining,
     /// Cleanup has consumed the share claim and cleanup-owned resources.
     CleanedHandle,
-    /// Close owns the terminal context-detachment transition.
+    /// The Close of a cancelled open owns the pending share removal and context detachment.
     ClosingHandle,
     /// Close has consumed the context pair immediately before its allocation is released.
     ClosedHandle,
@@ -375,11 +376,13 @@ pub(crate) enum CleanupStart {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-/// Ownership release selected before close detaches both FILE_OBJECT contexts.
+/// Ownership a Close still has to release.
 pub(crate) enum CloseReleasePlan {
-    /// Cleanup already removed the share claim; close releases only the FCB reference and CCB.
+    /// Cleanup already removed the share claim, so only the FCB reference and CCB remain. Neither
+    /// depends on the FILE_OBJECT, which can go away before the reactor releases them.
     CleanedHandle,
-    /// A filter cancelled create before cleanup; close atomically removes share and FCB reference.
+    /// A filter cancelled create before cleanup. The share claim is keyed by the FILE_OBJECT
+    /// address, so the I/O Manager must not reuse it before the reactor removes the claim.
     CancelledOpen,
 }
 
@@ -483,52 +486,38 @@ impl HandleLifecycle {
         }
     }
 
-    /// Closes all post-cleanup admission before the CLOSE request enters the active registry.
-    fn begin_close_admission(&self, close_kind: FileObjectCloseKind, cleanup_complete: bool) {
-        let current = self.state();
-        let legal = matches!(
-            (current, cleanup_complete, close_kind),
-            (HandleLifecycleState::CleanedHandle, true, _)
-                | (
-                    HandleLifecycleState::OpenHandle,
-                    false,
-                    FileObjectCloseKind::CancelledOpen
-                )
+    /// Consumes a cleaned handle on the thread that closes it.
+    fn close_cleaned(&self) {
+        self.advance_close(
+            HandleLifecycleState::CleanedHandle,
+            HandleLifecycleState::ClosedHandle,
         );
-        if !legal {
-            KernelWideInconsistency::file_object_lifecycle_corruption().bugcheck();
-        }
-        if self
-            .state
-            .compare_exchange(
-                current.as_raw(),
-                HandleLifecycleState::ClosingHandle.as_raw(),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_err()
-        {
-            KernelWideInconsistency::file_object_lifecycle_corruption().bugcheck();
-        }
     }
 
-    /// Consumes the close release plan and publishes the final typed lifecycle state.
-    fn close_release_plan(
-        &self,
-        close_kind: FileObjectCloseKind,
-        cleanup_complete: bool,
-    ) -> CloseReleasePlan {
-        if self.state() != HandleLifecycleState::ClosingHandle {
-            KernelWideInconsistency::file_object_lifecycle_corruption().bugcheck();
-        }
-        let Some(plan) = select_close_release_plan(cleanup_complete, close_kind) else {
-            KernelWideInconsistency::file_object_lifecycle_corruption().bugcheck();
-        };
+    /// Closes admission of a cancelled open before its Close enters the active registry.
+    fn begin_cancelled_close(&self) {
+        self.advance_close(
+            HandleLifecycleState::OpenHandle,
+            HandleLifecycleState::ClosingHandle,
+        );
+    }
+
+    /// Consumes a cancelled open once the reactor owns its last turn.
+    fn finish_cancelled_close(&self) {
+        self.advance_close(
+            HandleLifecycleState::ClosingHandle,
+            HandleLifecycleState::ClosedHandle,
+        );
+    }
+
+    /// Applies one Close transition. Any other starting state means the I/O Manager's contract
+    /// or this driver's cleanup was violated, and the contexts cannot be released safely.
+    fn advance_close(&self, from: HandleLifecycleState, to: HandleLifecycleState) {
         if self
             .state
             .compare_exchange(
-                HandleLifecycleState::ClosingHandle.as_raw(),
-                HandleLifecycleState::ClosedHandle.as_raw(),
+                from.as_raw(),
+                to.as_raw(),
                 Ordering::AcqRel,
                 Ordering::Acquire,
             )
@@ -536,7 +525,6 @@ impl HandleLifecycle {
         {
             KernelWideInconsistency::file_object_lifecycle_corruption().bugcheck();
         }
-        plan
     }
 }
 
@@ -567,6 +555,8 @@ pub(crate) struct OpenedVolumeHandle {
     raw_write_outcome: RawWriteOutcome,
     /// User quota enumeration belongs to this exact FILE_OBJECT.
     quota_cursor: QuotaCursor,
+    /// Carries this handle to the reactor after Close has completed.
+    pub(super) close_link: CloseLink,
 }
 
 /// A single actor-published UID lower bound, with a distinct exhausted state.
@@ -790,6 +780,7 @@ impl OpenedVolumeHandle {
             raw_extent: RawExtentPolicy::FilesystemExtent,
             raw_write_outcome: RawWriteOutcome::Retryable,
             quota_cursor: QuotaCursor::new(),
+            close_link: CloseLink::new(),
         }
     }
 
@@ -1002,6 +993,8 @@ pub(super) struct OpenedHandleState {
     quota_cursor: QuotaCursor,
     /// Per-handle automatic timestamps, atomically observed by native Fast I/O.
     timestamps: HandleTimestampState,
+    /// Carries this handle to the reactor after Close has completed.
+    pub(super) close_link: CloseLink,
 }
 
 /// Each operation requires its own grant on the opened object.
@@ -1094,6 +1087,7 @@ impl OpenedHandleState {
             ea_cursor: UnsafeCell::new(EaCursor::START),
             quota_cursor: QuotaCursor::new(),
             timestamps: HandleTimestampState::new(),
+            close_link: CloseLink::new(),
         }
     }
 
@@ -1855,12 +1849,9 @@ impl<'owner> OpenedObject<'owner> {
         self.handle().state.lifecycle.finish_cleanup();
     }
 
-    /// Selects the only legal terminal release before close detaches both contexts.
-    pub(crate) fn close_release_plan(&self, close_kind: FileObjectCloseKind) -> CloseReleasePlan {
-        self.handle()
-            .state
-            .lifecycle
-            .close_release_plan(close_kind, self.file_object.cleanup_complete())
+    /// Consumes a cancelled open before the reactor removes its share claim.
+    pub(crate) fn finish_cancelled_close(&self) {
+        self.handle().state.lifecycle.finish_cancelled_close();
     }
 
     /// Consumes the unique close authority and clears the header, section, and CCB projections.
@@ -2017,32 +2008,48 @@ impl<'owner> OpenedFileObject<'owner> {
         let lifecycle = self.lifecycle();
         match kind {
             FinalizationRequest::Cleanup => lifecycle.begin_cleanup_admission()?,
-            FinalizationRequest::Close => {
-                let file = match self {
-                    Self::Node(opened) => opened.file_object,
-                    Self::Volume(opened) => opened.file_object,
-                };
-                lifecycle
-                    .begin_close_admission(file.close_kind_or_bugcheck(), file.cleanup_complete());
-            }
+            FinalizationRequest::Close => lifecycle.begin_cancelled_close(),
         }
         Ok(())
     }
 
-    /// Stream whose active share claim this terminal request removes. A Close removes one only
-    /// for a cancelled open, because every other handle gave up its claim in Cleanup.
-    pub(crate) fn removed_share(
-        &self,
-        kind: FinalizationRequest,
-    ) -> Option<NonNull<FileControlBlock>> {
-        let Self::Node(opened) = self else {
-            return None;
+    /// Stream whose active share claim a queued terminal request removes. A volume open claims
+    /// the volume instead.
+    pub(crate) fn removed_share(&self) -> Option<NonNull<FileControlBlock>> {
+        match self {
+            Self::Node(opened) => Some(opened.file_control_block_address()),
+            Self::Volume(_) => None,
+        }
+    }
+
+    /// Detaches a cleaned handle on the thread that closes it. A cancelled open returns `None`
+    /// unchanged, because the reactor must remove its share claim before the Close completes.
+    pub(crate) fn detach_cleaned(self) -> Option<ClosedHandle> {
+        let file = match &self {
+            Self::Node(opened) => opened.file_object,
+            Self::Volume(opened) => opened.file_object,
         };
-        let removes = match kind {
-            FinalizationRequest::Cleanup => true,
-            FinalizationRequest::Close => !opened.file_object.cleanup_complete(),
-        };
-        removes.then(|| opened.file_control_block_address())
+        let plan =
+            select_close_release_plan(file.cleanup_complete(), file.close_kind_or_bugcheck())
+                .unwrap_or_else(|| {
+                    KernelWideInconsistency::file_object_lifecycle_corruption().bugcheck()
+                });
+        match plan {
+            CloseReleasePlan::CancelledOpen => None,
+            CloseReleasePlan::CleanedHandle => {
+                self.lifecycle().close_cleaned();
+                Some(match self {
+                    Self::Node(opened) => {
+                        let (fcb, handle) = opened.take_node_contexts();
+                        ClosedHandle::Node { fcb, handle }
+                    }
+                    Self::Volume(opened) => {
+                        let (volume, handle) = opened.take_volume_contexts();
+                        ClosedHandle::Volume { volume, handle }
+                    }
+                })
+            }
+        }
     }
 
     /// Uses the volume-open flag to select the node or direct-volume decoder.
@@ -2225,11 +2232,9 @@ impl<'owner> OpenedVolume<'owner> {
         self.handle().lifecycle.finish_cleanup();
     }
 
-    /// Consumes the close claim while the cleanup flag is still readable.
-    pub(crate) fn close_release_plan(&self, close_kind: FileObjectCloseKind) -> CloseReleasePlan {
-        self.handle()
-            .lifecycle
-            .close_release_plan(close_kind, self.file_object.cleanup_complete())
+    /// Consumes a cancelled open before the reactor removes its share claim.
+    pub(crate) fn finish_cancelled_close(&self) {
+        self.handle().lifecycle.finish_cancelled_close();
     }
 
     /// Consumes the unique close authority and clears the volume stream and CCB projections.

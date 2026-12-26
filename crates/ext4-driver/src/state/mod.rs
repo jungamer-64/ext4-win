@@ -53,6 +53,8 @@ mod directory_search;
 pub(crate) use directory_search::{
     DirectoryPattern, DirectoryScanKind, DirectoryScanPlan, DirectorySearch,
 };
+mod closed_handle;
+pub(crate) use closed_handle::{ClosedHandle, ClosedHandles};
 mod cluster_mobility;
 mod file_control_block;
 mod file_control_block_ledger;

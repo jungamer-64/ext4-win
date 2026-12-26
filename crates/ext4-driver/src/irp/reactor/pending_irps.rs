@@ -425,9 +425,37 @@ unsafe fn matches_selection(irp: KernelIrp, selection: PendingIrpSelection) -> b
     }
 }
 
+/// Keeps this thread running from a terminal publication through the wakeup it owes the
+/// reactor. A normal kernel APC could otherwise suspend it in between, or start another
+/// synchronous close on the same thread.
+#[cfg(not(test))]
+#[expect(
+    unsafe_code,
+    reason = "the native critical region may only be entered at PASSIVE_LEVEL"
+)]
+fn exclude_normal_apc() -> Option<wdk::file_system::CriticalRegionGuard> {
+    let level = unsafe {
+        // SAFETY: Current IRQL is observable at every dispatch level.
+        wdk_sys::ntddk::KeGetCurrentIrql()
+    };
+    (level == 0).then(|| unsafe {
+        // SAFETY: PASSIVE_LEVEL admits entry. The guard stays on this thread until after the
+        // wakeup, without any lower call or wait in its scope.
+        wdk::file_system::CriticalRegionGuard::enter()
+    })
+}
+
 impl CompletionReactor {
     /// Captures a request under the device owner's dispatch lease and emits its admission event.
     pub(crate) fn receive(&self, received: ReceivedIrp, major: DispatchMajor) -> NTSTATUS {
+        let received = if major == DispatchMajor::Close {
+            match self.receive_close(received) {
+                Ok(status) => return status,
+                Err(received) => received,
+            }
+        } else {
+            received
+        };
         if self.state() != ReactorState::Running {
             return received.complete_result(Err(DriverError::InvalidDeviceRequest));
         }
@@ -439,6 +467,41 @@ impl CompletionReactor {
         let status = pending.dispatch_status();
         self.enqueue(pending, class);
         status
+    }
+
+    /// Completes the Close of a cleaned handle in the calling thread. The contexts are published
+    /// first, so a request this caller issues next finds them released.
+    /// # Errors
+    /// Returns a cancelled open unchanged. Only the reactor can remove its share claim.
+    fn receive_close(&self, mut received: ReceivedIrp) -> Result<NTSTATUS, ReceivedIrp> {
+        use crate::request::file_info::CloseAdmission;
+        match received.with_active(|active| crate::request::file_info::admit_close(active)) {
+            Ok(CloseAdmission::Unopened) => {}
+            Ok(CloseAdmission::Detached(handle)) => {
+                #[cfg(not(test))]
+                let _region = exclude_normal_apc();
+                self.closed_handles.push(handle);
+                self.wake();
+            }
+            Ok(CloseAdmission::CancelledOpen) => return Err(received),
+            Err(error) => return Ok(received.complete_result(Err(error))),
+        }
+        Ok(received.complete(crate::irp::IrpCompletion::EMPTY))
+    }
+
+    /// Releases the handles closed since the last scan. Requests waiting for a stream to leave
+    /// the ledger are reconsidered afterwards.
+    pub(super) fn release_closed_handles(&self) -> bool {
+        if self.closed_handles.is_empty() {
+            return false;
+        }
+        self.with_mounted_access(|access| {
+            for handle in self.closed_handles.take() {
+                crate::request::file_info::release_closed_handle(handle, access);
+            }
+        });
+        self.grant_all_available_waits();
+        true
     }
 
     /// Cleanup also covers nonordinary execution classes with the same file key.
@@ -505,18 +568,8 @@ impl CompletionReactor {
     fn enqueue(&self, pending: PendingIrp, class: ExecutionClass) {
         let irp = pending.publish();
         if class == ExecutionClass::Finalization {
-            // A normal kernel APC can initiate a synchronous close on this same thread.
-            // Exclude it through the link publication and the wakeup it owes the reactor.
             #[cfg(not(test))]
-            let _region = {
-                // SAFETY: Current IRQL is observable at every dispatch level.
-                let level = unsafe { wdk_sys::ntddk::KeGetCurrentIrql() };
-                (level == 0).then(|| {
-                    // SAFETY: PASSIVE_LEVEL admits entry. The guard stays on this thread
-                    // until after wakeup, without any lower call or wait in this scope.
-                    unsafe { wdk::file_system::CriticalRegionGuard::enter() }
-                })
-            };
+            let _region = exclude_normal_apc();
             self.waiting(class).fetch_add(1, Ordering::AcqRel);
             let node = unsafe {
                 // SAFETY: The pended finalization IRP owns its unlinked queue storage.
@@ -689,6 +742,9 @@ impl CompletionReactor {
                     break;
                 };
                 admitted_any = true;
+                // This request may follow a Close that completed after the scan began. Its issuer
+                // must not find the closed handle's stream still referenced.
+                self.release_closed_handles();
                 let owned = unsafe {
                     // SAFETY: Removal transfers exclusive ownership of this live IRP and its capture.
                     OwnedIrp::from_queued_raw(
