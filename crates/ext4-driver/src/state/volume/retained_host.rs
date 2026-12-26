@@ -336,6 +336,35 @@ fn with_fixture(
     crate::irp::reactor::with_mounted_host_actor(mounted, |actor| test(&actor, &mut disk))
 }
 
+/// Lends a mounted actor whose running transaction freed the clusters of one file. The second
+/// argument completes lower requests.
+pub(crate) fn with_released_clusters(
+    test: impl FnOnce(
+        &MountedHostActor<'_>,
+        &mut dyn FnMut(StorageRequest) -> ext4_core::Result<ext4_core::StorageCompletion>,
+    ) -> DriverResult<()>,
+) -> DriverResult<()> {
+    with_fixture(|actor, disk| {
+        let name = Ext4Name::new(b"released")?;
+        actor.with_access(|access| {
+            create(access, disk, &name, &[1; 4096])?;
+            assert!(!access.has_pending_releases());
+            accept_edit(
+                access,
+                disk,
+                |pass, _actor| {
+                    let root = pass.directory(DirectoryNodeId::ROOT)?;
+                    pass.unlink_file(root, &name)
+                },
+                |()| NameChange::Invalidate,
+            )?;
+            assert!(access.has_pending_releases());
+            Ok::<_, DriverError>(())
+        })?;
+        test(actor, &mut |request| disk.complete(request))
+    })
+}
+
 /// One flush covers every change accepted before it, whatever their number.
 #[test]
 fn a_flush_shares_one_commit_among_earlier_changes() -> DriverResult<()> {

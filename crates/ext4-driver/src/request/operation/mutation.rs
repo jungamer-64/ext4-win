@@ -1913,4 +1913,63 @@ mod tests {
         }
         Ok(())
     }
+
+    /// Runs one request that finds no space while an accepted change still holds freed clusters.
+    /// Returns its status and whether a checkpoint released those clusters meanwhile.
+    /// # Errors
+    /// Propagates mounted fixture, admission and transport failures.
+    fn run_out_of_space(awaited_releases: bool) -> DriverResult<(wdk_sys::NTSTATUS, bool)> {
+        let mut outcome = (wdk_sys::STATUS_PENDING, false);
+        crate::state::with_released_clusters(|actor, complete| {
+            let status = actor.run_request(
+                |owned, access| {
+                    let mut operation = MutationRequestOperation::try_new(
+                        owned,
+                        MutationRequestKind::ReleaseAllocation,
+                        || Ok(ext4_core::Ext4Timestamp::from_seconds(10)),
+                        access,
+                    )?;
+                    operation.awaited_releases = awaited_releases;
+                    let state =
+                        core::mem::replace(&mut operation.state, MutationOperationState::Terminal);
+                    let MutationOperationState::Resolving { owned, .. } = state else {
+                        crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
+                    };
+                    match operation.complete_resolution_error(
+                        owned,
+                        ext4_core::Error::NoSpace.into(),
+                        access,
+                    ) {
+                        MutationStep::Transition(transition) => Ok(transition),
+                        _ => crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption().bugcheck(),
+                    }
+                },
+                complete,
+            )?;
+            outcome = (
+                status,
+                actor.with_access(|access| !access.has_pending_releases()),
+            );
+            Ok(())
+        })?;
+        Ok(outcome)
+    }
+
+    /// # Errors
+    /// Propagates mounted fixture, admission and transport failures.
+    /// # Panics
+    /// Fails if a request reports a full volume before a checkpoint could release clusters, or
+    /// if it waits for another checkpoint after that did not help.
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "assertions compare the request outcomes; fixture failures propagate separately"
+    )]
+    fn a_full_volume_is_reported_only_after_one_checkpoint() -> DriverResult<()> {
+        let (retried, released) = run_out_of_space(false)?;
+        assert_ne!(retried, wdk_sys::STATUS_DISK_FULL);
+        assert!(released);
+        assert_eq!(run_out_of_space(true)?, (wdk_sys::STATUS_DISK_FULL, false));
+        Ok(())
+    }
 }

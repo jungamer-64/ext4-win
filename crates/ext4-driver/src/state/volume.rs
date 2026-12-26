@@ -2968,3 +2968,5 @@ mod query_removal_tests {
 
 #[cfg(test)]
 mod retained_host;
+#[cfg(test)]
+pub(crate) use retained_host::with_released_clusters;

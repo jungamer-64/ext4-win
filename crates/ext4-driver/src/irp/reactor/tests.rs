@@ -1496,22 +1496,68 @@ pub(crate) fn with_mounted_host_actor(
     })
 }
 
-/// Cancels one mounted request whose native work was prepared but never queued, and returns the
-/// status its IRP completed with.
-///
-/// `suspend` places the request in the state that retains the IRP during that work.
+impl MountedHostActor<'_> {
+    /// Drives one request and the journal until its IRP completes, and returns the IRP status.
+    /// # Errors
+    /// Propagates request setup and transport failures, or reports a request that no journal
+    /// step advances.
+    pub(crate) fn run_request(
+        &self,
+        start: impl FnOnce(
+            super::OwnedIrp,
+            &mut crate::state::MountedVolumeAccess<'_>,
+        ) -> Result<
+            OperationTransition,
+            crate::request::operation::AdmitOperationError,
+        >,
+        complete: &mut dyn FnMut(
+            ext4_core::StorageRequest,
+        ) -> ext4_core::Result<ext4_core::StorageCompletion>,
+    ) -> Result<wdk_sys::NTSTATUS, DriverError> {
+        let reactor = self.0;
+        with_flush_irp(reactor, |owned| {
+            let transition = started(reactor.with_mounted_access(|access| start(owned, access)))?;
+            let index = reactor.reserve_active_slot(ExecutionClass::Ordinary)?;
+            reactor.apply_transition(index, transition);
+            while reactor.has_active() {
+                let dispatched = self.dispatch(
+                    &mut LowerTraffic::default(),
+                    &mut |_request| false,
+                    &mut |request| complete(request),
+                )?;
+                if reactor.has_active() && !reactor.maintain_journal() && !dispatched {
+                    return Err(DriverError::InternalInvariantViolation);
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Completes the IRP of a request that could not start.
 /// # Errors
-/// Propagates mount, capture, slot and operation setup failures.
+/// Returns the reason after its IRP has completed with it.
+fn started<T>(
+    outcome: Result<T, crate::request::operation::AdmitOperationError>,
+) -> Result<T, DriverError> {
+    outcome.map_err(|failure| {
+        let (error, owned) = failure.into_parts();
+        owned.prepare_result(Err(error)).notify();
+        error
+    })
+}
+
+/// Lends one captured flush IRP without a FILE_OBJECT, and returns the status that it completed
+/// with. `run` must complete the request before it succeeds.
+/// # Errors
+/// Propagates capture failures and those of `run`.
 #[expect(
     unsafe_code,
     reason = "the IRP and its stack stay in this frame until the actor has completed the request"
 )]
-pub(crate) fn cancel_before_native_work(
-    suspend: impl FnOnce(
-        super::OwnedIrp,
-        &mut crate::state::MountedVolumeAccess<'_>,
-    )
-        -> Result<SuspendedOperation, crate::request::operation::AdmitOperationError>,
+fn with_flush_irp(
+    reactor: &CompletionReactor,
+    run: impl FnOnce(super::OwnedIrp) -> Result<(), DriverError>,
 ) -> Result<wdk_sys::NTSTATUS, DriverError> {
     let major = super::DispatchMajor::FlushBuffers;
     let mut stack = wdk_sys::IO_STACK_LOCATION {
@@ -1526,35 +1572,49 @@ pub(crate) fn cancel_before_native_work(
         .__bindgen_anon_2
         .__bindgen_anon_1
         .CurrentStackLocation = &raw mut stack;
+    let received = unsafe {
+        // SAFETY: This frame retains the IRP and stack through completion.
+        super::ReceivedIrp::decode(reactor.device.as_ptr(), &raw mut irp)
+    }?;
+    let pending =
+        super::PendingIrp::capture(received, major).map_err(|_| DriverError::InvalidParameter)?;
+    run(unsafe {
+        // SAFETY: Publication returned the sole pointer to this never-enqueued IRP.
+        super::OwnedIrp::from_queued_raw(reactor.device, pending.publish())
+    })?;
+    Ok(irp_status(&irp))
+}
+
+/// Cancels one mounted request whose native work was prepared but never queued, and returns the
+/// status its IRP completed with.
+///
+/// `suspend` places the request in the state that retains the IRP during that work.
+/// # Errors
+/// Propagates mount, capture, slot and operation setup failures.
+pub(crate) fn cancel_before_native_work(
+    suspend: impl FnOnce(
+        super::OwnedIrp,
+        &mut crate::state::MountedVolumeAccess<'_>,
+    )
+        -> Result<SuspendedOperation, crate::request::operation::AdmitOperationError>,
+) -> Result<wdk_sys::NTSTATUS, DriverError> {
+    let mut status = wdk_sys::STATUS_PENDING;
     crate::state::with_mounted_volume(|mounted| {
         with_mounted_host_actor(mounted, |MountedHostActor(reactor)| {
-            let received = unsafe {
-                // SAFETY: The enclosing frame retains the IRP and stack through completion.
-                super::ReceivedIrp::decode(reactor.device.as_ptr(), &raw mut irp)
-            }?;
-            let pending = super::PendingIrp::capture(received, major)
-                .map_err(|_| DriverError::InvalidParameter)?;
-            let owned = unsafe {
-                // SAFETY: Publication returned the sole pointer to this never-enqueued IRP.
-                super::OwnedIrp::from_queued_raw(reactor.device, pending.publish())
-            };
-            let operation = match reactor.with_mounted_access(|access| suspend(owned, access)) {
-                Ok(operation) => operation,
-                Err(failure) => {
-                    let (error, owned) = failure.into_parts();
-                    owned.prepare_result(Err(error)).notify();
-                    return Err(error);
-                }
-            };
-            let index = reactor.reserve_active_slot(ExecutionClass::Ordinary)?;
-            reactor.set_ready_operation_event(
-                index,
-                operation,
-                CompletionEvent::Dispatch(DispatchEvent::CancelRequested),
-            );
-            reactor.drive_ready_operations();
+            status = with_flush_irp(reactor, |owned| {
+                let operation =
+                    started(reactor.with_mounted_access(|access| suspend(owned, access)))?;
+                let index = reactor.reserve_active_slot(ExecutionClass::Ordinary)?;
+                reactor.set_ready_operation_event(
+                    index,
+                    operation,
+                    CompletionEvent::Dispatch(DispatchEvent::CancelRequested),
+                );
+                reactor.drive_ready_operations();
+                Ok(())
+            })?;
             Ok(())
         })
     })?;
-    Ok(irp_status(&irp))
+    Ok(status)
 }
