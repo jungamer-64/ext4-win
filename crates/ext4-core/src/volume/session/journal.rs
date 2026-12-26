@@ -63,15 +63,16 @@ enum JournalLane {
     },
 }
 
-/// Journal lane and the progress of accepted epochs through it. An epoch without block images
-/// counts towards none of the marks, so waiting for it means waiting for its predecessors.
+/// Journal lane and the progress of accepted epochs through it. Epochs that no mutation
+/// produced count towards none of the marks, so waiting for one means waiting for the mutations
+/// before it.
 #[derive(Debug)]
 pub(super) struct JournalState {
     /// Sole owner of the log cursor.
     lane: JournalLane,
     /// Transaction limits of the log; absent without media write authority.
     capacity: Option<JournalCapacity>,
-    /// Last epoch that installed block images.
+    /// Epoch of the last accepted mutation.
     accepted: EpochSequence,
     /// Last epoch of the newest transaction that left memory. Later images are still running.
     sealed: EpochSequence,
