@@ -65,7 +65,7 @@ struct CleanupLinkPublication {
 pub(crate) struct PreparedCleanupPublication {
     /// The cleanup FILE_OBJECT retains this inode stream throughout the batch.
     fcb: NonNull<FileControlBlock>,
-    /// Each claimed link has one post-commit outcome.
+    /// Each claimed link has one post-acceptance outcome.
     links: DriverVec<CleanupLinkPublication>,
     /// Name removals of the same links, consumed by the epoch swap before the outcomes.
     names: DriverVec<LinkChange>,
@@ -492,7 +492,8 @@ pub(crate) fn stage_cleanup_deletion(
 /// owner keeps allocation/data accessible until the existing stream rundown, not until this
 /// cleanup or the remaining link counters reach zero.
 /// # Errors
-/// Refuses a changed/read-only link, unverified shape or unsupported native state before commit.
+/// Refuses a changed/read-only link, unverified shape or unsupported native state before
+/// acceptance.
 fn stage_retained_link_cleanup(
     plan: &PendingCleanupDeletion,
     operations: &MountedVolumeAccess<'_>,

@@ -291,7 +291,7 @@ impl WindowsOverlay {
 
     /// Stores this Windows interpretation through the generic ext4 xattr mutation boundary.
     /// # Errors
-    /// Returns serialization, allocation or ext4 mutation failures before commit.
+    /// Returns serialization, allocation or ext4 mutation failures before acceptance.
     pub(crate) fn store(
         self,
         mutation: &mut DriverMutationPass<'_, '_, '_>,
@@ -724,7 +724,7 @@ impl WindowsCaseSensitiveDirectory {
 
     /// Marks a staged directory.
     /// # Errors
-    /// Returns serialization, allocation or ext4 mutation failures before commit.
+    /// Returns serialization, allocation or ext4 mutation failures before acceptance.
     pub(crate) fn store(
         self,
         mutation: &mut DriverMutationPass<'_, '_, '_>,

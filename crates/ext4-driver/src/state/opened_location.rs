@@ -64,12 +64,12 @@ enum LinkDeletion {
     Removing(PendingFileDeletion),
     /// Legacy removal committed after the link's active handle count reached zero.
     Deleted,
-    /// Durable early unlink; surviving handles keep the stream but not the old namespace entry.
+    /// Early unlink; surviving handles keep the stream but not the old namespace entry.
     DeletedRetained,
 }
 /// Completion policy for an exclusively claimed link deletion.
 pub(super) enum LinkDeletionOutcome {
-    /// The selected namespace entry was durably removed.
+    /// The selected namespace entry was removed.
     Removed,
     /// A known pre-effect failure restores the link.
     Aborted,
@@ -874,7 +874,7 @@ pub(crate) struct PreparedLinkRename {
     destination: OpenedLocation,
 }
 impl PreparedLinkRename {
-    /// Transfers prepared references and handle counts without allocation after durable commit.
+    /// Transfers prepared references and handle counts without allocation after acceptance.
     pub(crate) fn publish(mut self) {
         let mut table = borrow_mut(self.source.table.get());
         let source = table.root(self.source.index());

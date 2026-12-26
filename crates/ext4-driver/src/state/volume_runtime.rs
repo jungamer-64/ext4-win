@@ -5,7 +5,6 @@ use ext4_shared::{Shared, SharedSlot};
 mod journal;
 mod mmp;
 use journal::JournalSchedule;
-pub(crate) use journal::MutationAcceptance;
 use mmp::MediaOwnership;
 #[cfg(test)]
 pub(in crate::state) use mmp::tests as host_mount_fixture;
@@ -124,7 +123,7 @@ impl VolumeFailureState {
         Self::Failed
     }
 
-    /// Records the exact post-commit publication failure as a non-retryable terminal state.
+    /// Records the exact post-acceptance publication failure as a non-retryable terminal state.
     const fn publication_failed(
         self,
         status: NTSTATUS,
@@ -777,7 +776,7 @@ impl VolumeRuntime {
         self.record_read_unreliable();
     }
 
-    /// Records an exact post-commit Cc/MM publication failure and stream progress.
+    /// Records an exact post-acceptance Cc/MM publication failure and stream progress.
     pub(crate) fn record_publication_failure(
         &mut self,
         status: NTSTATUS,

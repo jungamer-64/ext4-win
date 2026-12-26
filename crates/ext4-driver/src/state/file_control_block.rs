@@ -468,7 +468,7 @@ pub(crate) struct StagedNodeStreamMetadata {
     pub(super) node: NodeId,
     /// Allocation generation produced by the same staging operation.
     pub(super) generation: ext4_core::InodeGeneration,
-    /// Native sizes used for cache and mapped-section admission before commit.
+    /// Native sizes used for cache and mapped-section admission before acceptance.
     pub(super) sizes: StreamSizes,
 }
 

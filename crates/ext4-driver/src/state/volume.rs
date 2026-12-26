@@ -24,6 +24,26 @@ pub(crate) struct VolumeControlBlock {
     pub(super) _pin: PhantomPinned,
 }
 
+/// Outcome of joining the running transaction.
+#[derive(Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a mutation refused for lack of room must be returned whole, and boxing it could itself run out of memory"
+)]
+pub(crate) enum MutationAcceptance {
+    /// The successor epoch is visible.
+    Accepted(StreamProjectionOutcome),
+    /// Another commit has to start before the transaction has room.
+    Full {
+        /// Unchanged mutation.
+        mutation: ext4_core::WrittenMutation,
+        /// Permission that the finished data writes still hold.
+        lease: ext4_core::DataWriteLease,
+        /// Unused epoch storage.
+        slot: EpochPublicationSlot,
+    },
+}
+
 /// Actor-owned mounted-volume lifecycle and direct-open ledger.
 #[derive(Debug)]
 pub(super) struct VolumeControlPlane {
@@ -1790,7 +1810,7 @@ impl MountedVolumeAccess<'_> {
     /// Prepares or revalidates native stream gates for this mount's single commit projection.
     /// The synchronous paging requester can cover its own growth without passive work.
     /// # Errors
-    /// Returns allocation, stream-retention, or size observation failure before commit.
+    /// Returns allocation, stream-retention, or size observation failure before acceptance.
     pub(crate) fn prepare_stream_publication(
         &self,
         updates: StreamMetadataUpdates,
@@ -2315,7 +2335,7 @@ impl MountedVolumeAccess<'_> {
         owner.dispatch(self.runtime.coordinator())
     }
 
-    /// Only a durably published tail removal is eligible for another dispatch.
+    /// Only a published tail removal is eligible for another dispatch.
     pub(crate) fn resume_retained_reclaim(&self, next: ext4_core::RetainedNodeReclaim) {
         self.volume.file_control_blocks.resume_reclaim(next);
     }
@@ -2501,9 +2521,11 @@ impl MountedVolumeAccess<'_> {
         self.runtime.journal_wait()
     }
 
-    /// Lets waiting callers rely on a durable commit record.
+    /// Lets waiting callers rely on a durable commit record. The transaction can no longer be
+    /// withdrawn, so nothing here may allocate.
     /// # Errors
     /// Returns lost ownership; recovery still finds the transaction.
+    #[inline(never)]
     pub(crate) fn publish_commit(
         &mut self,
         transaction: ext4_core::CommittedTransaction,
@@ -2613,13 +2635,12 @@ impl MountedVolumeAccess<'_> {
         self.runtime.publication_is_idle()
     }
 
-    /// Accepts a mutation, then publishes its names and native stream projection in one actor
-    /// turn. A full transaction leaves all of them unchanged.
+    /// Accepts a mutation and publishes its epoch, names and native stream projection in one
+    /// actor turn. A full transaction leaves all of them unchanged.
     /// # Errors
     /// Every error leaves the current epoch in place while the caller still holds its native
     /// guards. Once the epoch is visible, incomplete stream projection is part of the returned
     /// outcome instead.
-    #[inline(never)]
     pub(crate) fn accept_mutation(
         &mut self,
         mutation: ext4_core::WrittenMutation,
@@ -2627,26 +2648,35 @@ impl MountedVolumeAccess<'_> {
         slot: EpochPublicationSlot,
         streams: &mut PreparedStreamPublication,
         names: crate::namespace::NameChange<'_>,
-    ) -> DriverResult<MutationAcceptance<StreamProjectionOutcome>> {
+    ) -> DriverResult<MutationAcceptance> {
         if let Err(error) = self.authorize_storage() {
             self.runtime.abandon_writes(lease);
             return Err(error);
         }
-        let retained = match self.runtime.accept_mutation(mutation, lease, slot)? {
-            MutationAcceptance::Accepted(retained) => retained,
-            MutationAcceptance::Full {
+        Ok(match self.runtime.accept_mutation(mutation, lease)? {
+            ext4_core::Acceptance::Accepted(accepted) => {
+                MutationAcceptance::Accepted(self.publish_accepted(accepted, slot, streams, names))
+            }
+            ext4_core::Acceptance::Full { mutation, lease } => MutationAcceptance::Full {
                 mutation,
                 lease,
                 slot,
-            } => {
-                return Ok(MutationAcceptance::Full {
-                    mutation,
-                    lease,
-                    slot,
-                });
-            }
-        };
-        match (retained, streams.take_retained_recipient()) {
+            },
+        })
+    }
+
+    /// Shows one accepted mutation to every observer. The running transaction already holds it,
+    /// so nothing here may allocate: a failure could no longer be reported as a refused change.
+    #[inline(never)]
+    fn publish_accepted(
+        &mut self,
+        accepted: ext4_core::AcceptedMutation,
+        slot: EpochPublicationSlot,
+        streams: &mut PreparedStreamPublication,
+        names: crate::namespace::NameChange<'_>,
+    ) -> StreamProjectionOutcome {
+        self.runtime.publish_accepted(slot, accepted.epoch);
+        match (accepted.retained, streams.take_retained_recipient()) {
             (Some(owner), Some(recipient)) => recipient.install(owner),
             (None, None) => {}
             // Preparation has already compared the receiver with the emitted ownership.
@@ -2656,11 +2686,9 @@ impl MountedVolumeAccess<'_> {
         }
         self.runtime.names.publish(names);
         let epoch = self.current_epoch_sequence();
-        Ok(MutationAcceptance::Accepted(
-            self.volume
-                .file_control_blocks
-                .publish_stream_metadata(streams, epoch),
-        ))
+        self.volume
+            .file_control_blocks
+            .publish_stream_metadata(streams, epoch)
     }
 
     /// Installs the epoch of a finished checkpoint. Exhausted memory returns the checkpoint for
@@ -2694,7 +2722,7 @@ impl MountedVolumeAccess<'_> {
         self.runtime.record_read_unreliable();
     }
 
-    /// Records an exact post-commit Cc/MM publication failure and its aggregate stream progress.
+    /// Records an exact post-acceptance Cc/MM publication failure and its aggregate stream progress.
     pub(crate) fn record_publication_failure(
         &mut self,
         status: wdk_sys::NTSTATUS,

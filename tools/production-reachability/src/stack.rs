@@ -789,7 +789,7 @@ mod tests {
         require(
             publication_depth == 4136
                 && publication_chain.iter().map(String::as_str).eq([
-                    "<ext4win::state::volume::MountedVolumeAccess>::publish_durable [32 B]",
+                    "<ext4win::state::volume::MountedVolumeAccess>::publish_accepted [32 B]",
                     "wide [4104 B]",
                 ])
                 && walk.reaches("DriverEntry", "zeta")?

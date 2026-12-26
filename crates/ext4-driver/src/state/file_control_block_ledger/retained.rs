@@ -16,7 +16,7 @@ use ext4_core::{
 };
 use ext4_shared::Shared;
 
-/// Allocation is completed before commit. Ready entries no longer name an FCB address.
+/// Allocation is completed before acceptance. Ready entries no longer name an FCB address.
 enum Row {
     /// A pinned current recipient is eligible for the exact planned output.
     Reserved(NonNull<FileControlBlock>),
@@ -251,7 +251,7 @@ impl RetainedOwnerRows {
         drain.wake
     }
 
-    /// Uses the original reserved row for every batch, without allocating after commit.
+    /// Uses the original reserved row for every batch, without allocating after acceptance.
     fn enqueue(&mut self, index: usize, owner: ReclaimWork) {
         let Some(slot @ None) = self.slots.as_mut_slice().get_mut(index) else {
             KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck();

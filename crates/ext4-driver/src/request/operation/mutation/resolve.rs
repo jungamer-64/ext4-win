@@ -83,7 +83,7 @@ enum DriverResolveDisposition {
         /// User-handle count captured with the same provisional claim.
         open_count: core::num::NonZeroU32,
     },
-    /// Core mutation and corresponding post-commit driver values were staged.
+    /// Core mutation and corresponding post-acceptance driver values were staged.
     Mutation(PendingDriverPublication),
 }
 
@@ -665,7 +665,7 @@ impl MutationRequestOperation {
     /// Reserves and checks the next namespace requirement, or seals the fully checked plan.
     ///
     /// Each grant exclusion is published before its FsRtl check, so no new oplock can be granted
-    /// on a checked node before durable namespace publication releases the authority.
+    /// on a checked node before namespace publication releases the authority.
     pub(super) fn continue_namespace_oplocks(
         mut self: Box<Self>,
         owned: OwnedIrp,

@@ -104,7 +104,7 @@ use open_object::{OpenedHandleKind, OpenedHandleState, select_close_release_plan
 use volume::MountedVolumeState;
 pub(crate) use volume::*;
 pub(crate) use volume_runtime::{
-    EpochLease, EpochPublicationSlot, MutationAcceptance, MutationActivityLease, VolumeRuntime,
+    EpochLease, EpochPublicationSlot, MutationActivityLease, VolumeRuntime,
 };
 
 #[cfg(test)]

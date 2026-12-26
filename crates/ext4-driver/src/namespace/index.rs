@@ -528,7 +528,7 @@ impl NameIndex {
         Some(Siblings { table })
     }
 
-    /// Runs in the durable epoch swap before any other actor request can observe the result.
+    /// Runs with the epoch swap before any other actor request can observe the result.
     pub(crate) fn publish(&mut self, change: NameChange<'_>) {
         match change {
             NameChange::Links(changes) => {

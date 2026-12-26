@@ -24,8 +24,12 @@ const DRIVER_ENTRY: &str = "DriverEntry";
 const FATAL_BUGCHECK_ALLOWLIST: &[&str] =
     &["<ext4win::kernel::fatal::KernelWideInconsistency>::bugcheck"];
 
-/// Release boundary whose complete reachable graph must remain allocation-free after durability.
-const DURABLE_PUBLISH_ROOT: &str = "<ext4win::state::volume::MountedVolumeAccess>::publish_durable";
+/// Publications that follow an irreversible step: a mutation joined the running transaction, or a
+/// commit record became durable. Their complete reachable graphs must remain allocation-free.
+const PUBLICATION_ROOTS: [&str; 2] = [
+    "<ext4win::state::volume::MountedVolumeAccess>::publish_accepted",
+    "<ext4win::state::volume::MountedVolumeAccess>::publish_commit",
+];
 
 /// Operation phases whose preparation scratch is exclusive within one executor turn.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -126,7 +130,8 @@ const REQUIRED_LINKED_SYMBOLS: &[(&str, &str)] = &[
     ("operation timer callback", "operation_timer_dpc"),
     ("actor timer callback", "actor_timer_dpc"),
     ("lower completion routine", "lower_request_completed"),
-    ("durable publication boundary", "publish_durable"),
+    ("accepted mutation publication", "publish_accepted"),
+    ("durable commit publication", "publish_commit"),
     ("completion registration import", "IoSetCompletionRoutineEx"),
     ("lower submission import", "IofCallDriver"),
     ("cancel routine exchange", "wdk_sys_IoSetCancelRoutine"),
@@ -1647,7 +1652,7 @@ impl IrModule {
         })
     }
 
-    /// Applies lower-IRP and post-durability contracts that are stricter than general root
+    /// Applies lower-IRP and publication contracts that are stricter than general root
     /// reachability.
     ///
     /// # Errors
@@ -1658,7 +1663,7 @@ impl IrModule {
         self.audit_lower_completion_returns(violations);
         self.audit_operation_stack(violations)?;
         self.audit_nonallocating_callbacks(violations)?;
-        self.audit_durable_publication(violations)
+        self.audit_publications(violations)
     }
 
     /// Operation phases must return to their executor rather than accumulate kernel stack frames.
@@ -1883,30 +1888,25 @@ impl IrModule {
         Ok(())
     }
 
-    /// Rejects allocation, collection growth, or mutable CNG object creation reachable from the
-    /// durable visibility publication boundary.
+    /// Rejects allocation, collection growth, or mutable CNG object creation reachable from a
+    /// publication root, and every root missing from the release artifact.
     ///
     /// # Errors
     ///
     /// Returns an invalid-IR error when an allocation path cannot be reconstructed.
-    fn audit_durable_publication(&self, violations: &mut Vec<Violation>) -> GateResult<()> {
-        let roots: BTreeSet<String> = self
-            .functions
-            .iter()
-            .filter_map(|(symbol, function)| {
-                (function.display == DURABLE_PUBLISH_ROOT).then_some(symbol.clone())
-            })
-            .collect();
-        if roots.is_empty() {
-            if violations.len() < MAX_REPORTED_VIOLATIONS {
+    fn audit_publications(&self, violations: &mut Vec<Violation>) -> GateResult<()> {
+        let mut roots = BTreeSet::<String>::new();
+        for root in PUBLICATION_ROOTS {
+            let previous = roots.len();
+            roots.extend(self.functions.iter().filter_map(|(symbol, function)| {
+                (function.display == root).then_some(symbol.clone())
+            }));
+            if roots.len() == previous && violations.len() < MAX_REPORTED_VIOLATIONS {
                 violations.push(Violation {
-                    category: "post-commit allocation",
-                    path: vec![format!(
-                        "required release audit root is absent: {DURABLE_PUBLISH_ROOT}"
-                    )],
+                    category: "publication allocation",
+                    path: vec![format!("required release audit root is absent: {root}")],
                 });
             }
-            return Ok(());
         }
         let predecessors = self.predecessors_from(&roots)?;
         let unresolved = self.unresolved_indirect_calls();
@@ -1922,7 +1922,7 @@ impl IrModule {
                 continue;
             }
             violations.push(Violation {
-                category: "post-commit allocation",
+                category: "publication allocation",
                 path: display_path(symbol, &predecessors, &self.functions)?,
             });
         }
@@ -2427,7 +2427,7 @@ fn classify_sink(symbol: &str, display: &str) -> Option<Sink> {
     None
 }
 
-/// Recognizes operations forbidden after commit durability and before visibility publication.
+/// Recognizes operations that could fail inside a publication.
 fn is_publication_allocation_sink(symbol: &str, display: &str) -> bool {
     let identity = format!("{display}\n{symbol}").to_ascii_lowercase();
     identity.contains("exallocatepool")
@@ -2735,7 +2735,7 @@ fn display_path<Symbol: Borrow<str> + Deref<Target = str> + Ord>(
 )]
 mod tests {
     use super::{
-        AnalysisReport, DURABLE_PUBLISH_ROOT, GateError, IRP_CANCEL_CALLBACK, IrModule, LinkMap,
+        AnalysisReport, GateError, IRP_CANCEL_CALLBACK, IrModule, LinkMap, PUBLICATION_ROOTS,
         PeImage, Sink, classify_sink, sole_artifact_identity,
     };
     use artifact_identity::{ArtifactIdentity, BuildIdentity, RECORD_LENGTH};
@@ -2758,7 +2758,7 @@ mod tests {
     ) -> String {
         format!(
             "; root\n\
-             define void @DriverEntry() {{\n  call void @submit()\n  call void @publish()\n  ret void\n}}\n\
+             define void @DriverEntry() {{\n  call void @submit()\n  call void @publish()\n  call void @commit()\n  ret void\n}}\n\
              ; submit\n\
              define internal void @submit() {{\n{submit_body}\n}}\n\
              ; ext4win::irp::lower::lower_request_completed::<fixture>\n\
@@ -2769,8 +2769,10 @@ mod tests {
              define internal void @operation_timer(ptr %dpc, ptr %context, ptr %arg1, ptr %arg2) {{\n  ret void\n}}\n\
              ; ext4win::irp::reactor::timers::actor_timer_dpc\n\
              define internal void @actor_timer(ptr %dpc, ptr %context, ptr %arg1, ptr %arg2) {{\n  ret void\n}}\n\
-             ; <ext4win::state::volume::MountedVolumeAccess>::publish_durable\n\
+             ; <ext4win::state::volume::MountedVolumeAccess>::publish_accepted\n\
              define internal void @publish() {{\n{publish_body}\n  ret void\n}}\n\
+             ; <ext4win::state::volume::MountedVolumeAccess>::publish_commit\n\
+             define internal void @commit() {{\n  ret void\n}}\n\
              declare i32 @IoSetCompletionRoutineEx(ptr, ptr, ptr, ptr, i8, i8, i8)\n\
              declare i32 @IofCallDriver(ptr, ptr)\n\
              declare ptr @ExAllocatePool2(i64, i64, i32)\n\
@@ -2844,11 +2846,16 @@ define internal i32 @direct_only(i32 %value) {
 entry:
   ret i32 %value
 }
-; <ext4win::state::volume::MountedVolumeAccess>::publish_durable
+; <ext4win::state::volume::MountedVolumeAccess>::publish_accepted
 define internal i64 @publish(ptr %selected) {
 entry:
   %value = call i64 %selected(i64 23)
   ret i64 %value
+}
+; <ext4win::state::volume::MountedVolumeAccess>::publish_commit
+define internal void @commit() {
+entry:
+  ret void
 }
 define internal i16 @detached_scope(ptr %external) {
 entry:
@@ -2862,7 +2869,7 @@ entry:
         let mut module = IrModule::parse(TYPED_DISPATCH_FIXTURE)?;
         let report = module.analyze_root_reachability()?;
         require(
-            report.function_count == 8
+            report.function_count == 9
                 && report.address_taken_count == 4
                 && report.reachable_count == 4
                 && report.violations.is_empty(),
@@ -2889,7 +2896,7 @@ entry:
             "typed compatibility changed unresolved-call scope",
         )?;
         let mut publication = Vec::new();
-        module.audit_durable_publication(&mut publication)?;
+        module.audit_publications(&mut publication)?;
         require(
             publication.is_empty(),
             "publication acquired an unrelated finding",
@@ -2936,7 +2943,8 @@ entry:
              0001:00001000 operation_timer_dpc {driver_entry:016x} f ext4win.o\n\
              0001:00001000 actor_timer_dpc {driver_entry:016x} f ext4win.o\n\
              0001:00001000 lower_request_completed {driver_entry:016x} f ext4win.o\n\
-             0001:00001000 publish_durable {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 publish_accepted {driver_entry:016x} f ext4win.o\n\
+             0001:00001000 publish_commit {driver_entry:016x} f ext4win.o\n\
              0001:00001000 IoSetCompletionRoutineEx {driver_entry:016x} f ext4win.o\n\
              0001:00001000 IofCallDriver {driver_entry:016x} f ext4win.o\n\
              0001:00001000 wdk_sys_IoSetCancelRoutine {driver_entry:016x} f ext4win.o\n\
@@ -3577,22 +3585,21 @@ define void @DriverEntry() {
         )
     }
 
-    /// The durable-publication root fails closed when its indirect callee is unresolved.
+    /// A publication root fails closed when its indirect callee is unresolved.
     #[test]
-    fn durable_publication_audit_rejects_unresolved_indirect_call() -> Result<(), super::GateError>
-    {
+    fn publication_audit_rejects_unresolved_indirect_call() -> Result<(), super::GateError> {
         let module = IrModule::parse(&release_contract_fixture(
             successful_lower_submission(),
             "ret i32 -1073741802",
             "call void %callback(ptr null)",
         ))?;
         let mut violations = Vec::new();
-        module.audit_durable_publication(&mut violations)?;
+        module.audit_publications(&mut violations)?;
         require(
             violations
                 .iter()
                 .any(|violation| violation.category == "unresolved indirect call"),
-            "durable-publication audit accepted an unresolved indirect call",
+            "publication audit accepted an unresolved indirect call",
         )
     }
 
@@ -3912,24 +3919,27 @@ define void @DriverEntry() {
 
     /// A missing publication root would make the allocation audit vacuous.
     #[test]
-    fn release_contract_requires_durable_publication() -> Result<(), super::GateError> {
+    fn release_contract_requires_every_publication() -> Result<(), super::GateError> {
         let fixture =
             release_contract_fixture(successful_lower_submission(), "ret i32 -1073741802", "");
-        let missing_publish = fixture.replace(DURABLE_PUBLISH_ROOT, "fixture::missing_publish");
-        let missing_publish = IrModule::parse(&missing_publish)?.analyze_release()?;
-        require(
-            missing_publish
-                .violations
-                .iter()
-                .any(|violation| violation.category == "post-commit allocation"),
-            "missing durable-publication root was accepted",
-        )
+        for root in PUBLICATION_ROOTS {
+            let missing = fixture.replace(root, "fixture::missing_publish");
+            let missing = IrModule::parse(&missing)?.analyze_release()?;
+            require(
+                missing
+                    .violations
+                    .iter()
+                    .any(|violation| violation.category == "publication allocation"),
+                "missing publication root was accepted",
+            )?;
+        }
+        Ok(())
     }
 
-    /// Durable publication may move and release prepared values but cannot allocate or construct
+    /// A publication may move and release prepared values but cannot allocate or construct
     /// mutable CNG state.
     #[test]
-    fn durable_publication_rejects_allocator_reachability() -> Result<(), super::GateError> {
+    fn publication_rejects_allocator_reachability() -> Result<(), super::GateError> {
         let fixture = release_contract_fixture(
             successful_lower_submission(),
             "ret i32 -1073741802",
@@ -3940,8 +3950,8 @@ define void @DriverEntry() {
             report
                 .violations
                 .iter()
-                .any(|violation| violation.category == "post-commit allocation"),
-            "durable publication allocator path was accepted",
+                .any(|violation| violation.category == "publication allocation"),
+            "publication allocator path was accepted",
         )
     }
 }

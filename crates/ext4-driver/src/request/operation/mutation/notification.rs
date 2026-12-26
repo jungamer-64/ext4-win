@@ -6,7 +6,7 @@ use crate::{
 };
 use ext4_core::{CommittedReadPass, NodeId};
 
-/// Prepares names and filters before commit; no observer sees a rejected or suspended attempt.
+/// Prepares names and filters before acceptance; no observer sees a rejected or suspended attempt.
 /// # Errors
 /// Returns metadata, ancestry, storage or allocation failures while the mutation is reversible.
 pub(super) fn prepare(

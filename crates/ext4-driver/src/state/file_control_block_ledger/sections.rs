@@ -1,4 +1,4 @@
-//! Native section exclusion acquired before commit and retained through stream publication.
+//! Native section exclusion acquired before acceptance and retained through stream publication.
 
 use super::{
     DeferredStreamLease, FileControlBlock, FileControlBlockLedger, NodeStreamMetadata,
@@ -14,7 +14,7 @@ use crate::memory::DriverVec;
 use core::ptr::NonNull;
 use ext4_core::{InodeId, NodeId};
 
-/// One explicit FCB retention authority used while durable metadata is published outside the
+/// One explicit FCB retention authority used while accepted metadata is published outside the
 /// ledger resource.
 #[derive(Debug)]
 struct StreamPublicationLease {
@@ -86,7 +86,7 @@ impl StreamSizeChangeKind {
     }
 }
 
-/// How a selected size gate establishes its exclusion before commit.
+/// How a selected size gate establishes its exclusion before acceptance.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SizeGatePreparation {
     /// The driver must seal the section, using passive work for waits or Cc/MM calls.
@@ -256,7 +256,7 @@ impl PreparedStreamSizeChanges {
     }
 }
 
-/// Metadata and the exact gates admitted for it before durable commit.
+/// Metadata and the exact gates admitted for it before acceptance.
 #[derive(Debug)]
 pub(crate) struct PreparedStreamPublication {
     /// Visibility resolves live streams by inode under the ledger lock.
@@ -265,7 +265,7 @@ pub(crate) struct PreparedStreamPublication {
     size_changes: Option<PreparedStreamSizeChanges>,
     /// Stronger exclusion for a cleanup deletion that superseded its size gates.
     _deletion: Option<PreparedStreamDeletion>,
-    /// Exact pre-effect owner recipient, kept until durable visibility.
+    /// Exact pre-effect owner recipient, kept until publication.
     retained: Option<ReservedRetainedRecipient>,
 }
 
@@ -381,7 +381,7 @@ impl StreamDeletionLease {
     }
 }
 
-/// Successful stream-deletion gate retained through disposition publication or durable unlink.
+/// Successful stream-deletion gate retained through disposition publication or unlink.
 #[derive(Debug)]
 pub(crate) struct PreparedStreamDeletion {
     /// Unique section release authority drops before the stream retention lease.
@@ -475,7 +475,7 @@ impl FileControlBlockLedger {
     ///
     /// Directory and symbolic-link metadata publications do not participate in mapped data-file
     /// truncation. A regular-file FCB that is not currently resident needs no native gate; future
-    /// opens initialize from the durable epoch after publication. A reset requires admission even
+    /// opens initialize from the current epoch after publication. A reset requires admission even
     /// at unchanged EOF; its provisional create claim retains the FCB until publication.
     /// # Errors
     ///

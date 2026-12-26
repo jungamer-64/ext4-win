@@ -26,7 +26,7 @@ pub(crate) struct TunneledName {
     pub(crate) created: Ext4Timestamp,
 }
 
-/// Allocation-complete payload retained until the removing transaction becomes durable.
+/// Allocation-complete payload retained until the removing mutation is accepted.
 #[derive(Debug)]
 pub(crate) enum TunnelRemoval {
     /// A directory allocation has lost its namespace and cannot retain cached children.
@@ -181,7 +181,7 @@ impl NameTunnel {
         }
     }
 
-    /// Publishes only after the removing transaction is durable. Cache allocation loss is benign.
+    /// Publishes only after the removing mutation is accepted. Cache allocation loss is benign.
     #[cfg_attr(
         not(test),
         expect(
@@ -201,7 +201,7 @@ impl NameTunnel {
                 return;
             };
             #[cfg(not(test))]
-            // SAFETY: VCB ownership retains the native cache; the durable removed directory key is copied by value.
+            // SAFETY: VCB ownership retains the native cache; the removed directory key is copied by value.
             unsafe {
                 ext4win_tunnel_delete_directory(self.native.as_ptr(), directory);
             }

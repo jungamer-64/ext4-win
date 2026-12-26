@@ -63,7 +63,7 @@ enum SetFilePlan {
     Rename {
         /// Caller-independent rename domain values.
         mutation: RenameMutation,
-        /// Stable CCB receiving the new location only after durable commit.
+        /// Stable CCB receiving the new location only after acceptance.
         file_object: crate::state::KernelFileObject,
     },
 }
@@ -198,7 +198,7 @@ pub(crate) enum SetFileResolution {
 /// Allocation-free driver publication paired with a set-information mutation.
 #[derive(Debug)]
 pub(crate) enum SetFilePublication {
-    /// No driver-visible state changes after commit.
+    /// No driver-visible state changes after acceptance.
     None,
     /// Reservation lifetime owned by the originating stream after this commit.
     ReserveAllocation,
@@ -214,7 +214,7 @@ pub(crate) enum SetFilePublication {
         location: Option<PreparedLinkRename>,
         /// Names replaced and added by this link.
         names: DriverVec<LinkChange>,
-        /// Ordered namespace notifications allocated before commit.
+        /// Ordered namespace notifications allocated before acceptance.
         notifications: alloc::boxed::Box<HardLinkDirectoryChanges>,
     },
     /// Shared-link location and notification moves for a committed rename.
@@ -405,8 +405,8 @@ fn publish_allocation_reservation(request: &mut PendingIrpLease<'_>) {
 }
 
 /// Publishes to the retained request's CCB without creating an independently usable pointer.
-/// The set-information plan validated this context before commit; losing it while the request is
-/// retained is an ownership inconsistency, not an ordinary post-commit failure.
+/// The set-information plan validated this context before acceptance; losing it while the request
+/// is retained is an ownership inconsistency, not an ordinary post-acceptance failure.
 fn publish_timestamp_policy(request: &mut PendingIrpLease<'_>, policy: HandleTimestampPolicy) {
     request
         .with_active(|active| {
@@ -1195,7 +1195,7 @@ fn windows_timestamp(value: LARGE_INTEGER) -> DriverResult<Ext4Timestamp> {
     crate::kernel::time::ext4_timestamp(ticks)
 }
 
-/// Whether basic-information processing produced metadata that requires durable publication.
+/// Whether basic-information processing produced metadata that a mutation must publish.
 enum BasicMetadataEffect {
     /// Only the originating handle's automatic-update policy can change.
     Unchanged,
@@ -1854,7 +1854,7 @@ impl HardLinkCountEffect {
     }
 }
 
-/// Ordered post-commit directory notifications for one hard-link mutation.
+/// Ordered post-acceptance directory notifications for one hard-link mutation.
 #[derive(Debug)]
 pub(crate) struct HardLinkDirectoryChanges {
     /// First and always-present notification.
@@ -1888,7 +1888,7 @@ struct PreparedHardLinkMutation {
     destination: PreparedNamespaceDestination,
     /// Optional archive-bit projection prepared before writes begin.
     archive_overlay: Option<WindowsOverlay>,
-    /// Fully allocated post-commit notification sequence.
+    /// Fully allocated post-acceptance notification sequence.
     changes: HardLinkDirectoryChanges,
     /// Shared location update needed only when an existing same-inode link changes spelling.
     location: Option<PreparedLinkRename>,
@@ -2410,9 +2410,9 @@ struct PreparedRenameMutation {
     destination: RenameNamespaceAction,
     /// Parent-directory oplock effects derived from the resolved target state.
     oplocks: NamespaceOplockPlan,
-    /// New handle location published only after durable commit.
+    /// New handle location published only after acceptance.
     location: OpenedLocation,
-    /// Fully allocated post-commit notification sequence.
+    /// Fully allocated post-acceptance notification sequence.
     notifications: RenameDirectoryNameChanges,
     /// Advisory destination metadata retained until the same mutation can apply it.
     tunneled: Option<crate::kernel::name_tunnel::TunneledName>,

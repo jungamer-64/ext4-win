@@ -31,9 +31,9 @@ enum RelocationPreparation {
     Required(crate::state::StreamRelocationLease),
     /// A passive worker uniquely owns the lease.
     Preparing,
-    /// Exact logical data remains frozen through durable map publication.
+    /// Exact logical data remains frozen until the new map is published.
     Sealed(crate::state::PreparedStreamRelocation),
-    /// Durable map publication consumed the exclusion.
+    /// Publication of the new map consumed the exclusion.
     Published,
 }
 

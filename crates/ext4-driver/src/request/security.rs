@@ -95,7 +95,7 @@ fn short_output_completion(
 pub(crate) enum SetSecurityOutcome {
     /// The selected fields already describe the committed inode; no journal write is needed.
     Unchanged,
-    /// The replacement has been staged and requires durable publication before success.
+    /// The replacement has been staged and requires acceptance before success.
     Staged,
 }
 

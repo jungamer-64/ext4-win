@@ -507,7 +507,7 @@ impl PendingExistingCreateOpen {
         }
     }
 
-    /// Consumes a completed open, or a reset whose metadata is durably published.
+    /// Consumes a completed open, or a reset whose metadata is published.
     fn complete(
         mut self,
         gate: Option<&PreparedStreamWriteOpen>,
@@ -792,7 +792,7 @@ fn stage_existing_create(
     Err(DriverError::InternalInvariantViolation)
 }
 
-/// Publishes the operation-owned existing claim after its reset commit is durable.
+/// Publishes the operation-owned existing claim after its reset is accepted.
 pub(crate) fn publish_existing_mutation(
     pending: &mut Option<PendingExistingCreateOpen>,
     gate: Option<&PreparedStreamWriteOpen>,

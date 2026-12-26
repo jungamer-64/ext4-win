@@ -49,7 +49,7 @@ pub(crate) struct QuotaControl {
     log_flags: u32,
 }
 
-/// Only crossings in the pass that reaches durable publication are visible.
+/// Only crossings in the pass that is accepted are visible.
 /// A terminal denial excludes every earlier provisional charge in the batch.
 #[derive(Default, Debug)]
 pub(crate) struct Notifications {

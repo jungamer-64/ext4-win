@@ -267,7 +267,7 @@ impl DirectoryChangeAction {
 /// Committed namespace mutation prepared before its ext4 transaction is published.
 #[derive(Debug)]
 pub(crate) struct DirectoryChange {
-    /// Removing-link data admitted before staging and cached only after durable publication.
+    /// Removing-link data admitted before staging and cached only after publication.
     pub(super) tunnel: Option<Box<crate::kernel::name_tunnel::TunnelRemoval>>,
     /// Anchored names and crossed-directory access projections prepared together.
     path: DirectoryNotificationPath,
@@ -296,7 +296,7 @@ impl DirectoryChange {
             })
     }
 
-    /// Captures cache data before mutation; publication remains tied to this durable event.
+    /// Captures cache data before mutation; publication remains tied to this event.
     /// # Errors
     /// Returns namespace metadata, encoding or allocation failures before staging writes.
     pub(crate) fn with_tunnel(
@@ -896,7 +896,8 @@ impl Eq for DirectoryNotificationDirectoryName {}
 /// Full synthetic target path reported to the FsRtl notification package.
 #[derive(Debug)]
 pub(super) struct DirectoryNotificationTarget {
-    /// Complete UTF-16 target, allocated before commit and retained through synchronous reporting.
+    /// Complete UTF-16 target, allocated before acceptance and retained through synchronous
+    /// reporting.
     pub(super) units: DriverVec<u16>,
     /// UTF-16 byte count of the populated target path.
     pub(super) byte_length: u16,
@@ -905,7 +906,7 @@ pub(super) struct DirectoryNotificationTarget {
 }
 
 /// Each enclosing watch anchor adds the directory crossed below it. Descriptors and names
-/// are built under one committed read pass and identity snapshot before durable publication.
+/// are built under one committed read pass and identity snapshot before publication.
 #[derive(Debug)]
 struct DirectoryNotificationPath {
     /// Immediate parent followed by outward traversal; each prefix ends at one watch anchor.

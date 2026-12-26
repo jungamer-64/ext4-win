@@ -160,9 +160,9 @@ enum FreezePreparation {
     Required(crate::state::StreamFreezeLease),
     /// Worker owns preparation; the logical operation can only await its result.
     Preparing,
-    /// Data and sections remain excluded through durable publication.
+    /// Data and sections remain excluded through publication.
     Sealed(crate::state::FrozenStream),
-    /// Durable protection is published; this request retains no native exclusion.
+    /// The protection is published; this request retains no native exclusion.
     Published,
 }
 
@@ -382,7 +382,7 @@ enum OplockResume {
 struct CleanupParentOplockAuthority {
     /// Exact pending-delete parent covered by the removal check.
     parent: ext4_core::DirectoryNodeId,
-    /// Node reservation retained until durable namespace publication.
+    /// Node reservation retained until namespace publication.
     _mutation: crate::state::OplockMutationLease,
 }
 
@@ -399,7 +399,7 @@ struct PendingNamespaceOplocks {
 type NamespaceOplockReservations =
     [Option<crate::state::OplockMutationLease>; NamespaceOplockPlan::MAX_REQUIREMENTS];
 
-/// Namespace oplock authority retained until durable namespace publication.
+/// Namespace oplock authority retained until namespace publication.
 #[derive(Debug)]
 struct NamespaceOplockAuthority {
     /// Exact preflight plan revalidated immediately before staging ext4 writes.
@@ -443,7 +443,7 @@ impl PendingNamespaceOplocks {
         Ok(())
     }
 
-    /// Converts fully checked reservations into durable-publication authority.
+    /// Converts fully checked reservations into publication authority.
     fn authorize(self) -> NamespaceOplockAuthority {
         NamespaceOplockAuthority {
             plan: self.plan,

@@ -332,13 +332,13 @@ pub(crate) struct PendingCreatePublication {
     staged_stream: StagedNodeStreamMetadata,
     /// Create-owned FILE_OBJECT identity retained by the top-level IRP.
     file_object: KernelFileObject,
-    /// Authorized policy used to prepare the first-open claim and its handle before commit.
+    /// Authorized policy used to prepare the first-open claim and its handle before acceptance.
     policy: CreateHandlePolicy,
     /// Selected namespace link interned when the staged FCB is admitted.
     location: OpenedLocation,
     /// Optional delete-on-close publication.
     pending_deletion: Option<PendingFileDeletion>,
-    /// Names actually staged in this creation, pending durable publication.
+    /// Names actually staged in this creation, pending publication.
     link: LinkChange,
     /// Preallocated directory notification payload.
     notification: DirectoryChange,
@@ -347,7 +347,7 @@ pub(crate) struct PendingCreatePublication {
 impl PendingCreatePublication {
     /// Acquires the unique first-open FCB/share claim for this staged child.
     ///
-    /// This boundary runs after mutation intent is reserved and before commit admission. Atomic
+    /// This boundary runs after mutation intent is reserved and before acceptance. Atomic
     /// create policies remain explicitly unsealed until the live create IRP visits FsRtl.
     /// # Errors
     ///
@@ -412,7 +412,7 @@ impl PendingCreatePublication {
     }
 }
 
-/// Fully prepared post-commit create publication.
+/// Fully prepared post-acceptance create publication.
 #[derive(Debug)]
 pub(crate) struct PreparedCreatePublication {
     /// Pending native grant for the first handle, distinct from namespace publication.
@@ -421,9 +421,9 @@ pub(crate) struct PreparedCreatePublication {
     paging: Option<paging_file::PagingInitialization>,
     /// Fully prepared handle and its unpublished stream claim.
     attachment: PreparedNodeAttachment,
-    /// Atomic create reservation state retained through commit durability.
+    /// Atomic create reservation state retained through acceptance.
     oplock: NewCreateOplockState,
-    /// Names actually staged in this creation, pending durable publication.
+    /// Names actually staged in this creation, pending publication.
     pub(crate) link: LinkChange,
     /// Preallocated directory notification payload.
     notification: Option<DirectoryChange>,

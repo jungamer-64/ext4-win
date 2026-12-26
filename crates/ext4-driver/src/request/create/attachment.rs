@@ -178,7 +178,7 @@ impl CreateFileObjectFlags {
 pub(super) struct PreparedNodeAttachment {
     /// Rolls back share access and FCB retention if attachment is abandoned.
     claim: PendingFileControlBlockClaim,
-    /// Allocated before commit and transferred to FILE_OBJECT as its CCB.
+    /// Allocated before acceptance and transferred to FILE_OBJECT as its CCB.
     handle: Box<OpenedHandle>,
     /// Native projection of the admitted handle mode.
     flags: CreateFileObjectFlags,
@@ -221,7 +221,7 @@ impl PreparedNodeAttachment {
         self.pending_deletion.as_ref()
     }
 
-    /// Attaches an admitted open or durably committed create without allocating.
+    /// Attaches an admitted open or accepted create without allocating.
     pub(super) fn publish(self, operations: &mut MountedVolumeAccess<'_>) {
         let Self {
             claim,
@@ -252,7 +252,7 @@ impl PreparedNodeAttachment {
 /// The prepared claim or attached FILE_OBJECT retains this exact stream through publication.
 #[expect(
     unsafe_code,
-    reason = "create publication consumes a live FCB claim only after durable commit"
+    reason = "create publication consumes a live FCB claim only after acceptance"
 )]
 fn publish_create_allocation(fcb: NonNull<FileControlBlock>) {
     let fcb = unsafe {
@@ -262,7 +262,7 @@ fn publish_create_allocation(fcb: NonNull<FileControlBlock>) {
     fcb.publish_allocation_reservation(true);
 }
 
-/// FCB reference and share claim that rolls back unless durable publication consumes it.
+/// FCB reference and share claim that rolls back unless publication consumes it.
 #[derive(Debug)]
 pub(super) struct PendingFileControlBlockClaim {
     /// Open FCB reference and share claim.
@@ -376,7 +376,7 @@ impl Drop for PendingFileControlBlockClaim {
 // only the reactor thread consumes or drops this claim.
 unsafe impl Send for PendingFileControlBlockClaim {}
 
-/// Publishes prepared node contexts through the stable FILE_OBJECT captured before commit.
+/// Publishes prepared node contexts through the stable FILE_OBJECT captured before acceptance.
 #[expect(
     unsafe_code,
     reason = "successful create exclusively publishes one advanced header and prepared CCB"

@@ -1808,7 +1808,7 @@ unsafe impl Send for OwnedIrp {}
 /// Unique terminal IRP notification after all request-owned resources have been released.
 ///
 /// The reactor must relinquish scheduling and actor authority before consuming this value.
-/// Preparation cannot allocate or fail after a durable publication has committed.
+/// Preparation cannot allocate or fail after the mutation has been accepted.
 #[derive(Debug)]
 #[must_use]
 pub(crate) struct PreparedIrpCompletion {
@@ -1912,7 +1912,7 @@ impl PreparedIrpCompletion {
     ///
     /// The reactor has already released actor borrows and the top-level handle lane. Upper
     /// completion callbacks may now query the filesystem without preventing actor progress.
-    /// Queueing cannot allocate or fail after durable publication. The returned status is the
+    /// Queueing cannot allocate or fail after acceptance. The returned status is the
     /// prepared request result; notification and callback rundown can finish asynchronously.
     pub(super) fn notify(self) -> NTSTATUS {
         #[cfg(not(test))]

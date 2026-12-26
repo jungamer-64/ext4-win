@@ -1192,7 +1192,7 @@ impl NodeStream {
     ///
     /// The native header is the commit point. A Cache Manager failure occurs after that point and
     /// is therefore returned as [`StreamMetadataPublication::CacheProjectionFailed`], not `Err`.
-    /// Callers may invoke this only after ext4 durability and visibility publication for `epoch`.
+    /// Callers may invoke this only after `epoch` became current.
     /// `projection` must come from the gate that covers a size change of this stream, or be
     /// [`SizeProjection::Unchanged`] when no gate covers it. A stream that can never be cached
     /// uses [`SizeProjection::Uncached`] instead. The volume reactor serializes publications; the

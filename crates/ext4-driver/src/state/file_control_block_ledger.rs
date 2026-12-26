@@ -9,7 +9,7 @@ mod resource;
 /// Reserved retained owner and final stream-to-actor transfer.
 mod retained;
 pub(crate) use retained::{RegularFileBacking, ReservedRetainedRecipient, RetainedStreamLoan};
-/// Section exclusion and durable stream projection.
+/// Section exclusion and projection of accepted metadata.
 mod sections;
 pub(crate) use sections::{
     PreparedStreamDeletion, PreparedStreamPublication, PreparedStreamSizeChange,
@@ -238,7 +238,7 @@ pub(crate) struct PreparedFileReplacement {
 }
 
 impl PreparedFileReplacement {
-    /// Consumes only the removed link after durable replacement.
+    /// Consumes only the removed link after an accepted replacement.
     pub(crate) fn publish(self) {
         if let Some(link) = self.link {
             link.publish();
@@ -1480,7 +1480,7 @@ impl FileControlBlockLedger {
     ) -> FileCleanupDisposition {
         self.with_opened_locations(fcb, |links| links.claim_deletion())
     }
-    /// Publishes the durable removal of one claimed link.
+    /// Publishes the accepted removal of one claimed link.
     pub(super) fn complete_delete(
         &self,
         fcb: NonNull<FileControlBlock>,

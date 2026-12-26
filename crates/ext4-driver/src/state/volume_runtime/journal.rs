@@ -5,9 +5,9 @@ use crate::kernel::fatal::KernelWideInconsistency;
 use crate::kernel::status::DriverResult;
 use crate::kernel::time::monotonic_millis;
 use ext4_core::{
-    Acceptance, CheckpointPublication, CommittedTransaction, DataWriteLease, EpochSequence, Error,
-    JournalGoal, JournalWork, ReservedMutation, RetainedLinkIdentity, RetainedNode, WriteAdmission,
-    WrittenMutation,
+    Acceptance, CheckpointPublication, CommittedEpoch, CommittedTransaction, DataWriteLease,
+    EpochSequence, Error, JournalGoal, JournalWork, ReservedMutation, RetainedLinkIdentity,
+    WriteAdmission, WrittenMutation,
 };
 
 /// Clock of the journal writer. Waiting callers and a large transaction do not wait for it.
@@ -124,26 +124,6 @@ impl JournalDemand {
     }
 }
 
-/// Outcome of joining the running transaction.
-#[derive(Debug)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "a mutation refused for lack of room must be returned whole, and boxing it could itself run out of memory"
-)]
-pub(crate) enum MutationAcceptance<T> {
-    /// The successor epoch is current.
-    Accepted(T),
-    /// Another commit has to start before the transaction has room.
-    Full {
-        /// Unchanged mutation.
-        mutation: WrittenMutation,
-        /// Permission that the finished data writes still hold.
-        lease: DataWriteLease,
-        /// Unused epoch storage.
-        slot: EpochPublicationSlot,
-    },
-}
-
 impl VolumeRuntime {
     /// Prepares ordered data writes of a mutation that holds all of its intents.
     /// # Errors
@@ -171,7 +151,8 @@ impl VolumeRuntime {
         }
     }
 
-    /// Makes a mutation visible and puts it into the running transaction.
+    /// Puts a mutation into the running transaction. The caller must install an accepted epoch
+    /// with [`Self::publish_accepted`] before anything else uses this runtime.
     /// # Errors
     /// Rejects lost ownership, an unreliable volume, changed dependencies, or exhausted memory
     /// and accounting. The current epoch then stays in place, and the lease is returned.
@@ -179,8 +160,7 @@ impl VolumeRuntime {
         &mut self,
         mutation: WrittenMutation,
         lease: DataWriteLease,
-        slot: EpochPublicationSlot,
-    ) -> DriverResult<MutationAcceptance<Option<RetainedNode>>> {
+    ) -> DriverResult<Acceptance> {
         let authority = self
             .require_media_ownership()
             .and_then(|()| self.failure.authorize_mutation());
@@ -188,20 +168,18 @@ impl VolumeRuntime {
             self.abandon_writes(lease);
             return Err(error);
         }
-        let accepted = match mutation.accept(lease, &mut self.coordinator, self.epochs.current())? {
-            Acceptance::Accepted(accepted) => accepted,
-            Acceptance::Full { mutation, lease } => {
-                return Ok(MutationAcceptance::Full {
-                    mutation,
-                    lease,
-                    slot,
-                });
-            }
-        };
-        self.metadata_cache.publish(&accepted.epoch);
-        self.epochs.publish(slot, accepted.epoch);
+        Ok(mutation.accept(lease, &mut self.coordinator, self.epochs.current())?)
+    }
+
+    /// Makes the epoch of an accepted mutation current.
+    pub(in crate::state) fn publish_accepted(
+        &mut self,
+        slot: EpochPublicationSlot,
+        epoch: CommittedEpoch,
+    ) {
+        self.metadata_cache.publish(&epoch);
+        self.epochs.publish(slot, epoch);
         self.journal.arm(monotonic_millis());
-        Ok(MutationAcceptance::Accepted(accepted.retained))
     }
 
     /// Whether storage already holds what a goal asks for.
