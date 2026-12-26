@@ -130,6 +130,130 @@ fn linear_directory_converts_to_one_or_two_htree_leaves_without_losing_bindings(
 }
 
 #[test]
+fn a_full_htree_root_grows_into_interior_nodes_without_losing_bindings() -> Result<()> {
+    // Small blocks need few names to fill the root and then one of its interior nodes.
+    const BLOCK: usize = 1024;
+    let mut disk = Disk::fixture();
+    disk.filesystem =
+        include_bytes!("../../../../tools/xtask/fixtures/journal/external-1k-v2-32.filesystem.img")
+            .to_vec();
+    disk.journal =
+        include_bytes!("../../../../tools/xtask/fixtures/journal/external-1k-v2-32.journal.img")
+            .to_vec();
+    let mut fixture = Fixture::from_disk(disk)?;
+    let file = fixture.a;
+    let directory = fixture.mutate(|pass| {
+        let root = pass.directory(DirectoryNodeId::ROOT)?;
+        pass.create_directory(
+            root,
+            &Ext4Name::new(b"grown-index")?,
+            NewDirectoryMetadata::new(namespace_owner(), Ext4Permissions::new(0o755)?),
+        )
+        .map(|directory| directory.id())
+    })?;
+    // The fixture has 256-byte inodes and the descriptor of group zero at byte 2048.
+    let inode = usize::try_from(fixture_u32(&fixture.disk.filesystem, 2048 + 8)?)
+        .ok()
+        .zip(usize::try_from(NodeId::Directory(directory).inode().as_u32()).ok())
+        .and_then(|(table, number)| {
+            table
+                .checked_mul(BLOCK)?
+                .checked_add(number.checked_sub(1)?.checked_mul(256)?)
+        })
+        .ok_or(Error::DeviceRange)?;
+    let field = |base: usize, offset: usize| base.checked_add(offset).ok_or(Error::DeviceRange);
+    // An eight-byte checksum record follows each table.
+    let limit = |header: usize| {
+        BLOCK
+            .checked_sub(header)
+            .and_then(|bytes| bytes.checked_sub(8))
+            .map(|bytes| bytes / 8)
+            .ok_or(Error::DeviceRange)
+    };
+    let half = |disk: &Disk, offset: usize| -> Result<usize> {
+        usize::try_from(fixture_u32(&disk.filesystem, offset)? & 0xffff)
+            .map_err(|_| Error::DeviceRange)
+    };
+
+    let mut names = Vec::new();
+    let mut nodes = 0;
+    while nodes < 3 {
+        assert!(
+            names.len() < 1024,
+            "the directory never grew a third interior node"
+        );
+        let name = Ext4Name::new(alloc::format!("{:0255}", names.len()).as_bytes())?;
+        fixture.mutate(|pass| {
+            let source = pass.hard_link_source(HardLinkNodeId::File(file))?;
+            let directory = pass.directory(directory)?;
+            pass.create_hard_link(source, directory, &name, NamespaceDestination::Vacant)
+        })?;
+        names.push(name);
+
+        let disk = &fixture.disk;
+        // The extents of this directory stay few enough to fit its inode.
+        assert_eq!(half(disk, field(inode, 40)?)?, 0xf30a);
+        assert_eq!(fixture_u32(&disk.filesystem, field(inode, 44)?)? >> 16, 0);
+        let mut extents = Vec::new();
+        for extent in 0..half(disk, field(inode, 42)?)? {
+            let record = extent
+                .checked_mul(12)
+                .and_then(|offset| offset.checked_add(52))
+                .and_then(|offset| offset.checked_add(inode))
+                .ok_or(Error::DeviceRange)?;
+            extents.push((
+                fixture_u32(&disk.filesystem, record)?,
+                fixture_u32(&disk.filesystem, field(record, 8)?)?,
+            ));
+        }
+        let address = |logical: u32| {
+            extents
+                .iter()
+                .rev()
+                .find(|(first, _physical)| *first <= logical)
+                .and_then(|(first, physical)| physical.checked_add(logical.checked_sub(*first)?))
+                .and_then(|physical| usize::try_from(physical).ok())
+                .and_then(|physical| physical.checked_mul(BLOCK))
+                .ok_or(Error::DeviceRange)
+        };
+        let root = address(0)?;
+        if fixture_u32(&disk.filesystem, field(inode, 32)?)? & 0x1000 == 0
+            || half(disk, field(root, 0x1e)?)? == 0
+        {
+            continue;
+        }
+        assert_eq!(half(disk, field(root, 0x1e)?)?, 1);
+        assert_eq!(half(disk, field(root, 0x20)?)?, limit(0x20)?);
+        nodes = half(disk, field(root, 0x22)?)?;
+        for entry in 0..nodes {
+            let child = entry
+                .checked_mul(8)
+                .and_then(|offset| offset.checked_add(0x24))
+                .ok_or(Error::DeviceRange)?;
+            let node = address(fixture_u32(&disk.filesystem, field(root, child)?)?)?;
+            assert_eq!(half(disk, field(node, 8)?)?, limit(8)?);
+            assert!((1..=limit(8)?).contains(&half(disk, field(node, 10)?)?));
+        }
+    }
+
+    fixture.remount()?;
+    for name in &names {
+        assert!(matches!(
+            fixture.read(|pass| pass.lookup_child(directory, name))?,
+            ChildLookup::Found(child) if *child.node() == NodeId::File(file)
+        ));
+    }
+    let mut reader = DirectoryReader::new(directory, DirectoryScanCursor::start());
+    let mut listed = alloc::collections::BTreeSet::new();
+    while let Some(entry) = fixture.read(|pass| pass.next_directory_entry(&mut reader))? {
+        assert!(listed.insert(entry.entry().name().bytes().to_vec()));
+    }
+    assert_eq!(listed.len(), names.len().saturating_add(2));
+    assert!(names.iter().all(|name| listed.contains(name.bytes())));
+    Ok(())
+}
+
+#[test]
 fn staged_full_linear_directory_converts_without_losing_bindings() -> Result<()> {
     for (added_len, expected_size) in [(116, 8192), (117, 12288)] {
         let mut fixture = Fixture::new()?;

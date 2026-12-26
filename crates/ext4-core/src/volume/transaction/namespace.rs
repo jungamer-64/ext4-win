@@ -1896,13 +1896,14 @@ impl MetadataMutation<'_, '_> {
                     return Err(Error::DirectoryIndexFull);
                 }
                 let boundary = split.boundary();
-                let right = split.into_right();
+                let left = level.index().to_node(block_bytes, checksum)?;
+                let right = split.into_right().to_node(block_bytes, checksum)?;
                 let (left_logical, left_physical) =
                     self.allocate_directory_block(tree, next_logical)?;
                 let (right_logical, right_physical) =
                     self.allocate_directory_block(tree, next_logical)?;
                 let mut left_bytes = memory::repeated_vec(0_u8, block_bytes)?;
-                write_htree_node(&mut left_bytes, level.index(), checksum)?;
+                write_htree_node(&mut left_bytes, &left, checksum)?;
                 let mut right_bytes = memory::repeated_vec(0_u8, block_bytes)?;
                 write_htree_node(&mut right_bytes, &right, checksum)?;
                 let mut root_routes = Vec::new();

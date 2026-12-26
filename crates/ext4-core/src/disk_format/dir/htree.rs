@@ -529,6 +529,18 @@ impl DxIndex {
         )
     }
 
+    /// Copies the routes of a split root into an interior-node table. The two table kinds have
+    /// different capacities, and serialization accepts only the capacity of its own block.
+    /// # Errors
+    ///
+    /// Returns an error when the block geometry is invalid or allocation fails.
+    pub(crate) fn to_node(&self, block_size: usize, checksum: DirectoryChecksum) -> Result<Self> {
+        Self::from_routes(
+            dx_capacity(block_size, DX_NODE_COUNT_OFFSET, checksum)?,
+            memory::copied_slice(&self.entries)?,
+        )
+    }
+
     /// Inserts one route after the selected child, splitting by entry median when full.
     /// # Errors
     ///
