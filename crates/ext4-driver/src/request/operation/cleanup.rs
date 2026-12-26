@@ -11,10 +11,8 @@ enum CleanupState {
     Dormant,
     /// Wait for earlier requests on this FILE_OBJECT before releasing its resources.
     Ready(OwnedIrp),
-    /// The operation retains the IRP while a worker notifies FsRtl of cleanup.
-    Notifying(OwnedIrp),
-    /// The cache-uninitialization worker holds the IRP and returns it with the result.
-    Uninitializing,
+    /// The native release worker holds the IRP and returns it with the result.
+    ReleasingNative,
     /// A frozen snapshot defers handle release, even if no deletion will be needed.
     Releasing(OwnedIrp),
     /// No request is stored here while the event is handled or the IRP moves to a mutation.
@@ -24,7 +22,7 @@ enum CleanupState {
 /// Cleanup owns releases independently from journal mutation admission.
 #[derive(Debug)]
 pub(super) struct CleanupOperation {
-    /// Oplock notification leaves the IRP here; cache uninitialization takes it instead.
+    /// The IRP leaves this state only for the native release worker or a later mutation.
     state: CleanupState,
     /// First native failure observed before handle release completed.
     failure: Option<DriverError>,
@@ -34,7 +32,7 @@ pub(super) struct CleanupOperation {
 
 /// Oplock release and grant exclusion retain distinct native and mutation responsibilities.
 struct PreparedCleanupOplock {
-    /// Native lock release retained through the cleanup IRP's worker ownership.
+    /// Native lock release executed while the worker owns the cleanup IRP.
     check: crate::irp::CleanupOplock,
     /// Failure to reserve a grant barrier cannot suppress mandatory native releases.
     exclusion: CleanupGrantExclusion,
@@ -134,27 +132,40 @@ impl CleanupOperation {
         }
     }
 
-    /// Uninitializes only the handle's cache map; this releases resources and requests no media
-    /// durability. The native call must remain outside the actor because Cc may reenter paging.
-    fn uninitialize(
+    /// Keeps a prepared release, recording a failure without suppressing the other releases.
+    fn retain_prepared<T>(&mut self, prepared: DriverResult<Option<T>>) -> Option<T> {
+        prepared.unwrap_or_else(|error| {
+            self.record_failure(Err(error));
+            None
+        })
+    }
+
+    /// Hands every native release of this handle to one worker turn. They request no media
+    /// durability, and must remain outside the actor because an oplock release can complete
+    /// other requests and Cc may reenter paging.
+    fn release_native(
         mut self: Box<Self>,
         mut owned: OwnedIrp,
         access: &mut MountedVolumeAccess<'_>,
     ) -> OperationTransition {
-        match crate::request::file_info::prepare_cleanup_cache_lease(owned.request(), access) {
-            Ok(Some(file_object)) => {
-                let work = crate::irp::PassiveWork::uninitialize(file_object, owned);
-                self.state = CleanupState::Uninitializing;
-                OperationTransition::SubmitPassiveWork {
-                    work,
-                    suspended: self,
-                }
+        let prepared = Self::prepare_oplock(&mut owned, access);
+        let oplock = self.retain_prepared(prepared).map(|prepared| {
+            match prepared.exclusion {
+                CleanupGrantExclusion::Reserved(mutation) => self.mutation = Some(mutation),
+                CleanupGrantExclusion::Rejected(error) => self.record_failure(Err(error)),
             }
-            Ok(None) => self.release(owned, access),
-            Err(error) => {
-                self.record_failure(Err(error));
-                self.release(owned, access)
-            }
+            prepared.check
+        });
+        let prepared =
+            crate::request::file_info::prepare_cleanup_cache_lease(owned.request(), access);
+        let cache = self.retain_prepared(prepared);
+        if oplock.is_none() && cache.is_none() {
+            return self.release(owned, access);
+        }
+        self.state = CleanupState::ReleasingNative;
+        OperationTransition::SubmitPassiveWork {
+            work: crate::irp::PassiveWork::release_handle(oplock, cache, owned),
+            suspended: self,
         }
     }
 
@@ -242,42 +253,13 @@ impl MountedVolumeOperation for CleanupOperation {
                 CompletionEvent::Dispatch(DispatchEvent::Admitted | DispatchEvent::CancelRequested),
             ) => self.release(owned, access),
             (
-                CleanupState::Ready(mut owned),
+                CleanupState::Ready(owned),
                 CompletionEvent::HandleDrained(crate::irp::FinalizationRequest::Cleanup),
-            ) => match Self::prepare_oplock(&mut owned, access) {
-                Ok(Some(prepared)) => {
-                    match prepared.exclusion {
-                        CleanupGrantExclusion::Reserved(mutation) => self.mutation = Some(mutation),
-                        CleanupGrantExclusion::Rejected(error) => self.record_failure(Err(error)),
-                    }
-                    let work = owned.request().with_active(|active| {
-                        crate::irp::PassiveWork::cleanup_oplock(prepared.check, active)
-                    });
-                    self.state = CleanupState::Notifying(owned);
-                    OperationTransition::SubmitPassiveWork {
-                        work,
-                        suspended: self,
-                    }
-                }
-                Ok(None) => self.uninitialize(owned, access),
-                Err(error) => {
-                    self.record_failure(Err(error));
-                    self.uninitialize(owned, access)
-                }
-            },
+            ) => self.release_native(owned, access),
             (
-                CleanupState::Notifying(owned),
+                CleanupState::ReleasingNative,
                 CompletionEvent::PassiveCompleted(
-                    crate::irp::PassiveWorkCompletion::CleanupOplock(result),
-                ),
-            ) => {
-                self.record_failure(result);
-                self.uninitialize(owned, access)
-            }
-            (
-                CleanupState::Uninitializing,
-                CompletionEvent::PassiveCompleted(
-                    crate::irp::PassiveWorkCompletion::Uninitialize { owned, result },
+                    crate::irp::PassiveWorkCompletion::ReleaseHandle { owned, result },
                 ),
             ) => {
                 self.record_failure(result);

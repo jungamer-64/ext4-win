@@ -301,7 +301,7 @@ pub(crate) struct CleanupOplock {
     stream: OplockStreamLease,
     /// Create-time deletion is independent of later disposition changes.
     deletion: CreateDeletion,
-    /// Exact handle identity retained by the suspended cleanup IRP.
+    /// Exact handle identity retained by the worker-owned cleanup IRP.
     file: crate::state::KernelFileObject,
     /// Original requestor identity used by FsRtl byte-range locks.
     requestor: super::RequestorProcess,
@@ -322,7 +322,7 @@ impl CleanupOplock {
         }
     }
     /// Releases byte-range locks, then runs oplock cleanup even if unlocking failed. The
-    /// worker keeps completion authority and continues with cache and handle releases.
+    /// worker keeps completion authority and continues with the cache-map release.
     /// # Errors
     /// A pending oplock result violates the synchronous contract. A negative oplock status
     /// takes precedence over the unlock result; otherwise the unlock result is returned.

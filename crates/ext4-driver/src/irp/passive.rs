@@ -1,5 +1,6 @@
 //! Owned PASSIVE_LEVEL native work and reactor completion ownership.
 
+#[cfg(not(test))]
 use core::ptr::NonNull;
 
 #[cfg(not(test))]
@@ -155,18 +156,15 @@ pub(crate) enum PassiveWork {
         /// Exact stream and ledger-owned movement admission.
         stream: crate::state::StreamRelocationLease,
     },
-    /// Release byte-range locks and notify FsRtl of cleanup outside the actor.
-    CleanupOplock {
-        /// Exact retained stream and create-time deletion semantics.
-        check: super::CleanupOplock,
-        /// Live cleanup IRP retained by the suspended finalization owner.
-        irp: NonNull<wdk_sys::IRP>,
-    },
-    /// Release one FILE_OBJECT's private cache map.
-    Uninitialize {
-        /// Stream and FILE_OBJECT identity retained through uninitialization.
-        file_object: FileObjectCacheLease,
-        /// Sole completion owner retains FILE_OBJECT through native teardown.
+    /// Release one cleaned FILE_OBJECT's native state in a single worker turn: byte-range locks
+    /// and the oplock first, then the private cache map.
+    ReleaseHandle {
+        /// Retained stream and create-time deletion semantics, absent if they could not be captured.
+        oplock: Option<super::CleanupOplock>,
+        /// Stream and FILE_OBJECT identity retained through cache-map teardown, absent if the
+        /// lease could not be acquired.
+        cache: Option<FileObjectCacheLease>,
+        /// Sole completion owner retains FILE_OBJECT through both native releases.
         owned: super::OwnedIrp,
     },
 }
@@ -248,13 +246,12 @@ pub(crate) enum PassiveWorkCompletion {
     FreezeStream(DriverResult<crate::state::FrozenStream>),
     /// Frozen physical-map mutation authority retained through committed publication.
     PrepareRelocation(DriverResult<crate::state::PreparedStreamRelocation>),
-    /// Synchronous handle-oplock release status; driver completion ownership remains retained.
-    CleanupOplock(DriverResult<()>),
-    /// Private cache-map uninitialization status.
-    Uninitialize {
+    /// Native handle-release status. A failed step never suppresses the following one.
+    ReleaseHandle {
         /// Completion authority returned after native FILE_OBJECT access ends.
         owned: super::OwnedIrp,
-        /// Exact teardown outcome, including failure before worker submission.
+        /// First failure of the lock, oplock and cache-map releases, in that order, or the
+        /// failure that prevented worker submission.
         result: DriverResult<()>,
     },
 }
@@ -320,8 +317,7 @@ impl PassiveWork {
             | Self::Identity(_)
             | Self::Policy(_)
             | Self::QuotaControl(_)
-            | Self::Uninitialize { .. }
-            | Self::CleanupOplock { .. } => Ok(()),
+            | Self::ReleaseHandle { .. } => Ok(()),
             Self::SectorSize { .. }
             | Self::Mdl { .. }
             | Self::Read { .. }
@@ -339,16 +335,6 @@ impl PassiveWork {
         }
     }
 
-    /// Captures cleanup-only FsRtl work while the suspended IRP remains the sole completion owner.
-    pub(crate) fn cleanup_oplock(
-        check: super::CleanupOplock,
-        active: &super::ActiveIrp<'_>,
-    ) -> Self {
-        Self::CleanupOplock {
-            check,
-            irp: active.irp,
-        }
-    }
     /// Captures MDL work under the exclusive top-level completion owner.
     pub(crate) fn mdl(
         file_object: FileObjectCacheLease,
@@ -416,12 +402,17 @@ impl PassiveWork {
         Self::PrepareWriteOpen { stream }
     }
 
-    /// Builds one FILE_OBJECT cache-map uninitialization.
-    pub(crate) const fn uninitialize(
-        file_object: FileObjectCacheLease,
+    /// Captures every native release of one cleaned handle under its completion owner.
+    pub(crate) const fn release_handle(
+        oplock: Option<super::CleanupOplock>,
+        cache: Option<FileObjectCacheLease>,
         owned: super::OwnedIrp,
     ) -> Self {
-        Self::Uninitialize { file_object, owned }
+        Self::ReleaseHandle {
+            oplock,
+            cache,
+            owned,
+        }
     }
 
     /// Executes the sole native call selected before the actor suspended.
@@ -557,17 +548,25 @@ impl PassiveWork {
             Self::PrepareRelocation { stream } => {
                 PassiveWorkCompletion::PrepareRelocation(stream.execute())
             }
-            Self::CleanupOplock { check, irp } => {
-                PassiveWorkCompletion::CleanupOplock(check.execute(irp))
-            }
-            Self::Uninitialize {
-                file_object,
+            Self::ReleaseHandle {
+                oplock,
+                cache,
                 mut owned,
             } => {
-                let result = owned.request().with_active(|active| {
-                    file_object.uninitialize(active.current_stack()?.file_object()?)
+                let oplock = oplock.map_or(Ok(()), |check| {
+                    owned
+                        .request()
+                        .with_active(|active| check.execute(active.irp))
                 });
-                PassiveWorkCompletion::Uninitialize { owned, result }
+                let cache = cache.map_or(Ok(()), |file_object| {
+                    owned.request().with_active(|active| {
+                        file_object.uninitialize(active.current_stack()?.file_object()?)
+                    })
+                });
+                PassiveWorkCompletion::ReleaseHandle {
+                    owned,
+                    result: oplock.and(cache),
+                }
             }
         }
     }
@@ -613,8 +612,7 @@ impl PassiveWork {
             Self::PrepareWriteOpen { .. } => PassiveWorkCompletion::PrepareWriteOpen(Err(error)),
             Self::FreezeStream { .. } => PassiveWorkCompletion::FreezeStream(Err(error)),
             Self::PrepareRelocation { .. } => PassiveWorkCompletion::PrepareRelocation(Err(error)),
-            Self::CleanupOplock { .. } => PassiveWorkCompletion::CleanupOplock(Err(error)),
-            Self::Uninitialize { owned, .. } => PassiveWorkCompletion::Uninitialize {
+            Self::ReleaseHandle { owned, .. } => PassiveWorkCompletion::ReleaseHandle {
                 owned,
                 result: Err(error),
             },
@@ -631,7 +629,7 @@ impl PassiveWork {
             | Self::CloseExternalJournal(_)
             | Self::Write { .. }
             | Self::Mdl { .. }
-            | Self::Uninitialize { .. }) => super::reactor::CompletionEvent::PassiveCompleted(
+            | Self::ReleaseHandle { .. }) => super::reactor::CompletionEvent::PassiveCompleted(
                 work.failed(DriverError::from(ext4_core::Error::OperationCancelled)),
             ),
             _ => super::reactor::CompletionEvent::Dispatch(
@@ -645,7 +643,7 @@ impl PassiveWork {
     unsafe_code,
     reason = "suspended IRPs, stream leases and referenced devices retain every captured mapping and identity through native work"
 )]
-// SAFETY: Cached transfers and cache teardown own their IRP; other IRP work is retained by the
+// SAFETY: Cached transfers and handle release own their IRP; other IRP work is retained by the
 // suspended operation in the same envelope. Stream leases retain Cc/MM identities, and sector queries own
 // a device reference. Native access ends before either completion owner can resume or release.
 unsafe impl Send for PassiveWork {}
