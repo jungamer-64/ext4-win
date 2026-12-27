@@ -3,6 +3,7 @@
 mod attachment;
 mod child;
 mod existing;
+mod query;
 mod target;
 
 use alloc::boxed::Box;
@@ -37,6 +38,7 @@ pub(crate) use child::{PendingCreatePublication, PreparedCreatePublication};
 pub(crate) use existing::{
     CheckedCreateOplock, CreateOplockPlan, PendingExistingCreateOpen, publish_existing_mutation,
 };
+pub(crate) use query::query_open;
 pub(crate) use target::CreateQuotaAdmission;
 use target::{CreateTarget, CreateTargetLookup, LookupOptions};
 
@@ -245,18 +247,25 @@ struct PreparedCreateRequest<'a> {
 /// Completion authority retained after pointer-bearing create input decoding.
 #[derive(Debug)]
 struct CreateCompletionOwner<'a> {
-    /// Immutable identity table pinned by the logical create operation across every replay.
-    identity: &'a ext4_security::IdentityMap,
+    /// Access checks against the create's ACCESS_STATE.
+    access: CreateAccess<'a>,
     /// Effective creator identity fixed at logical operation admission.
     creator: crate::identity::CreationIdentity,
-    /// Pending IRP lease retaining every create-time pointer through terminal completion.
-    request: PendingIrpLease<'a>,
-    /// Owned semantic create parameters decoded before suspension.
-    parameters: CreateParameters,
     /// Create-only fields captured independently of ordinary-open policy.
     metadata: RequestedCreationMetadata,
     /// Mounted device receiving the create.
     device: KernelDevice,
+}
+
+/// Authorization of one create stack, without authority over its FILE_OBJECT contexts.
+#[derive(Debug)]
+struct CreateAccess<'a> {
+    /// Immutable identity table pinned by the logical operation across every replay.
+    identity: &'a ext4_security::IdentityMap,
+    /// Pending IRP lease retaining every create-time pointer through terminal completion.
+    request: PendingIrpLease<'a>,
+    /// Owned semantic create parameters decoded before suspension.
+    parameters: CreateParameters,
 }
 
 /// IRP attachment authority paired with rights granted by the Security Reference Monitor.
@@ -311,10 +320,12 @@ impl<'a> PreparedCreateRequest<'a> {
         })?;
         Ok(Self {
             owner: CreateCompletionOwner {
-                identity,
+                access: CreateAccess {
+                    identity,
+                    request,
+                    parameters,
+                },
                 creator,
-                request,
-                parameters,
                 metadata,
                 device,
             },
@@ -324,35 +335,7 @@ impl<'a> PreparedCreateRequest<'a> {
     }
 }
 
-impl<'a> CreateCompletionOwner<'a> {
-    /// Returns the mounted device receiving the create.
-    const fn device(&self) -> KernelDevice {
-        self.device
-    }
-
-    /// Returns decoded create parameters.
-    const fn parameters(&self) -> CreateParameters {
-        self.parameters
-    }
-
-    /// Executes one non-suspending operation at the sole uninitialized FILE_OBJECT attachment
-    /// boundary.
-    /// # Errors
-    ///
-    /// Returns an error when the active create stack or uninitialized FILE_OBJECT is invalid, or
-    /// when `operation` rejects the attachment.
-    fn with_file_object<R>(
-        &mut self,
-        operation: impl for<'view> FnOnce(UninitializedFileObject<'view>) -> DriverResult<R>,
-    ) -> DriverResult<R> {
-        self.request.with_active(|active| {
-            let current = active.current_stack()?;
-            let file_object = current.file_object()?;
-            let _stack = current.create()?;
-            operation(UninitializedFileObject::decode(file_object)?)
-        })
-    }
-
+impl CreateAccess<'_> {
     /// Performs one bounded operation against the active create ACCESS_STATE.
     /// # Errors
     ///
@@ -388,16 +371,17 @@ impl<'a> CreateCompletionOwner<'a> {
         })
     }
 
-    /// Authorizes an existing object and returns its same-pass metadata with attachment authority.
+    /// Authorizes an existing object and returns its grant with same-pass metadata.
     /// # Errors
     ///
-    /// Returns metadata/descriptor errors or native denial without producing attachment authority.
+    /// Returns metadata/descriptor errors, native denial, or a grant that this pass or a
+    /// read-only data policy cannot honor.
     fn authorize_existing<P: CreatePass>(
-        mut self,
+        &mut self,
         node: NodeId,
         location: &crate::state::OpenedLocation,
         read: &mut P,
-    ) -> DriverResult<(AuthorizedOpen<'a>, WindowsNodeMetadata)> {
+    ) -> DriverResult<(GrantedAccess, WindowsNodeMetadata)> {
         let (metadata, access) = {
             let observed = read.observe_node(node)?;
             let (inode, xattrs) = observed.parts();
@@ -449,6 +433,50 @@ impl<'a> CreateCompletionOwner<'a> {
         {
             return Err(DriverError::AccessDenied);
         }
+        Ok((granted_access, metadata))
+    }
+}
+
+impl<'a> CreateCompletionOwner<'a> {
+    /// Returns the mounted device receiving the create.
+    const fn device(&self) -> KernelDevice {
+        self.device
+    }
+
+    /// Returns decoded create parameters.
+    const fn parameters(&self) -> CreateParameters {
+        self.access.parameters
+    }
+
+    /// Executes one non-suspending operation at the sole uninitialized FILE_OBJECT attachment
+    /// boundary.
+    /// # Errors
+    ///
+    /// Returns an error when the active create stack or uninitialized FILE_OBJECT is invalid, or
+    /// when `operation` rejects the attachment.
+    fn with_file_object<R>(
+        &mut self,
+        operation: impl for<'view> FnOnce(UninitializedFileObject<'view>) -> DriverResult<R>,
+    ) -> DriverResult<R> {
+        self.access.request.with_active(|active| {
+            let current = active.current_stack()?;
+            let file_object = current.file_object()?;
+            let _stack = current.create()?;
+            operation(UninitializedFileObject::decode(file_object)?)
+        })
+    }
+
+    /// Authorizes an existing object and returns its same-pass metadata with attachment authority.
+    /// # Errors
+    ///
+    /// Returns metadata/descriptor errors or native denial without producing attachment authority.
+    fn authorize_existing<P: CreatePass>(
+        mut self,
+        node: NodeId,
+        location: &crate::state::OpenedLocation,
+        read: &mut P,
+    ) -> DriverResult<(AuthorizedOpen<'a>, WindowsNodeMetadata)> {
+        let (granted_access, metadata) = self.access.authorize_existing(node, location, read)?;
         Ok((
             AuthorizedOpen {
                 owner: self,
@@ -457,6 +485,7 @@ impl<'a> CreateCompletionOwner<'a> {
             metadata,
         ))
     }
+
     /// Authorizes the containing directory independently of the observed leaf.
     /// Replacement authority is checked against the target during set-information.
     /// # Errors
@@ -468,10 +497,13 @@ impl<'a> CreateCompletionOwner<'a> {
         requirement: CreateTargetRequirement,
         read: &mut impl CommittedReadPass,
     ) -> DriverResult<AuthorizedOpen<'a>> {
-        let directory_descriptor =
-            CreateSecurityDescriptor::for_node(read, NodeId::Directory(directory), self.identity)?;
-        let requested = self.parameters.desired_access();
-        let granted_access = self.with_access_state(|state| {
+        let directory_descriptor = CreateSecurityDescriptor::for_node(
+            read,
+            NodeId::Directory(directory),
+            self.access.identity,
+        )?;
+        let requested = self.parameters().desired_access();
+        let granted_access = self.access.with_access_state(|state| {
             let required = match requirement {
                 CreateTargetRequirement::Directory => wdk_sys::FILE_ADD_SUBDIRECTORY,
                 CreateTargetRequirement::Any | CreateTargetRequirement::NonDirectory => {
@@ -514,6 +546,31 @@ impl AuthorizedOpen<'_> {
     ) -> DriverResult<R> {
         self.owner.with_file_object(operation)
     }
+}
+
+/// Resolves a decoded name with the create's own lookup rules and traversal authority.
+/// # Errors
+/// Returns the first namespace, delete-pending, traversal, or reparse failure.
+fn resolve_target<R: CommittedReadPass>(
+    target: target::NamespaceTarget,
+    access: &mut CreateAccess<'_>,
+    operations: &MountedVolumeAccess<'_>,
+    read: &mut R,
+) -> DriverResult<CreateTargetLookup> {
+    let parameters = access.parameters;
+    target.resolve(
+        LookupOptions {
+            names: operations.names(),
+            disposition: parameters.disposition(),
+            name_case: parameters.name_case(),
+            reparse_point_mode: parameters.reparse_point_mode(),
+            target_selection: parameters.target_selection(),
+        },
+        read,
+        |directory| operations.ensure_directory_openable(directory),
+        |node, location| operations.ensure_location_openable(node, location),
+        |directory, read| access.authorize_traverse(directory, read),
+    )
 }
 
 /// Dispatches one freshly decoded create under the mounted volume's namespace admission.
@@ -559,19 +616,7 @@ fn open_or_create<P: CreatePass>(
     {
         return Err(DriverError::NotSupported);
     }
-    let lookup = target.resolve(
-        LookupOptions {
-            names: operations.names(),
-            disposition: parameters.disposition(),
-            name_case: parameters.name_case(),
-            reparse_point_mode: parameters.reparse_point_mode(),
-            target_selection: parameters.target_selection(),
-        },
-        mutation,
-        |directory| operations.ensure_directory_openable(directory),
-        |node, location| operations.ensure_location_openable(node, location),
-        |directory, read| owner.authorize_traverse(directory, read),
-    )?;
+    let lookup = resolve_target(target, &mut owner.access, operations, mutation)?;
     match lookup {
         CreateTargetLookup::Existing(target) => existing::open_existing_node(
             owner,

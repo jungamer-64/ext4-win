@@ -215,6 +215,7 @@ fn plan_mounted(owned: &mut OwnedIrp) -> DriverResult<(MountedRequest, Operation
                 | MountedRequest::QueryRemove
                 | MountedRequest::Verify(_)
                 | MountedRequest::Mutation(MutationRequestKind::Create)
+                | MountedRequest::Read(ReadRequestKind::QueryOpen)
                 | MountedRequest::Immediate(ImmediateRequestKind::AdvanceValidDataLength)
                 | MountedRequest::VolumeClose(operation::VolumeCloseRequest::Shutdown)
         )
@@ -352,6 +353,7 @@ fn classify(request: &PreparedRequest) -> DriverResult<MountedRequest> {
             MountedRequest::Read(ReadRequestKind::QuotaCapacity)
         }
         PreparedRequest::QueryVolumeInformation(None) => MountedRequest::VolumeQuery,
+        PreparedRequest::QueryOpen(_) => MountedRequest::Read(ReadRequestKind::QueryOpen),
         PreparedRequest::Create => MountedRequest::Mutation(MutationRequestKind::Create),
         PreparedRequest::Write(_) => MountedRequest::Mutation(MutationRequestKind::Write),
         PreparedRequest::SetInformation(kind) => match kind {
@@ -548,6 +550,28 @@ mod tests {
                 Err(DriverError::FileClosed)
             );
         }
+    }
+
+    /// The issuer's FILE_OBJECT has no context, so ordering by handle would reject every query.
+    /// # Errors
+    /// Propagates fixture initialization, capture and planning failures.
+    /// # Panics
+    /// Fails if an attribute query by name is ordered by a handle.
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "the selected lane is the property under test; setup errors propagate separately"
+    )]
+    fn a_query_by_name_is_admitted_without_a_handle() -> DriverResult<()> {
+        let plan = crate::irp::reactor::inspect_open_query(plan_mounted)??;
+        assert!(matches!(
+            plan,
+            (
+                MountedRequest::Read(ReadRequestKind::QueryOpen),
+                OperationAdmission::Device
+            )
+        ));
+        Ok(())
     }
 
     /// # Panics

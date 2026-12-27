@@ -1,7 +1,7 @@
 //! IRP major-function dispatch table for the ext4 FSD boundary.
 
 use crate::{
-    irp::{DispatchMajor, IrpCompletion, ReceivedIrp},
+    irp::{DispatchMajor, IrpCompletion, ReceivedIrp, RequestEntry},
     kernel::status::DriverError,
     state::DriverDeviceKind,
 };
@@ -488,6 +488,50 @@ unsafe fn dispatch(device: PDEVICE_OBJECT, irp: PIRP, major: DispatchMajor) -> N
         return dispatch_received(received, device_kind, major);
     }
     dispatch_received(received, device_kind, major)
+}
+
+/// Queues an attribute query whose private IRP copies a create stack location.
+///
+/// The issuer waits for completion, so every refusal is reported through that IRP.
+/// # Safety
+///
+/// `device` must be the live device that received the create. `irp` must own its current stack
+/// location, carry a writable nonpaged `FILE_NETWORK_OPEN_INFORMATION` in `UserBuffer`, and stay
+/// allocated, with every object that the stack location names, until it completes.
+#[cfg_attr(
+    test,
+    expect(
+        dead_code,
+        reason = "only the native Fast I/O table reaches this entry, and host tests link no table"
+    )
+)]
+#[expect(
+    unsafe_code,
+    reason = "the native Fast I/O adapter hands over its private IRP through the C ABI"
+)]
+#[cfg_attr(not(test), unsafe(no_mangle))]
+unsafe extern "system" fn ext4win_queue_open_query(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
+    let received = match unsafe {
+        // SAFETY: The native issuer retains both objects until this IRP completes.
+        ReceivedIrp::decode(device, irp)
+    } {
+        Ok(received) => received,
+        Err(error) => {
+            return unsafe {
+                // SAFETY: The same issuer retains a non-null IRP for error completion.
+                ReceivedIrp::complete_decode_error(irp, error)
+            };
+        }
+    };
+    match crate::state::driver_device_kind(received.device()) {
+        Ok(DriverDeviceKind::MountedVolume) => {
+            crate::state::queue_device_request(received, RequestEntry::OpenQuery)
+        }
+        Ok(DriverDeviceKind::Control) => {
+            received.complete_result(Err(DriverError::InvalidDeviceRequest))
+        }
+        Err(error) => received.complete_result(Err(error)),
+    }
 }
 
 /// Routes an IRP after any allocation-free MDL completion delegation.

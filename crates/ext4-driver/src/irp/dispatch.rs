@@ -81,6 +81,21 @@ impl DispatchMajor {
     }
 }
 
+/// Way a request reaches the device actor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RequestEntry {
+    /// The I/O Manager called this major-function slot.
+    Dispatch(DispatchMajor),
+    /// A driver-owned IRP copies a create stack whose attributes are wanted without a handle.
+    OpenQuery,
+}
+
+impl From<DispatchMajor> for RequestEntry {
+    fn from(major: DispatchMajor) -> Self {
+        Self::Dispatch(major)
+    }
+}
+
 /// Origin of a read or write IRP after raw IRP flags are decoded.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum DataIoKind {

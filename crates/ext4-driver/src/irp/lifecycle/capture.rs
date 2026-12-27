@@ -23,7 +23,7 @@ use crate::{
 use super::{
     ActiveIrp, DataIoKind, DirectoryControlMinorFunction, DispatchMajor,
     FileSystemControlMinorFunction, FsControlCode, IrpBufferLength, IrpCompletion,
-    OplockControlAction, QueryDirectoryStack, QueryEaStack, ReadStack, WriteStack,
+    OplockControlAction, QueryDirectoryStack, QueryEaStack, ReadStack, RequestEntry, WriteStack,
 };
 
 mod cluster_control;
@@ -785,6 +785,16 @@ impl QueueContextOwnership {
         }
     }
 
+    /// Borrows the issuer's open-query record.
+    /// # Errors
+    /// Returns an invariant error for a different prepared request.
+    pub(super) fn open_query_output(&mut self) -> DriverResult<&mut OpenQueryOutput> {
+        match self {
+            Self::Captured(context) => context.open_query_output(),
+            Self::Finalize(_) => Err(DriverError::InternalInvariantViolation),
+        }
+    }
+
     /// Borrows the origin-qualified allocation payload through its completion owner's unique lease.
     /// # Errors
     /// Returns an invariant error for a different prepared request.
@@ -865,17 +875,17 @@ impl QueueContext {
     /// queue-context allocation fails.
     pub(super) fn capture(
         target: &ActiveIrp<'_>,
-        major: DispatchMajor,
+        entry: RequestEntry,
     ) -> Result<QueueContextOwnership, IrpCompletion> {
         let stack = target.current_stack().map_err(IrpCompletion::from_error)?;
-        match major {
-            DispatchMajor::Cleanup => {
+        match entry {
+            RequestEntry::Dispatch(DispatchMajor::Cleanup) => {
                 stack.file_object().map_err(IrpCompletion::from_error)?;
                 return Ok(QueueContextOwnership::Finalize(
                     crate::irp::FinalizationRequest::Cleanup,
                 ));
             }
-            DispatchMajor::Close => {
+            RequestEntry::Dispatch(DispatchMajor::Close) => {
                 stack.file_object().map_err(IrpCompletion::from_error)?;
                 return Ok(QueueContextOwnership::Finalize(
                     crate::irp::FinalizationRequest::Close,
@@ -883,7 +893,16 @@ impl QueueContext {
             }
             _ => {}
         }
-        let (prepared, cancellation_key) = PreparedRequest::capture(target, stack, major)?;
+        let (prepared, cancellation_key) = match entry {
+            RequestEntry::Dispatch(major) => PreparedRequest::capture(target, stack, major)?,
+            // The FILE_OBJECT belongs to the issuer's stack frame and never reaches CLEANUP.
+            RequestEntry::OpenQuery => (
+                PreparedRequest::QueryOpen(
+                    OpenQueryOutput::capture(target).map_err(IrpCompletion::from_error)?,
+                ),
+                QueueCancellationKey::Device,
+            ),
+        };
         let execution = prepared.execution_class(stack);
         memory::boxed_try_with(|| {
             Ok(Self {
@@ -1006,6 +1025,16 @@ impl QueueContext {
     ) -> DriverResult<(SecuritySelection, &mut CapturedRequestorOutput)> {
         match &mut self.prepared {
             PreparedRequest::QuerySecurity { selection, output } => Ok((*selection, output)),
+            _ => Err(DriverError::InternalInvariantViolation),
+        }
+    }
+
+    /// Borrows the issuer's open-query record.
+    /// # Errors
+    /// Returns an invariant error for a different prepared request.
+    pub(super) fn open_query_output(&mut self) -> DriverResult<&mut OpenQueryOutput> {
+        match &mut self.prepared {
+            PreparedRequest::QueryOpen(output) => Ok(output),
             _ => Err(DriverError::InternalInvariantViolation),
         }
     }
@@ -1217,6 +1246,8 @@ pub(crate) enum PreparedRequest {
     Mdl(super::MdlTransfer),
     /// A mounted open or create; the control endpoint completes its opens in dispatch.
     Create,
+    /// Attributes of a create name, answered without attaching a handle.
+    QueryOpen(OpenQueryOutput),
     /// Read request with its complete output contract captured.
     Read(PreparedRead),
     /// Write request with scalar parameters and input mapping captured.
@@ -2107,6 +2138,61 @@ fn capture_allocation_query(
     );
     let output = CapturedRequestorOutput::capture(target, capacity)?;
     Ok((PreparedRequest::AllocationQuery { start, output }, key))
+}
+
+/// Driver-owned record in which the issuer of an open query waits for the attributes.
+#[derive(Debug)]
+pub(crate) struct OpenQueryOutput(NonNull<wdk_sys::FILE_NETWORK_OPEN_INFORMATION>);
+
+#[expect(
+    unsafe_code,
+    reason = "the record address moves from the issuing thread to the actor with its unique IRP"
+)]
+// SAFETY: The issuer reads this nonpaged record only after the IRP has completed, and the queued
+// request holds the only other pointer to it.
+unsafe impl Send for OpenQueryOutput {}
+
+impl OpenQueryOutput {
+    /// Takes the record address that the native issuer stored in its own IRP.
+    /// # Errors
+    /// Returns an invariant error when the issuer supplied no record.
+    #[expect(
+        unsafe_code,
+        reason = "UserBuffer is read from the live IRP that the issuer has just handed over"
+    )]
+    fn capture(target: &ActiveIrp<'_>) -> DriverResult<Self> {
+        let address = unsafe {
+            // SAFETY: The active view retains the IRP, whose UserBuffer the issuer initialized.
+            (*target.irp.as_ptr()).UserBuffer
+        };
+        NonNull::new(address.cast())
+            .map(Self)
+            .ok_or(DriverError::InternalInvariantViolation)
+    }
+
+    /// Lets `encode` fill the record. A failed encoding leaves a value the issuer never reads.
+    /// # Errors
+    /// Returns the encoding failure.
+    #[expect(
+        unsafe_code,
+        reason = "the native record is initialized and then lent as bytes for one encoding"
+    )]
+    pub(crate) fn publish(
+        &mut self,
+        encode: impl FnOnce(&mut [u8]) -> DriverResult<IrpCompletion>,
+    ) -> DriverResult<IrpCompletion> {
+        let bytes = self.0.cast::<u8>();
+        let length = size_of::<wdk_sys::FILE_NETWORK_OPEN_INFORMATION>();
+        unsafe {
+            // SAFETY: The issuer keeps the whole record allocated until this IRP completes.
+            bytes.write_bytes(0, length);
+        }
+        encode(unsafe {
+            // SAFETY: Every byte was initialized above, and `&mut self` excludes other slices of
+            // the record until the encoding returns.
+            core::slice::from_raw_parts_mut(bytes.as_ptr(), length)
+        })
+    }
 }
 
 /// Locked requestor pages retained across actor suspension without a Rust memory view.

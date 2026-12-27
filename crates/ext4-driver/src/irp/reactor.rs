@@ -15,7 +15,9 @@ mod pending_irps;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-pub(crate) use tests::{MountedHostActor, cancel_before_native_work, with_mounted_host_actor};
+pub(crate) use tests::{
+    MountedHostActor, cancel_before_native_work, inspect_open_query, with_mounted_host_actor,
+};
 mod timers;
 mod transfer_group;
 mod wake;
@@ -88,7 +90,7 @@ pub(crate) use super::scheduler::{
 use super::scheduler::{ExecutionClass, Phase, Scheduler, SlotId};
 use super::{CancelDestination, CancelTarget, PendingInbox};
 use super::{
-    CancelEnvelope, DispatchMajor, KernelIrp, OwnedIrp, PendingIrp, ReceivedIrp,
+    CancelEnvelope, DispatchMajor, KernelIrp, OwnedIrp, PendingIrp, ReceivedIrp, RequestEntry,
     lower::CompletionRundown,
 };
 use crate::kernel::storage::{

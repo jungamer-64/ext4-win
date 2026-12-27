@@ -100,6 +100,26 @@ impl CreateParameters {
         Ok(())
     }
 
+    /// Allows only an open whose sole purpose can be reading attributes. Such an open never
+    /// conflicts with share modes and breaks no oplock, so its answer needs no handle.
+    /// # Errors
+    /// Returns not-supported when the create could modify, attach, or reserve anything else.
+    pub(crate) fn require_attribute_query(self) -> DriverResult<()> {
+        let requested = map_file_generic_access(self.desired_access.as_raw());
+        if self.disposition != CreateDisposition::Open
+            || self.file_mode != CreateFileMode::Ordinary
+            || self.deletion != CreateDeletion::Retain
+            || self.target_selection != CreateTargetSelection::NamedObject
+            || self.oplock_policy != OplockCreatePolicy::Ordinary
+            || self.require_writable_exclusive
+            || !self.ea_length.is_empty()
+            || requested & !(wdk_sys::FILE_READ_ATTRIBUTES | wdk_sys::SYNCHRONIZE) != 0
+        {
+            return Err(DriverError::NotSupported);
+        }
+        Ok(())
+    }
+
     /// Returns the privilege protocol sealed with this create request.
     pub(super) const fn intent(self) -> CreateIntent {
         self.intent

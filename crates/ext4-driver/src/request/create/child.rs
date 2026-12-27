@@ -62,7 +62,7 @@ impl<'a> AuthorizedChildCreation<'a> {
         owner
             .metadata
             .validate_new_child(kind, owner.parameters().deletion())?;
-        let identity = owner.identity;
+        let identity = owner.access.identity;
         let creator = owner.creator.require()?;
         let security = ext4_security::child_security(creator, parent_security, kind)?;
         let child_access = read.child_access(parent, security)?;
@@ -73,8 +73,8 @@ impl<'a> AuthorizedChildCreation<'a> {
             ChildKind::Directory => wdk_sys::FILE_ADD_SUBDIRECTORY,
             ChildKind::File => wdk_sys::FILE_ADD_FILE,
         };
-        let requested = owner.parameters.desired_access();
-        let granted_access = owner.with_access_state(|state| {
+        let requested = owner.parameters().desired_access();
+        let granted_access = owner.access.with_access_state(|state| {
             state.authorize_operation(parent_descriptor.as_native(), required)?;
             state.authorize_requested(
                 child_descriptor.as_native(),
@@ -171,7 +171,7 @@ impl<'a> AuthorizedChildCreation<'a> {
         let node = creation.node();
         let notification = DirectoryChange::new(
             mutation,
-            owner.identity,
+            owner.access.identity,
             parent,
             &name,
             node,

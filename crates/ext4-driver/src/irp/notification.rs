@@ -214,6 +214,7 @@ impl Delivery {
         use super::PreparedRequest;
         match request {
             PreparedRequest::QueryInformation(_)
+            | PreparedRequest::QueryOpen(_)
             | PreparedRequest::StatInformation { .. }
             | PreparedRequest::QueryVolumeInformation(_)
             | PreparedRequest::QuerySecurity { .. } => Self::Query,

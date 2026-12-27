@@ -2204,6 +2204,19 @@ impl FileControlBlockLedger {
         table.open_state(fcb).locations.ensure_openable(location)
     }
 
+    /// Reads the sizes of a node's live stream, if one is resident.
+    /// # Errors
+    /// Returns delete-pending for an unlinked stream or a failed native size observation.
+    pub(super) fn resident_stream_sizes(&self, node: NodeId) -> DriverResult<Option<StreamSizes>> {
+        let tables = self.lock.acquire();
+        let table = &tables.table;
+        let Some(fcb) = find_file_control_block_in_table(table, node) else {
+            return Ok(None);
+        };
+        table.retained.require_linked(fcb)?;
+        table.resident(fcb).stream_sizes().map(Some)
+    }
+
     /// Snapshots every namespace link through which a handle is still active.
     ///
     /// The snapshot grants no authority. A caller that defers a decision across a suspension

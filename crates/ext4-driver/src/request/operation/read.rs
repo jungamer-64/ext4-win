@@ -11,6 +11,8 @@ pub(crate) enum ReadRequestKind {
     Read,
     /// File information query.
     QueryInformation,
+    /// Attribute query by create name, which owns no handle.
+    QueryOpen,
     /// Extended-attribute query.
     QueryEa,
     /// Native per-user quota query.
@@ -46,6 +48,8 @@ pub(crate) enum ReadRequestKind {
 enum PreparedReadRequest {
     /// Descriptor query pins one immutable UUID mapping before metadata reads can suspend.
     Security(crate::identity::IdentitySnapshot),
+    /// Traversal and access checks of a create name share one mapping across metadata reads.
+    Open(crate::identity::IdentitySnapshot),
     /// Ownership and access checks share a mapping across suspended metadata reads.
     Stat(crate::identity::IdentitySnapshot),
     /// Quota selectors and emitted SIDs share this immutable mapping across I/O.
@@ -78,6 +82,8 @@ impl PreparedReadRequest {
             crate::irp::ActorRequest::Captured(crate::irp::PreparedRequest::StatInformation { .. })
         ) {
             access.identity_snapshot().map(Self::Stat)
+        } else if kind == ReadRequestKind::QueryOpen {
+            access.identity_snapshot().map(Self::Open)
         } else if kind == ReadRequestKind::QuerySecurity {
             access.identity_snapshot().map(Self::Security)
         } else if kind == ReadRequestKind::QueryQuota {
@@ -205,6 +211,7 @@ impl ReadRequestOperation {
             | PreparedReadRequest::Other(_)
             | PreparedReadRequest::Quota(_)
             | PreparedReadRequest::Capacity(_)
+            | PreparedReadRequest::Open(_)
             | PreparedReadRequest::Stat(_)
             | PreparedReadRequest::OwnQuota(_)
             | PreparedReadRequest::Security(_) => Ok(None),
@@ -296,6 +303,12 @@ impl ReadRequestOperation {
                 owned.request(),
                 read,
                 access,
+                &mapping.get().map,
+            ),
+            PreparedReadRequest::Open(mapping) => crate::request::create::query_open(
+                owned.request(),
+                access,
+                read,
                 &mapping.get().map,
             ),
             PreparedReadRequest::Other(ReadRequestKind::QueryInformation) => {
@@ -395,6 +408,7 @@ impl ReadRequestOperation {
             }
             PreparedReadRequest::Other(
                 ReadRequestKind::Read
+                | ReadRequestKind::QueryOpen
                 | ReadRequestKind::QuerySecurity
                 | ReadRequestKind::QueryQuota
                 | ReadRequestKind::QueryOwnQuota

@@ -1686,6 +1686,145 @@ impl MountedHostActor<'_> {
     }
 }
 
+impl MountedHostActor<'_> {
+    /// Runs an attribute query for `name` after its media admission. Returns the final IRP
+    /// status with the issuer's record.
+    /// # Errors
+    /// Propagates request setup and transport failures, or reports a query that stops early.
+    pub(crate) fn query_open(
+        &self,
+        name: &str,
+        desired_access: wdk_sys::ACCESS_MASK,
+        complete: &mut dyn FnMut(
+            ext4_core::StorageRequest,
+        ) -> ext4_core::Result<ext4_core::StorageCompletion>,
+    ) -> Result<(wdk_sys::NTSTATUS, wdk_sys::FILE_NETWORK_OPEN_INFORMATION), DriverError> {
+        let reactor = self.0;
+        with_open_query(reactor, name, desired_access, |owned| {
+            let operation = started(reactor.with_mounted_access(|access| {
+                crate::request::operation::read(
+                    owned,
+                    crate::request::operation::ReadRequestKind::QueryOpen,
+                    access,
+                )
+            }))?;
+            let index = reactor.reserve_active_slot(ExecutionClass::Ordinary)?;
+            reactor.install_admitted_at(
+                index,
+                AdmittedOperation::new(operation, OperationAdmission::Device),
+            );
+            while reactor.has_active() {
+                let progressed = self.dispatch(
+                    &mut LowerTraffic::default(),
+                    &mut |_request| false,
+                    &mut |request| complete(request),
+                )?;
+                if reactor.has_active() && !progressed {
+                    return Err(DriverError::InternalInvariantViolation);
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Lends one captured attribute query for the volume root to `inspect`, then completes it.
+/// # Errors
+/// Propagates actor initialization and capture failures.
+pub(crate) fn inspect_open_query<R>(
+    inspect: impl FnOnce(&mut super::OwnedIrp) -> R,
+) -> Result<R, DriverError> {
+    let mut outcome = None;
+    with_actor(|reactor| {
+        with_open_query(reactor, "\\", wdk_sys::FILE_READ_ATTRIBUTES, |mut owned| {
+            outcome = Some(inspect(&mut owned));
+            owned
+                .prepare_result(Err(DriverError::NotSupported))
+                .notify();
+            Ok(())
+        })
+        .map(|_answer| ())
+    })?;
+    outcome.ok_or(DriverError::InternalInvariantViolation)
+}
+
+/// Lends one captured attribute query, and returns its final status with the issuer's record.
+/// `run` must complete the request before it returns.
+/// # Errors
+/// Propagates capture failures and those of `run`, or reports an invariant violation when the
+/// query changed the issuer's FILE_OBJECT or access state.
+#[expect(
+    unsafe_code,
+    reason = "the IRP, its create parameters and record stay in this frame until completion"
+)]
+fn with_open_query(
+    reactor: &CompletionReactor,
+    name: &str,
+    desired_access: wdk_sys::ACCESS_MASK,
+    run: impl FnOnce(super::OwnedIrp) -> Result<(), DriverError>,
+) -> Result<(wdk_sys::NTSTATUS, wdk_sys::FILE_NETWORK_OPEN_INFORMATION), DriverError> {
+    let mut units = name.encode_utf16().collect::<alloc::vec::Vec<_>>();
+    let length =
+        u16::try_from(size_of_val(units.as_slice())).map_err(|_| DriverError::InvalidParameter)?;
+    let mut file = wdk_sys::FILE_OBJECT {
+        FileName: wdk_sys::UNICODE_STRING {
+            Length: length,
+            MaximumLength: length,
+            Buffer: units.as_mut_ptr(),
+        },
+        ..Default::default()
+    };
+    let mut state = wdk_sys::ACCESS_STATE {
+        RemainingDesiredAccess: desired_access,
+        ..Default::default()
+    };
+    let mut security = wdk_sys::IO_SECURITY_CONTEXT {
+        AccessState: &raw mut state,
+        DesiredAccess: desired_access,
+        ..Default::default()
+    };
+    let mut stack = wdk_sys::IO_STACK_LOCATION {
+        FileObject: &raw mut file,
+        ..Default::default()
+    };
+    stack.Parameters.Create = wdk_sys::_IO_STACK_LOCATION__bindgen_ty_1__bindgen_ty_1 {
+        SecurityContext: &raw mut security,
+        Options: wdk_sys::FILE_OPEN << 24,
+        ..Default::default()
+    };
+    let mut record = wdk_sys::FILE_NETWORK_OPEN_INFORMATION::default();
+    let mut irp = wdk_sys::IRP {
+        UserBuffer: (&raw mut record).cast(),
+        ..Default::default()
+    };
+    irp.IoStatus.__bindgen_anon_1.Status = wdk_sys::STATUS_PENDING;
+    irp.Tail
+        .Overlay
+        .__bindgen_anon_2
+        .__bindgen_anon_1
+        .CurrentStackLocation = &raw mut stack;
+    let received = unsafe {
+        // SAFETY: This frame retains every request object until `run` has completed the IRP.
+        super::ReceivedIrp::decode(reactor.device.as_ptr(), &raw mut irp)
+    }?;
+    let pending = super::PendingIrp::capture(received, super::RequestEntry::OpenQuery)
+        .map_err(|_| DriverError::InvalidParameter)?;
+    run(unsafe {
+        // SAFETY: Publication returned the sole pointer to this never-enqueued IRP.
+        super::OwnedIrp::from_queued_raw(reactor.device, pending.publish())
+    })?;
+    // The issuer can still open this FILE_OBJECT with the same access state.
+    if !file.FsContext.is_null()
+        || !file.FsContext2.is_null()
+        || !file.Vpb.is_null()
+        || state.PreviouslyGrantedAccess != 0
+        || state.RemainingDesiredAccess != desired_access
+    {
+        return Err(DriverError::InternalInvariantViolation);
+    }
+    Ok((irp_status(&irp), record))
+}
+
 /// Completes the IRP of a request that could not start.
 /// # Errors
 /// Returns the reason after its IRP has completed with it.

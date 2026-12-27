@@ -447,8 +447,13 @@ fn exclude_normal_apc() -> Option<wdk::file_system::CriticalRegionGuard> {
 
 impl CompletionReactor {
     /// Captures a request under the device owner's dispatch lease and emits its admission event.
-    pub(crate) fn receive(&self, received: ReceivedIrp, major: DispatchMajor) -> NTSTATUS {
-        let received = if major == DispatchMajor::Close {
+    pub(crate) fn receive(
+        &self,
+        received: ReceivedIrp,
+        entry: impl Into<RequestEntry>,
+    ) -> NTSTATUS {
+        let entry = entry.into();
+        let received = if entry == RequestEntry::Dispatch(DispatchMajor::Close) {
             match self.receive_close(received) {
                 Ok(status) => return status,
                 Err(received) => received,
@@ -459,7 +464,7 @@ impl CompletionReactor {
         if self.state() != ReactorState::Running {
             return received.complete_result(Err(DriverError::InvalidDeviceRequest));
         }
-        let pending = match PendingIrp::capture(received, major) {
+        let pending = match PendingIrp::capture(received, entry) {
             Ok(pending) => pending,
             Err(status) => return status,
         };

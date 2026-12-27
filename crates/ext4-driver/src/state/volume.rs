@@ -2014,6 +2014,15 @@ impl MountedVolumeAccess<'_> {
             .file_control_blocks
             .ensure_location_openable(node, Some(location))
     }
+    /// Sizes published by the node's live stream, which every handle of the node reports.
+    /// # Errors
+    /// Returns delete-pending for an unlinked stream or a failed native size observation.
+    pub(crate) fn resident_stream_sizes(
+        &self,
+        node: NodeId,
+    ) -> DriverResult<Option<crate::kernel::stream::StreamSizes>> {
+        self.volume.file_control_blocks.resident_stream_sizes(node)
+    }
     /// Whether another active inode handle prevents reclaiming its final link.
     pub(crate) fn has_active_inode_handles(&self, fcb: NonNull<FileControlBlock>) -> bool {
         self.volume.file_control_blocks.stream_open_count(fcb) != 0

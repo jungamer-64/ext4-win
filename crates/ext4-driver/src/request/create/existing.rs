@@ -625,10 +625,12 @@ pub(super) fn resume_existing_open<'a, P: CreatePass>(
     operations.ensure_location_openable(pending.target.node, &pending.target.location)?;
     pending.target.revalidate(mutation)?;
     let owner = CreateCompletionOwner {
+        access: super::CreateAccess {
+            identity,
+            request,
+            parameters,
+        },
         creator,
-        identity,
-        request,
-        parameters,
         metadata,
         device,
     };
@@ -958,7 +960,7 @@ fn destructive_directory_error(directory: DirectoryNodeId) -> DriverError {
 
 /// Directory shape of an existing leaf, as file-vs-directory create options observe it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ExistingLeafKind {
+pub(super) enum ExistingLeafKind {
     /// The leaf is a directory.
     Directory,
     /// The leaf is a regular file, symlink, FIFO, socket or device.
@@ -967,7 +969,7 @@ enum ExistingLeafKind {
 
 impl ExistingLeafKind {
     /// Classifies an existing node.
-    const fn of(node: NodeId) -> Self {
+    pub(super) const fn of(node: NodeId) -> Self {
         match node {
             NodeId::Directory(_) => Self::Directory,
             NodeId::File(_) | NodeId::Symlink(_) => Self::NonDirectory,
@@ -981,7 +983,7 @@ impl ExistingLeafKind {
 ///
 /// A non-directory leaf requested as a directory yields `ObjectNameCollision` for create-only
 /// and `NotADirectory` otherwise. The converse mismatch yields `FileIsDirectory`.
-fn validate_existing_leaf_options(
+pub(super) fn validate_existing_leaf_options(
     leaf: ExistingLeafKind,
     requirement: CreateTargetRequirement,
     disposition: CreateDisposition,

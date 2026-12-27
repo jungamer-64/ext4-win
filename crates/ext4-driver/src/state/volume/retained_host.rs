@@ -1843,6 +1843,61 @@ fn unmapped_growth_uses_one_reservation_and_is_published_when_accepted() -> Driv
     })
 }
 
+/// A query by name reports what an open would, and leaves every other create to that open.
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "the record's file size is read through the LARGE_INTEGER union arm that the actor wrote"
+)]
+fn a_query_by_name_answers_without_a_handle() -> DriverResult<()> {
+    const ATTRIBUTES: u32 = wdk_sys::FILE_READ_ATTRIBUTES;
+    with_fixture(|actor, disk| {
+        let name = Ext4Name::new(b"answer")?;
+        let file = actor.with_access(|access| create(access, disk, &name, b"abc"))?;
+        let mut query = |path, access| {
+            let (status, record) =
+                actor.query_open(path, access, &mut |request| disk.complete(request))?;
+            // SAFETY: Every bit pattern of this plain integer union is a valid i64.
+            Ok::<_, DriverError>((status, unsafe { record.EndOfFile.QuadPart }))
+        };
+        let (status, size) = query("\\ANSWER", ATTRIBUTES)?;
+        assert_eq!((status, size), (wdk_sys::STATUS_SUCCESS, 3));
+        for (path, access, expected) in [
+            (
+                "\\absent",
+                ATTRIBUTES,
+                wdk_sys::STATUS_OBJECT_NAME_NOT_FOUND,
+            ),
+            (
+                "\\absent\\child",
+                ATTRIBUTES,
+                wdk_sys::STATUS_OBJECT_PATH_NOT_FOUND,
+            ),
+            ("", ATTRIBUTES, wdk_sys::STATUS_NOT_SUPPORTED),
+            (
+                "\\answer",
+                ATTRIBUTES | wdk_sys::FILE_READ_DATA,
+                wdk_sys::STATUS_NOT_SUPPORTED,
+            ),
+        ] {
+            assert_eq!(query(path, access)?.0, expected, "{path}");
+        }
+        // An open stream owns the size that its handles report.
+        let growth = actor.with_access(|access| {
+            let opened = open_recipient(access, disk, NodeId::File(file))?;
+            ordinary(access, disk, |pass, _actor| {
+                let target = pass.file(file)?;
+                pass.write_file_range(target, FileOffset::from_bytes(3), b"def")
+            })?;
+            let resident = access.resident_stream_sizes(NodeId::File(file))?;
+            assert_eq!(resident, Some(opened.stream().stream_sizes()?));
+            Ok::<_, DriverError>(resident.map(crate::kernel::stream::StreamSizes::file_size))
+        })?;
+        assert_eq!(growth, Some(6));
+        Ok(())
+    })
+}
+
 /// Directories have no section gate, so an open one must still accept the size that a new entry
 /// block commits. Its header otherwise stops the volume after an accepted create.
 #[test]

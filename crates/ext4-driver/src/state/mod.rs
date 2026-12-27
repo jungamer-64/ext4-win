@@ -34,9 +34,9 @@ use wdk_sys::{LIST_ENTRY, PNOTIFY_SYNC, STATUS_PENDING};
 use crate::irp::reactor::ReactorTarget;
 use crate::irp::{
     ActiveFileObject, ByteRangeLockKey, CompletionReactor, CreateDeletion, DataIoKind,
-    DeleteAccess, DispatchMajor, DispatchTarget, ExistingOperationAccess,
-    FileAttributesWriteAccess, GrantedAccess, NamespaceReplacementAccess, OplockCreatePolicy,
-    ReceivedIrp, RegularFileWriteAccess, RequestorProcess, ShareAccess, ValidDataLengthAccess,
+    DeleteAccess, DispatchTarget, ExistingOperationAccess, FileAttributesWriteAccess,
+    GrantedAccess, NamespaceReplacementAccess, OplockCreatePolicy, ReceivedIrp,
+    RegularFileWriteAccess, RequestEntry, RequestorProcess, ShareAccess, ValidDataLengthAccess,
 };
 use crate::kernel::cng::CngOperation;
 use crate::kernel::fatal::KernelWideInconsistency;

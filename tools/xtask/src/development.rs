@@ -252,6 +252,10 @@ const NATIVE_ORACLES: &[(&str, &str)] = &[
         "native requestor subject locking and traversal authorization contract",
     ),
     (
+        "open_query.tests.c",
+        "native attribute query by name on a private IRP without original create side effects",
+    ),
+    (
         "oplock_control.tests.c",
         "native shared oplock byte-lock observation and exclusive open-count contract",
     ),

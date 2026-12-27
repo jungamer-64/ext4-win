@@ -1435,6 +1435,18 @@ fn pack_network_open_information(
     )
 }
 
+/// Encodes the network-open record for a node that has no handle.
+/// # Errors
+///
+/// Returns an error when the output buffer is too small for `FILE_NETWORK_OPEN_INFORMATION`.
+pub(crate) fn pack_open_query(
+    output: &mut [u8],
+    metadata: WindowsNodeMetadata,
+    stream_sizes: crate::kernel::stream::StreamSizes,
+) -> DriverResult<IrpCompletion> {
+    pack_network_open_information(output, metadata.into(), stream_sizes)
+}
+
 /// Pairs the projected attributes with a symlink tag, or zero for an ordinary node.
 /// # Errors
 ///

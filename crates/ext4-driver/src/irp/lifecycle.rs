@@ -8,7 +8,7 @@ mod capture;
 #[cfg(not(test))]
 pub(crate) use capture::RequestorIo;
 pub(crate) use capture::{
-    AllocationStart, CapturedRequestorOutput, MarkHandleEffect, MountAdmission,
+    AllocationStart, CapturedRequestorOutput, MarkHandleEffect, MountAdmission, OpenQueryOutput,
     PreparedClusterControl, PreparedDirectoryControl, PreparedDirectoryPattern,
     PreparedEaSelection, PreparedFsControl, PreparedKeyControl, PreparedOplockControl,
     PreparedQueryDirectory, PreparedQueryEa, PreparedRead, PreparedRequest, PreparedSetInformation,
@@ -994,9 +994,10 @@ impl PendingIrp {
     /// Returns the completed dispatch status after capture failure; the IRP has already completed.
     pub(super) fn capture(
         mut received: ReceivedIrp,
-        major: DispatchMajor,
+        entry: impl Into<RequestEntry>,
     ) -> Result<Self, NTSTATUS> {
-        let context = match received.with_active(|active| QueueContext::capture(active, major)) {
+        let entry = entry.into();
+        let context = match received.with_active(|active| QueueContext::capture(active, entry)) {
             Ok(context) => context,
             Err(completion) => return Err(received.complete(completion)),
         };
@@ -1349,6 +1350,13 @@ impl<'a> PendingIrpLease<'a> {
         self,
     ) -> DriverResult<(SecuritySelection, &'a mut CapturedRequestorOutput)> {
         self.owner.context.query_security_parts()
+    }
+
+    /// Borrows the issuer's record for the attributes of a create name.
+    /// # Errors
+    /// Returns an invariant error when this pending request is not an open query.
+    pub(crate) fn open_query_output(self) -> DriverResult<&'a mut OpenQueryOutput> {
+        self.owner.context.open_query_output()
     }
 
     /// Borrows the captured allocation coordinate and locked output pages.

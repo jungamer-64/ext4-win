@@ -2640,7 +2640,7 @@ pub(crate) fn driver_device_kind(device: KernelDevice) -> DriverResult<DriverDev
 )]
 pub(crate) fn queue_device_request(
     received: ReceivedIrp,
-    major: DispatchMajor,
+    entry: impl Into<RequestEntry>,
 ) -> wdk_sys::NTSTATUS {
     let header = match unsafe {
         // SAFETY: The received IRP and active dispatch retain this driver-owned device.
@@ -2650,7 +2650,7 @@ pub(crate) fn queue_device_request(
         Err(error) => return received.complete_result(Err(error)),
     };
     match header.with_reactor(received, |received, reactor| {
-        reactor.receive(received, major)
+        reactor.receive(received, entry)
     }) {
         Ok(status) => status,
         Err(received) => received.complete_result(Err(DriverError::InvalidDeviceRequest)),

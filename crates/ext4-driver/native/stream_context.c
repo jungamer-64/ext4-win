@@ -840,6 +840,7 @@ ext4win_stream_may_have_native_residency(
 }
 
 #include "fast_io_query.h"
+#include "open_query.h"
 
 #include "fast_io_lock.h"
 
@@ -1134,7 +1135,7 @@ static FAST_IO_DISPATCH ext4win_fast_io_dispatch_table = {
     NULL,
     NULL,
     NULL,
-    NULL,
+    ext4win_fast_io_query_open,
     NULL,
     NULL,
     NULL

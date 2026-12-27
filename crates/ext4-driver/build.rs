@@ -57,6 +57,7 @@ const NATIVE_HEADERS: &[&str] = &[
     "native/cache_initialization.h",
     "native/fast_io_transfer.h",
     "native/fast_io_query.h",
+    "native/open_query.h",
     "native/fast_io_lock.h",
     "native/file_lock_completion.h",
     "native/oplock_control.h",
