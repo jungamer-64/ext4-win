@@ -852,6 +852,7 @@ fn pack_attribute_information(
             | FILE_SUPPORTS_EXTENDED_ATTRIBUTES
             | FILE_SUPPORTS_HARD_LINKS
             | wdk_sys::FILE_SUPPORTS_OPEN_BY_FILE_ID
+            | wdk_sys::FILE_SUPPORTS_CASE_SENSITIVE_DIRS
             | if has_user_quotas {
                 wdk_sys::FILE_VOLUME_QUOTAS
             } else {
@@ -1584,6 +1585,7 @@ mod tests {
             assert_ne!(attributes & wdk_sys::FILE_SUPPORTS_HARD_LINKS, 0);
             assert_ne!(attributes & wdk_sys::FILE_SUPPORTS_POSIX_UNLINK_RENAME, 0);
             assert_ne!(attributes & wdk_sys::FILE_SUPPORTS_OPEN_BY_FILE_ID, 0);
+            assert_ne!(attributes & wdk_sys::FILE_SUPPORTS_CASE_SENSITIVE_DIRS, 0);
         }
         assert_eq!(
             LittleEndianInput::new(buffer.as_slice()).read_u32(WireOffset::new(8)),
