@@ -751,9 +751,9 @@ impl fmt::Debug for SlotPayload {
 /// One shell-owned payload slot; scheduler metadata lives only in [`Scheduler`].
 #[derive(Debug)]
 struct ShellSlot {
-    /// Original requestor reference survives acknowledgment while this slot checkpoints its I/O.
+    /// Original charge and urgency survive acknowledgment while this slot checkpoints its I/O.
     #[cfg(not(test))]
-    disk_accounting: Option<super::DiskAccounting>,
+    requestor_io: Option<super::RequestorIo>,
     /// Pointer-bearing or callback-bearing payload owned by the WDK shell.
     payload: SlotPayload,
 }
@@ -949,7 +949,7 @@ impl ShellSlot {
     const fn vacant() -> Self {
         Self {
             #[cfg(not(test))]
-            disk_accounting: None,
+            requestor_io: None,
             payload: SlotPayload::Empty,
         }
     }
@@ -1960,7 +1960,7 @@ impl CompletionReactor {
         self.release_intent(index);
         self.retire_cancel_slot(index);
         #[cfg(not(test))]
-        self.release_disk_accounting(index);
+        self.release_requestor_io(index);
         let Some(identity) = self.with_scheduler(|scheduler| scheduler.identity(index)) else {
             KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
         };
@@ -1983,20 +1983,45 @@ impl CompletionReactor {
         self.grant_all_handle_turns();
     }
 
-    /// Ends attribution only when no continuation or lower completion retains this slot.
+    /// Ends the charge only when no continuation or lower completion retains this slot.
     #[cfg(not(test))]
-    fn release_disk_accounting(&self, index: usize) {
-        let accounting = self.with_slots(|slots| {
+    fn release_requestor_io(&self, index: usize) {
+        let requestor_io = self.with_slots(|slots| {
             let payloads = &mut slots.payloads;
             payloads
                 .get_mut(index)
                 .unwrap_or_else(|| {
                     KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
                 })
-                .disk_accounting
+                .requestor_io
                 .take()
         });
-        drop(accounting);
+        drop(requestor_io);
+    }
+
+    /// Selects the urgency of one physical transfer issued for a slot. Foreground requests can be
+    /// queued behind the mutation resources a slot holds, so holding any lifts background urgency.
+    #[cfg(not(test))]
+    fn lower_priority(&self, index: usize) -> super::priority::IoPriority {
+        let requested = self.with_slots(|slots| {
+            slots
+                .payloads
+                .get(index)
+                .unwrap_or_else(|| {
+                    KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
+                })
+                .requestor_io
+                .as_ref()
+                .map_or(
+                    super::priority::IoPriority::NORMAL,
+                    super::RequestorIo::priority,
+                )
+        });
+        if self.with_scheduler(|scheduler| scheduler.holds_mutation_resources(index)) {
+            requested.at_least_normal()
+        } else {
+            requested
+        }
     }
 
     /// Observes the exact physical transfer after successful registration and before submission.
@@ -2007,8 +2032,8 @@ impl CompletionReactor {
             let slot = payloads.get(index).unwrap_or_else(|| {
                 KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
             });
-            if let Some(accounting) = &slot.disk_accounting {
-                accounting.record(transfer);
+            if let Some(requestor_io) = &slot.requestor_io {
+                requestor_io.record(transfer);
             }
         });
     }

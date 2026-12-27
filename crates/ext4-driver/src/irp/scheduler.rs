@@ -1047,6 +1047,13 @@ impl Scheduler {
             .is_some_and(|held| held.ticket == ticket)
     }
 
+    /// Whether other mutations can be queued behind resources that this slot was granted.
+    pub(crate) fn holds_mutation_resources(&self, index: usize) -> bool {
+        self.slots
+            .get(index)
+            .is_some_and(|slot| slot.intent.is_some())
+    }
+
     /// Returns the uniquely borrowed live slot matching an exact identity.
     fn slot_mut(&mut self, identity: SlotId) -> Option<&mut Slot> {
         self.slots
@@ -1405,9 +1412,12 @@ mod tests {
             scheduler.request_intent(slot, IntentRequest::new(1, scope)),
             Some(super::IntentDisposition::Queued)
         );
+        assert!(!scheduler.holds_mutation_resources(slot.index()));
         assert_eq!(scheduler.grant_next_intent(), Some((slot, 1)));
+        assert!(scheduler.holds_mutation_resources(slot.index()));
         assert!(!scheduler.begin_observation_timer(slot));
         assert!(scheduler.release_intent(slot));
+        assert!(!scheduler.holds_mutation_resources(slot.index()));
         assert!(scheduler.begin_observation_timer(slot));
         assert_eq!(
             scheduler.request_cancel(slot.index()),

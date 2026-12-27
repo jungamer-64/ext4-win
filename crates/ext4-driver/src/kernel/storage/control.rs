@@ -1,5 +1,7 @@
 //! One-shot lower device controls share completion ownership, never storage retry authority.
 use super::*;
+#[cfg(not(test))]
+use crate::irp::priority::IoPriority;
 use ext4_core::{TrimCompletion, TrimFailure, TrimIoOutcome, TrimRequest};
 
 /// A control input or output has the same lifetime as the private IRP and
@@ -161,6 +163,7 @@ impl<O> DeviceControlCommand<O> {
                 operation,
                 LowerTransferMethod::Buffered,
                 ByteOffset::new(0),
+                IoPriority::NORMAL,
             ),
             ControlTransfer { command, transfer },
             destination,
@@ -207,6 +210,7 @@ impl<O> DeviceControlCommand<O> {
                 LowerOperation::Trim,
                 LowerTransferMethod::Buffered,
                 ByteOffset::new(0),
+                IoPriority::NORMAL,
             ),
             ControlTransfer { command, transfer },
             destination,

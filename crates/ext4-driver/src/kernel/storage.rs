@@ -1028,6 +1028,7 @@ impl<O> StorageCommand<O> {
         destination: R,
         rundown: CompletionRundownLease,
         reserve: &StorageIrps,
+        priority: crate::irp::priority::IoPriority,
     ) -> Result<PreparedLowerIrp<StorageCommand<O>, R>, LowerBuildError<StorageCommand<O>>>
     where
         O: Send + 'static,
@@ -1042,6 +1043,7 @@ impl<O> StorageCommand<O> {
                 self.phase.operation(),
                 device.transfer_method,
                 offset,
+                priority,
             ),
             self,
             destination,

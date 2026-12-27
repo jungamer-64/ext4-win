@@ -33,6 +33,7 @@ pub(crate) use lifecycle::PreparedIrpCompletion;
 pub(crate) mod lower;
 mod oplock;
 mod passive;
+pub(crate) mod priority;
 pub(crate) mod reactor;
 mod scheduler;
 pub(crate) use scheduler::{ExecutionClass, NativeAdmissionBudget};

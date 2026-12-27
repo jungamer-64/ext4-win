@@ -40,6 +40,7 @@ const NATIVE_SOURCES: &[&str] = &[
     "native/file_object_flags.c",
     "native/device_object_flags.c",
     "native/disk_accounting.c",
+    "native/io_priority.c",
     "native/tunnel_cache.c",
     "native/volume_verify.c",
 ];
@@ -76,6 +77,7 @@ const NATIVE_HEADERS: &[&str] = &[
     "native/tunnel_cache.h",
     "native/file_object_flags.h",
     "native/disk_accounting.h",
+    "native/io_priority.h",
 ];
 
 fn main() -> Result<(), Box<dyn Error>> {

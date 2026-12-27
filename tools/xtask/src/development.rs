@@ -240,6 +240,10 @@ const NATIVE_ORACLES: &[(&str, &str)] = &[
         "native captured-input bounds, descriptor validity, and SEH ownership contract",
     ),
     (
+        "io_priority.tests.c",
+        "original-requestor I/O priority resolution without an uninitialized create file",
+    ),
+    (
         "mount_manager.tests.c",
         "native Mount Manager request framing and uninterpreted reply contract",
     ),

@@ -6,7 +6,7 @@ use wdk_sys::file_system::{forward_pending_irp, forward_unpended_irp};
 
 mod capture;
 #[cfg(not(test))]
-pub(crate) use capture::DiskAccounting;
+pub(crate) use capture::RequestorIo;
 pub(crate) use capture::{
     AllocationStart, CapturedRequestorOutput, MarkHandleEffect, MountAdmission,
     PreparedClusterControl, PreparedDirectoryControl, PreparedDirectoryPattern,
@@ -1399,10 +1399,10 @@ impl<'a> PendingIrpLease<'a> {
 }
 
 impl OwnedIrp {
-    /// Moves original attribution into the fixed operation slot through its final lower I/O.
+    /// Moves the original charge and urgency into the fixed operation slot through its final lower I/O.
     #[cfg(not(test))]
-    pub(super) fn take_disk_accounting(&mut self) -> capture::DiskAccounting {
-        self.context.take_disk_accounting(&self.target.active())
+    pub(super) fn take_requestor_io(&mut self) -> capture::RequestorIo {
+        self.context.take_requestor_io(&self.target.active())
     }
     /// Retains original captures while consuming the request's sole I/O Manager verify attempt.
     /// # Errors

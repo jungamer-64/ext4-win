@@ -679,18 +679,18 @@ impl CompletionReactor {
         })
     }
 
-    /// The issued request and its original process leave the pending queue together.
+    /// The issued request leaves the pending queue with its original charge and urgency.
     #[cfg(not(test))]
-    fn bind_accounting(&self, index: usize, mut owned: OwnedIrp) -> OwnedIrp {
-        let accounting = owned.take_disk_accounting();
+    fn bind_requestor_io(&self, index: usize, mut owned: OwnedIrp) -> OwnedIrp {
+        let requestor_io = owned.take_requestor_io();
         self.with_slots(|slots| {
             let slot = slots.payloads.get_mut(index).unwrap_or_else(|| {
                 KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
             });
-            if slot.disk_accounting.is_some() {
+            if slot.requestor_io.is_some() {
                 KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
             }
-            slot.disk_accounting = Some(accounting);
+            slot.requestor_io = Some(requestor_io);
         });
         owned
     }
@@ -761,7 +761,7 @@ impl CompletionReactor {
                     KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
                 });
                 #[cfg(not(test))]
-                let owned = self.bind_accounting(index, owned);
+                let owned = self.bind_requestor_io(index, owned);
                 let admitted = class == ExecutionClass::Finalization || {
                     let active = self.cancel_envelopes.get(index).unwrap_or_else(|| {
                         KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
@@ -786,7 +786,7 @@ impl CompletionReactor {
                 };
                 self.retire_cancel_slot(index);
                 #[cfg(not(test))]
-                self.release_disk_accounting(index);
+                self.release_requestor_io(index);
                 let identity = self
                     .with_scheduler(|scheduler| scheduler.identity(index))
                     .unwrap_or_else(|| {

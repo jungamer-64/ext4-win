@@ -29,9 +29,9 @@ use super::{
 mod cluster_control;
 pub(crate) use cluster_control::{MarkHandleEffect, PreparedClusterControl};
 #[cfg(not(test))]
-mod accounting;
+mod requestor_io;
 #[cfg(not(test))]
-pub(crate) use accounting::DiskAccounting;
+pub(crate) use requestor_io::RequestorIo;
 mod disk_origin;
 
 /// Maximum owned snapshot of an I/O Manager-captured self-relative descriptor.
@@ -615,9 +615,9 @@ impl Drop for CapturedAuxiliaryInput {
 pub(super) struct QueueContext {
     /// One physical verify attempt per original captured request, independent from read retries.
     verification: VerificationBudget,
-    /// Original-thread process reference, consumed once by the operation's fixed reactor slot.
+    /// Original-thread charge and urgency, consumed once by the operation's fixed reactor slot.
     #[cfg(not(test))]
-    disk_accounting: Option<DiskAccounting>,
+    requestor_io: Option<RequestorIo>,
     /// Complete typed request classification plus any requestor-context capture.
     prepared: PreparedRequest,
     /// Progress responsibility captured before the IRP enters the queue.
@@ -677,14 +677,14 @@ impl QueueContextOwnership {
             VerificationBudget::Spent => Err(DriverError::VerifyRequired),
         }
     }
-    /// Transfers the captured attribution without recovering an actor-thread process identity.
+    /// Transfers the captured charge and urgency without consulting the actor thread.
     #[cfg(not(test))]
-    pub(super) fn take_disk_accounting(&mut self, target: &ActiveIrp<'_>) -> DiskAccounting {
+    pub(super) fn take_requestor_io(&mut self, target: &ActiveIrp<'_>) -> RequestorIo {
         match self {
-            Self::Captured(context) => context.disk_accounting.take().unwrap_or_else(|| {
+            Self::Captured(context) => context.requestor_io.take().unwrap_or_else(|| {
                 crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
             }),
-            Self::Finalize(_) => DiskAccounting::capture_lifecycle(target),
+            Self::Finalize(_) => RequestorIo::capture_lifecycle(target),
         }
     }
     /// Derives the independent progress lane from the immutable captured request.
@@ -891,7 +891,7 @@ impl QueueContext {
                 execution,
                 cancellation_key,
                 #[cfg(not(test))]
-                disk_accounting: Some(DiskAccounting::capture(target)),
+                requestor_io: Some(RequestorIo::capture(target)),
                 verification: VerificationBudget::Available,
             })
         })

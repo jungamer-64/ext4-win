@@ -519,7 +519,7 @@ impl CompletionReactor {
         ));
         #[cfg(not(test))]
         {
-            let accounting = prepared
+            let owner = prepared
                 .suspended()
                 .operation
                 .transfer_parent()
@@ -527,25 +527,27 @@ impl CompletionReactor {
             let destination = StorageCompletionRoute {
                 reactor: NonNull::from(self),
             };
-            let lower = match prepared.build_lower(destination, rundown, &self.storage_irps) {
-                Ok(lower) => lower,
-                Err(error) => {
-                    let (error, command) = error.into_parts();
-                    let (scheduled, request) = command.into_parts();
-                    self.set_ready_storage_failure(
-                        index,
-                        scheduled.into_operation(),
-                        request,
-                        error,
-                    );
-                    return;
-                }
-            };
+            let priority = self.lower_priority(owner);
+            let lower =
+                match prepared.build_lower(destination, rundown, &self.storage_irps, priority) {
+                    Ok(lower) => lower,
+                    Err(error) => {
+                        let (error, command) = error.into_parts();
+                        let (scheduled, request) = command.into_parts();
+                        self.set_ready_storage_failure(
+                            index,
+                            scheduled.into_operation(),
+                            request,
+                            error,
+                        );
+                        return;
+                    }
+                };
             let cancellation_identity = lower.cancellation_identity();
             self.begin_registering(index);
             match lower.register_and_submit(
                 |command| self.acquire_operation_submission(command.suspended().operation.as_ref()),
-                |transfer| self.record_physical_io(accounting, transfer),
+                |transfer| self.record_physical_io(owner, transfer),
             ) {
                 Ok(()) => {
                     self.finish_registering_lower(

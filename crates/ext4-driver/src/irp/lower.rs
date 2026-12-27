@@ -21,6 +21,8 @@ use wdk_sys::{IRP_MJ_DEVICE_CONTROL, IRP_MJ_FLUSH_BUFFERS, IRP_MJ_READ, IRP_MJ_W
 #[cfg(not(test))]
 use wdk_sys::{LARGE_INTEGER, PIRP};
 
+#[cfg(not(test))]
+use super::priority::IoPriority;
 use crate::kernel::fatal::KernelWideInconsistency;
 #[cfg(not(test))]
 use crate::kernel::ffi;
@@ -1030,6 +1032,8 @@ pub struct LowerIrpTransfer {
     method: LowerTransferMethod,
     /// Starting byte offset for transfers, zero for non-range operations.
     offset: ByteOffset,
+    /// Urgency the storage stack applies when it orders this request.
+    priority: IoPriority,
 }
 
 #[cfg(not(test))]
@@ -1040,12 +1044,14 @@ impl LowerIrpTransfer {
         operation: LowerOperation,
         method: LowerTransferMethod,
         offset: ByteOffset,
+        priority: IoPriority,
     ) -> Self {
         Self {
             target,
             operation,
             method,
             offset,
+            priority,
         }
     }
 }
@@ -1088,20 +1094,9 @@ impl<O: Send + 'static, R: LowerCompletionRoute<O>> PreparedLowerIrp<O, R> {
     where
         O: LowerPayload,
     {
-        let LowerIrpTransfer {
-            target,
-            operation,
-            method,
-            offset,
-        } = lower;
-        let (irp, physical_io) = match prepare_private_irp(
-            target,
-            operation,
-            method,
-            offset,
-            suspended.lower_buffer(),
-            reserve,
-        ) {
+        let target = lower.target;
+        let (irp, physical_io) = match prepare_private_irp(lower, suspended.lower_buffer(), reserve)
+        {
             Ok(prepared) => prepared,
             Err(error) => return Err(LowerBuildError { error, suspended }),
         };
@@ -1233,13 +1228,17 @@ impl RegisteredLowerRequest {
     reason = "a private IRP and its stack location, buffers and MDL are kernel structures that only raw field writes can initialize before submission"
 )]
 fn prepare_private_irp(
-    target: KernelDevice,
-    operation: LowerOperation,
-    transfer_method: LowerTransferMethod,
-    offset: ByteOffset,
+    lower: LowerIrpTransfer,
     transfer: LowerBuffer<'_>,
     reserve: Option<&StorageIrps>,
 ) -> DriverResult<(PrivateIrp, PhysicalIo)> {
+    let LowerIrpTransfer {
+        target,
+        operation,
+        method: transfer_method,
+        offset,
+        priority,
+    } = lower;
     let (address, length) = transfer.parts();
     let transfer_length =
         wdk_sys::ULONG::try_from(length).map_err(|_| DriverError::InvalidBufferSize)?;
@@ -1265,6 +1264,15 @@ fn prepare_private_irp(
     unsafe {
         // SAFETY: The private pre-submit owner initializes these request flags.
         (*authority.as_ptr()).Flags = operation.irp_flags();
+    }
+    // A reserved IRP still carries the previous request's hint, and initializing the flags above
+    // must not discard this one.
+    let prioritized = unsafe {
+        // SAFETY: The private IRP is exclusively owned and has not been submitted.
+        ffi::IoSetIoPriorityHint(authority.as_ptr(), priority.as_native())
+    };
+    if prioritized < wdk_sys::STATUS_SUCCESS {
+        return Err(DriverError::InternalInvariantViolation);
     }
     unsafe {
         // SAFETY: No lower stack owns this private IRP's MDL slot before submission.
