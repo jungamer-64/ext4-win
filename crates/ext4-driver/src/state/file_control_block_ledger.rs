@@ -232,18 +232,28 @@ impl Drop for OplockMutationLease {
 #[derive(Debug)]
 pub(crate) struct PreparedFileReplacement {
     /// Keeps a cleaned stream alive while MM, cache or deferred users still reference it.
-    stream: StreamCacheLease,
+    stream: DeferredStreamLease,
     /// File-ID opens and opens through other hard links need no location update.
     link: Option<super::opened_location::PreparedLinkRemoval>,
 }
 
 impl PreparedFileReplacement {
-    /// Consumes only the removed link after an accepted replacement.
+    /// Consumes only the removed link after an accepted replacement. Retained handles then
+    /// report the deletion, so fast metadata queries must defer to the link table.
+    #[expect(
+        unsafe_code,
+        reason = "link removal is published through the ledger that issued this replacement's stream lease"
+    )]
     pub(crate) fn publish(self) {
-        if let Some(link) = self.link {
-            link.publish();
+        let Self { stream, link } = self;
+        if let Some(link) = link {
+            let owner = unsafe {
+                // SAFETY: The lease retains an FCB entry, which cannot outlive its ledger.
+                stream.owner.as_ref()
+            };
+            owner.with_opened_locations(stream.fcb, |_links| link.publish());
         }
-        drop(self.stream);
+        drop(stream);
     }
 }
 
@@ -926,7 +936,45 @@ impl FileControlBlockLedger {
         state.locations.acquire(location)
     }
 
-    /// Pins an existing stream and its selected spelling under the same ledger lock.
+    /// Classifies the unclosed handles that hold one directory entry of `node`.
+    pub(super) fn link_handle_use(&self, node: NodeId, location: &OpenedLocation) -> LinkHandleUse {
+        let tables = self.lock.acquire();
+        let table = &tables.table;
+        find_file_control_block_in_table(table, node).map_or(LinkHandleUse::Unopened, |fcb| {
+            table.open_state(fcb).locations.handle_use(location)
+        })
+    }
+
+    /// Pins one tracked entry of an inode that keeps another hard link. The stream stays linked,
+    /// so its other handles, including opens in progress, need no agreement.
+    /// # Errors
+    /// Rejects a pending deletion of the entry and exhausted leases.
+    pub(super) fn prepare_link_replacement(
+        &self,
+        node: NodeId,
+        location: &OpenedLocation,
+    ) -> DriverResult<Option<PreparedFileReplacement>> {
+        let mut tables = self.lock.acquire();
+        let table = &mut tables.table;
+        let Some(fcb) = find_file_control_block_in_table(table, node) else {
+            return Ok(None);
+        };
+        let state = table.open_state_mut(fcb);
+        let Some(link) = state.locations.prepare_removal(location)? else {
+            return Ok(None);
+        };
+        state.acquire_deferred_lease()?;
+        Ok(Some(PreparedFileReplacement {
+            stream: DeferredStreamLease {
+                owner: NonNull::from(self),
+                fcb,
+            },
+            link: Some(link),
+        }))
+    }
+
+    /// Pins an existing stream that loses its final link, and its selected spelling, under the
+    /// same ledger lock.
     /// # Errors
     /// Rejects stale allocations, incompatible or provisional opens and exhausted leases.
     pub(super) fn prepare_file_replacement(
@@ -953,11 +1001,9 @@ impl FileControlBlockLedger {
         let link = state.locations.prepare_removal(location)?;
         state.acquire_deferred_lease()?;
         Ok(Some(PreparedFileReplacement {
-            stream: StreamCacheLease {
-                retained: DeferredStreamLease {
-                    owner: NonNull::from(self),
-                    fcb,
-                },
+            stream: DeferredStreamLease {
+                owner: NonNull::from(self),
+                fcb,
             },
             link,
         }))

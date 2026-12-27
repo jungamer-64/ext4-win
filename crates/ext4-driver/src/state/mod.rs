@@ -68,7 +68,9 @@ mod mounted_volume_device;
 mod open_object;
 mod opened_location;
 use opened_location::{LinkDeletionOutcome, OpenedLocations};
-pub(crate) use opened_location::{LinkLease, OpenedLocationLease, PreparedLinkRename};
+pub(crate) use opened_location::{
+    LinkHandleUse, LinkLease, OpenedLocationLease, PreparedLinkRename,
+};
 mod volume;
 mod volume_runtime;
 

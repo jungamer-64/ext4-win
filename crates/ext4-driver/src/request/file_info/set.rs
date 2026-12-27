@@ -720,7 +720,8 @@ pub(super) fn set_file_information(
                 return Ok(SetFileResolution::CheckNamespaceOplocks(prepared.oplocks));
             }
             if let RenameNamespaceAction::Move(destination) = &prepared.destination
-                && let HandleGate::Await(releases) = destination.replacement_gate(operations)?
+                && let HandleGate::Await(releases) =
+                    destination.replacement_gate(mutation, operations, prepared.target_parent)?
             {
                 return Ok(SetFileResolution::AwaitHandleRelease(releases));
             }
@@ -757,27 +758,14 @@ pub(crate) enum DescendantOplockProgress {
     Broken,
 }
 
-/// Whether the handles of inodes a namespace change would orphan or move permit it now.
+/// Whether the handles that hold a replaced directory entry permit its replacement now.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum HandleGate {
-    /// No admitted handle remains on any affected inode.
+    /// No handle prevents the replacement.
     Proceed,
     /// A handle's cleanup is releasing it, possibly after resuming this request through the
     /// handle's oplock release; the decision is repeated after a release removes a share claim.
     Await(HandleReleaseGeneration),
-}
-
-impl HandleGate {
-    /// Gates a change on one inode's handles.
-    /// # Errors
-    /// Returns access-denied while only open handles remain on the inode.
-    fn for_node(operations: &MountedVolumeAccess<'_>, node: NodeId) -> DriverResult<Self> {
-        match operations.node_handle_occupancy(node) {
-            NodeHandleOccupancy::Vacant => Ok(Self::Proceed),
-            NodeHandleOccupancy::Releasing(releases) => Ok(Self::Await(releases)),
-            NodeHandleOccupancy::Open => Err(DriverError::AccessDenied),
-        }
-    }
 }
 
 /// Selects the release a directory rename must await after its descendants' oplock breaks.
@@ -928,9 +916,11 @@ fn apply_set_file_plan(
             let oplocks = prepared.oplock_plan();
             if continuation.namespace_oplocks != Some(oplocks) {
                 SetFileResolution::CheckNamespaceOplocks(oplocks)
-            } else if let HandleGate::Await(releases) =
-                prepared.destination.replacement_gate(operations)?
-            {
+            } else if let HandleGate::Await(releases) = prepared.destination.replacement_gate(
+                mutation,
+                operations,
+                prepared.target_parent,
+            )? {
                 SetFileResolution::AwaitHandleRelease(releases)
             } else {
                 SetFileResolution::Mutation(prepared.apply(mutation, operations)?)
@@ -1661,6 +1651,52 @@ enum ReplacedInode {
     Other(HardLinkNodeId, OpenTargetPolicy),
 }
 
+/// Whether the replaced inode still has a name after losing the selected entry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReplacedInodeLinks {
+    /// Another hard link still names the inode.
+    Remaining,
+    /// The entry was the final link; only unclosed handles can keep the inode.
+    Exhausted,
+}
+
+impl ReplacedInodeLinks {
+    /// Classifies the inode by its link count before the replacement.
+    fn after_removal(links: Ext4LinkCount) -> Self {
+        if links == Ext4LinkCount::ONE {
+            Self::Exhausted
+        } else {
+            Self::Remaining
+        }
+    }
+}
+
+/// Decides whether the unclosed handles of an inode permit replacing one of its entries.
+///
+/// Windows judges the entry rather than the inode: handles opened through another hard link or
+/// by file reference matter only when no link remains to keep the inode.
+/// # Errors
+/// An ordinary replacement is denied access while a handle would lose its entry or its inode. A
+/// POSIX replacement conflicts only with a handle that withholds delete sharing from the entry.
+const fn permit_replacement(
+    policy: OpenTargetPolicy,
+    links: ReplacedInodeLinks,
+    handles: LinkHandleUse,
+) -> DriverResult<()> {
+    match (policy, links, handles) {
+        (OpenTargetPolicy::PreserveStream, _, LinkHandleUse::DeletionRestricted) => {
+            Err(DriverError::ShareAccessConflict)
+        }
+        (OpenTargetPolicy::PreserveStream, _, _)
+        | (
+            OpenTargetPolicy::RequireClosed,
+            ReplacedInodeLinks::Remaining,
+            LinkHandleUse::Unopened,
+        ) => Ok(()),
+        (OpenTargetPolicy::RequireClosed, _, _) => Err(DriverError::AccessDenied),
+    }
+}
+
 /// Prepared namespace destination with the exact ext4 name selected for replacement.
 #[derive(Debug)]
 enum PreparedNamespaceDestination {
@@ -1722,31 +1758,51 @@ impl PreparedNamespaceDestination {
         }
     }
 
-    /// Wait for a releasing handle even when the eventual replacement can retain a stream.
+    /// Checks the handles of the replaced inode after its oplocks broke.
+    ///
+    /// While a handle is in cleanup, a refusal may still resolve, a handle of this entry may
+    /// still own its deletion, and a stream cannot be handed to its remaining handles. Each of
+    /// these waits for the release; handles of other links in cleanup do not matter.
     /// # Errors
-    /// Ordinary replacements and non-file targets require a closed victim.
-    fn replacement_gate(&self, operations: &MountedVolumeAccess<'_>) -> DriverResult<HandleGate> {
-        if let Self::Replace {
-            replaced:
-                ReplacedInode::Other(HardLinkNodeId::File(file), OpenTargetPolicy::PreserveStream),
-            ..
+    /// Returns the refusal of the handles that remain open, or a failure loading the inode.
+    fn replacement_gate(
+        &self,
+        read: &mut impl CommittedReadPass,
+        operations: &MountedVolumeAccess<'_>,
+        parent: DirectoryNodeId,
+    ) -> DriverResult<HandleGate> {
+        let Self::Replace {
+            existing_name,
+            replaced: ReplacedInode::Other(target, policy),
         } = self
-        {
-            return Ok(
-                match operations.node_handle_occupancy(NodeId::File(*file)) {
-                    NodeHandleOccupancy::Releasing(releases) => HandleGate::Await(releases),
-                    NodeHandleOccupancy::Open | NodeHandleOccupancy::Vacant => HandleGate::Proceed,
-                },
-            );
+        else {
+            return Ok(HandleGate::Proceed);
+        };
+        let node = NodeId::from(*target);
+        let occupancy = operations.node_handle_occupancy(node);
+        if occupancy == NodeHandleOccupancy::Vacant {
+            return Ok(HandleGate::Proceed);
         }
-        match self.superseded() {
-            Some(node) => HandleGate::for_node(operations, NodeId::from(node)),
-            None => Ok(HandleGate::Proceed),
+        let location = OpenedLocation::try_directory_entry(parent, existing_name)?;
+        let links = ReplacedInodeLinks::after_removal(read.load_node_metadata(node)?.links_count());
+        let handles = operations.link_handle_use(node, &location);
+        let independent =
+            links == ReplacedInodeLinks::Remaining && handles == LinkHandleUse::Unopened;
+        match occupancy {
+            NodeHandleOccupancy::Releasing(releases) if !independent => {
+                Ok(HandleGate::Await(releases))
+            }
+            NodeHandleOccupancy::Releasing(_)
+            | NodeHandleOccupancy::Open
+            | NodeHandleOccupancy::Vacant => {
+                permit_replacement(*policy, links, handles).map(|()| HandleGate::Proceed)
+            }
         }
     }
 
-    /// Binds the installed spelling to an exact stream after namespace oplock checks.
-    /// Only a final link needs an orphan. Other links keep the inode in normal operation.
+    /// Binds the installed spelling to the inode it displaces after namespace oplock checks.
+    /// Only a final link needs an orphan. Other links keep the inode in normal operation, but
+    /// handles that selected the replaced entry must not follow a later file of that name.
     /// # Errors
     /// Rejects stale links, incompatible opens and failed victim or short-name preparation.
     fn bind<'a>(
@@ -1766,38 +1822,52 @@ impl PreparedNamespaceDestination {
             return Ok((NamespaceDestination::Vacant, None));
         };
         let ordinary = NamespaceDestination::Replace { existing_name };
-        let ReplacedInode::Other(HardLinkNodeId::File(file), policy) = replaced else {
+        let ReplacedInode::Other(target, policy) = replaced else {
             return Ok((ordinary, None));
         };
-        let node = NodeId::File(*file);
+        let node = NodeId::from(*target);
         let metadata = crate::metadata::staged_node_metadata(mutation, node)?;
-        let mut publication = None;
-        if *policy == OpenTargetPolicy::PreserveStream {
-            let origin = mutation.open_retained_link_identity(parent, existing_name)?;
-            if !origin.matches_allocation(node, metadata.allocation_generation()) {
-                return Err(DriverError::CannotDelete);
+        let location = OpenedLocation::try_directory_entry(parent, existing_name)?;
+        match (
+            ReplacedInodeLinks::after_removal(metadata.links_count()),
+            policy,
+        ) {
+            (ReplacedInodeLinks::Remaining, _) => {
+                let publication = operations.prepare_link_replacement(node, &location)?;
+                if crate::short_name::has_stored_linkset(&mutation.staged_xattrs(node)?) {
+                    crate::short_name::forget(mutation, parent, existing_name, node)?;
+                }
+                Ok((ordinary, publication))
             }
-            let location = OpenedLocation::try_directory_entry(parent, existing_name)?;
-            publication = operations.prepare_file_replacement(&origin, &location)?;
-            if publication.is_some() && metadata.links_count() == Ext4LinkCount::ONE {
-                let archive =
-                    WindowsOverlay::retained_archive_attribute(metadata.windows_attributes())?;
-                return Ok((
+            (ReplacedInodeLinks::Exhausted, OpenTargetPolicy::PreserveStream) => {
+                let origin = mutation.open_retained_link_identity(parent, existing_name)?;
+                if !origin.matches_allocation(node, metadata.allocation_generation()) {
+                    return Err(DriverError::CannotDelete);
+                }
+                let Some(publication) = operations.prepare_file_replacement(&origin, &location)?
+                else {
+                    return Ok((ordinary, None));
+                };
+                // Only a file has data whose later writes set the archive attribute.
+                let write_attribute = match target {
+                    HardLinkNodeId::File(_) => Some(WindowsOverlay::retained_archive_attribute(
+                        metadata.windows_attributes(),
+                    )?),
+                    HardLinkNodeId::Symlink(_) => None,
+                };
+                Ok((
                     NamespaceDestination::Retain {
                         existing_name,
                         origin,
-                        write_attribute: Some(archive),
+                        write_attribute,
                     },
-                    publication,
-                ));
+                    Some(publication),
+                ))
+            }
+            (ReplacedInodeLinks::Exhausted, OpenTargetPolicy::RequireClosed) => {
+                Ok((ordinary, None))
             }
         }
-        if metadata.links_count() != Ext4LinkCount::ONE
-            && crate::short_name::has_stored_linkset(&mutation.staged_xattrs(node)?)
-        {
-            crate::short_name::forget(mutation, parent, existing_name, node)?;
-        }
-        Ok((ordinary, publication))
     }
 
     /// Adds the superseded-inode requirement, if any, to a parent-only plan.

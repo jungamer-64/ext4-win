@@ -2112,6 +2112,64 @@ fn mounted_lookup_tracks_hard_links_moves_replacement_and_recreation() -> Driver
     })
 }
 
+/// Replacing one of two links detaches only the handles that opened it, even when they are
+/// closed and only their FILE_OBJECT remains, while the inode stays open through the other link.
+#[test]
+fn replacing_one_link_leaves_handles_of_the_other_link_attached() -> DriverResult<()> {
+    use ext4_core::{HardLinkNodeId, NamespaceDestination};
+    with_fixture(|actor, disk| {
+        actor.with_access(|access| {
+            let root = DirectoryNodeId::ROOT;
+            let (replaced, other) = (Ext4Name::new(b"replaced")?, Ext4Name::new(b"other")?);
+            let file = create(access, disk, &replaced, b"linked twice")?;
+            ordinary(access, disk, |pass, _| {
+                let source = pass.hard_link_source(HardLinkNodeId::File(file))?;
+                let target = pass.directory(root)?;
+                pass.create_hard_link(source, target, &other, NamespaceDestination::Vacant)
+            })?;
+            let node = NodeId::File(file);
+            let opened = open_recipient(access, disk, node)?;
+            let replaced = OpenedLocation::try_directory_entry(root, &replaced)?;
+            let other = OpenedLocation::try_directory_entry(root, &other)?;
+            assert!(access.prepare_link_replacement(node, &replaced)?.is_none());
+
+            let closed = opened.ledger.host_acquire_link(opened.fcb, &replaced)?;
+            let survivor = opened.ledger.host_acquire_link(opened.fcb, &other)?;
+            opened.ledger.host_admit_share(opened.fcb)?;
+            assert_eq!(
+                access.link_handle_use(node, &replaced),
+                LinkHandleUse::DeletionShared
+            );
+            assert_eq!(closed.cleanup(None), None);
+            assert_eq!(
+                access.link_handle_use(node, &replaced),
+                LinkHandleUse::Unopened
+            );
+            assert_eq!(
+                access.node_handle_occupancy(node),
+                NodeHandleOccupancy::Open
+            );
+
+            // An abandoned replacement changes nothing.
+            drop(access.prepare_link_replacement(node, &replaced)?);
+            assert!(!closed.delete_pending());
+            access
+                .prepare_link_replacement(node, &replaced)?
+                .ok_or(DriverError::InternalInvariantViolation)?
+                .publish();
+            assert!(closed.delete_pending());
+            assert!(!survivor.delete_pending());
+            assert!(access.prepare_link_replacement(node, &replaced)?.is_none());
+            assert_eq!(
+                access.link_handle_use(node, &other),
+                LinkHandleUse::DeletionShared
+            );
+            opened.ledger.host_rollback_share(opened.fcb);
+            Ok(())
+        })
+    })
+}
+
 /// Creates a file as the driver does, with its generated alias and enough xattr payload to
 /// need an external block.
 fn create_aliased(

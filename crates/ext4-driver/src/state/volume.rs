@@ -2072,6 +2072,27 @@ impl MountedVolumeAccess<'_> {
         self.volume.file_control_blocks.handle_release_generation()
     }
 
+    /// Classifies the unclosed handles that hold one directory entry of `node`.
+    pub(crate) fn link_handle_use(&self, node: NodeId, location: &OpenedLocation) -> LinkHandleUse {
+        self.volume
+            .file_control_blocks
+            .link_handle_use(node, location)
+    }
+
+    /// Pins a tracked entry whose replacement leaves the inode with another hard link. Returns
+    /// `None` when no retained handle selected the entry.
+    /// # Errors
+    /// Rejects a pending deletion of the entry or an unavailable stream pin.
+    pub(crate) fn prepare_link_replacement(
+        &self,
+        node: NodeId,
+        location: &OpenedLocation,
+    ) -> DriverResult<Option<PreparedFileReplacement>> {
+        self.volume
+            .file_control_blocks
+            .prepare_link_replacement(node, location)
+    }
+
     /// Pins the displaced stream before creating an orphan obligation.
     /// # Errors
     /// Rejects a closing volume, stale identity, conflicting share or unavailable stream pin.

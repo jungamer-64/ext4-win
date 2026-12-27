@@ -124,6 +124,54 @@ fn extended_namespace_flags_preserve_open_targets_only_for_posix_replacement() {
     );
 }
 
+/// Handles matter only through the replaced entry while another link keeps the inode, and any
+/// handle matters once the final link goes.
+#[test]
+fn replacement_is_judged_by_the_replaced_entry_and_the_remaining_links() {
+    use super::{ReplacedInodeLinks as Links, permit_replacement};
+    let denied = Err(DriverError::AccessDenied);
+    let conflict = Err(DriverError::ShareAccessConflict);
+    for (links, handles, ordinary, posix) in [
+        (Links::Remaining, LinkHandleUse::Unopened, Ok(()), Ok(())),
+        (
+            Links::Remaining,
+            LinkHandleUse::DeletionShared,
+            denied,
+            Ok(()),
+        ),
+        (
+            Links::Remaining,
+            LinkHandleUse::DeletionRestricted,
+            denied,
+            conflict,
+        ),
+        (Links::Exhausted, LinkHandleUse::Unopened, denied, Ok(())),
+        (
+            Links::Exhausted,
+            LinkHandleUse::DeletionShared,
+            denied,
+            Ok(()),
+        ),
+        (
+            Links::Exhausted,
+            LinkHandleUse::DeletionRestricted,
+            denied,
+            conflict,
+        ),
+    ] {
+        for (policy, expected) in [
+            (OpenTargetPolicy::RequireClosed, ordinary),
+            (OpenTargetPolicy::PreserveStream, posix),
+        ] {
+            assert_eq!(
+                permit_replacement(policy, links, handles),
+                expected,
+                "{policy:?} {links:?} {handles:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn hard_link_count_and_archive_boundaries_are_explicit() {
     let below_limit = Ext4LinkCount::new(1023);

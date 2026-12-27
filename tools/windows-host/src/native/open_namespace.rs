@@ -1,20 +1,34 @@
-//! Rename denial while handles or oplocks remain on inodes a namespace change would affect.
+//! Namespace changes while handles or oplocks remain on the inodes they would affect.
 
 use super::{
-    FileHandle, NamespaceAccess, completed, delete_file_link, identity, remove_namespace_link,
-    rename_file_link, rename_with_handle,
+    FileHandle, NamespaceAccess, completed, delete_file_link, field, file_controls,
+    file_information_query, identity, remove_namespace_link, rename_file_link, rename_with_handle,
 };
 use core::{cell::UnsafeCell, marker::PhantomData, ptr};
-use std::{io, path::Path, sync::mpsc, thread};
-use windows_sys::Win32::{
-    Foundation::{
-        ERROR_ACCESS_DENIED, ERROR_IO_PENDING, ERROR_OPERATION_ABORTED, HANDLE, STATUS_PENDING,
-        WAIT_TIMEOUT,
+use std::{io, os::windows::ffi::OsStrExt, path::Path, sync::mpsc, thread};
+use windows_sys::{
+    Wdk::Storage::FileSystem::{
+        FILE_LINK_INFORMATION, FILE_LINK_POSIX_SEMANTICS, FILE_LINK_REPLACE_IF_EXISTS,
+        FILE_RENAME_INFORMATION, FILE_RENAME_POSIX_SEMANTICS, FILE_RENAME_REPLACE_IF_EXISTS,
+        FileLinkInformationEx, FileRenameInformationEx,
     },
-    Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_READ_ATTRIBUTES},
-    System::{
-        IO::{CancelIoEx, DeviceIoControl, GetOverlappedResult, GetOverlappedResultEx, OVERLAPPED},
-        Ioctl::FSCTL_REQUEST_BATCH_OPLOCK,
+    Win32::{
+        Foundation::{
+            ERROR_ACCESS_DENIED, ERROR_IO_PENDING, ERROR_OPERATION_ABORTED, HANDLE, NTSTATUS,
+            STATUS_ACCESS_DENIED, STATUS_PENDING, STATUS_SHARING_VIOLATION, STATUS_SUCCESS,
+            WAIT_TIMEOUT,
+        },
+        Storage::FileSystem::{
+            DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_READ_ATTRIBUTES,
+            FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            FILE_WRITE_ATTRIBUTES,
+        },
+        System::{
+            IO::{
+                CancelIoEx, DeviceIoControl, GetOverlappedResult, GetOverlappedResultEx, OVERLAPPED,
+            },
+            Ioctl::FSCTL_REQUEST_BATCH_OPLOCK,
+        },
     },
 };
 
@@ -23,9 +37,76 @@ const OPLOCK_HOLDER_ACCESS: u32 = 0x0000_0081;
 /// Longest wait for the oplock break that a rename must request.
 const BREAK_TIMEOUT_MS: u32 = 30_000;
 
-/// Checks that open replacement targets, delete-pending sources and open descendants prevent
-/// rename. Separate batch-oplock cases require a break followed by a successful rename when
-/// the holder closes. The caller supplies a writable directory on the filesystem under test.
+/// Way in which a source file takes over an occupied name.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ReplacementForm {
+    /// The source moves to the name.
+    Rename,
+    /// The source gains the name as another hard link.
+    Link,
+}
+
+/// Treatment of handles that remain open on the replaced file.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ReplacementSemantics {
+    /// No handle may lose the name it opened.
+    Ordinary,
+    /// Handles that share deletion keep the file after it loses the name.
+    Posix,
+}
+
+/// Installs the file opened by `file` at an occupied name in the same directory and requires the
+/// given native status. A null root selects the source's parent.
+/// # Errors
+/// Returns path encoding failures or a different completion status.
+pub(super) fn replace_name(
+    file: &FileHandle,
+    target: &Path,
+    form: ReplacementForm,
+    semantics: ReplacementSemantics,
+    expected: NTSTATUS,
+) -> io::Result<()> {
+    const NAME: usize = core::mem::offset_of!(FILE_LINK_INFORMATION, FileName);
+    const LENGTH: usize = core::mem::offset_of!(FILE_LINK_INFORMATION, FileNameLength);
+    const _: () = {
+        assert!(NAME == core::mem::offset_of!(FILE_RENAME_INFORMATION, FileName));
+        assert!(LENGTH == core::mem::offset_of!(FILE_RENAME_INFORMATION, FileNameLength));
+    };
+    let (class, replace, posix) = match form {
+        ReplacementForm::Rename => (
+            FileRenameInformationEx,
+            FILE_RENAME_REPLACE_IF_EXISTS,
+            FILE_RENAME_POSIX_SEMANTICS,
+        ),
+        ReplacementForm::Link => (
+            FileLinkInformationEx,
+            FILE_LINK_REPLACE_IF_EXISTS,
+            FILE_LINK_POSIX_SEMANTICS,
+        ),
+    };
+    let flags = match semantics {
+        ReplacementSemantics::Ordinary => replace,
+        ReplacementSemantics::Posix => replace | posix,
+    };
+    let name: Vec<_> = target
+        .file_name()
+        .ok_or_else(|| io::Error::other("missing target name"))?
+        .encode_wide()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let bytes = u32::try_from(name.len()).map_err(io::Error::other)?;
+    let mut record = flags.to_le_bytes().to_vec();
+    record.resize(LENGTH, 0);
+    record.extend_from_slice(&bytes.to_le_bytes());
+    record.resize(NAME, 0);
+    record.extend_from_slice(&name);
+    file_controls::set_information(file, class, &record, expected)
+}
+
+/// Checks which open handles prevent a rename or a hard link from taking over a name, and that
+/// delete-pending sources and open descendants prevent rename. Separate batch-oplock cases
+/// require a break followed by a successful rename when the holder closes. The caller supplies
+/// a writable directory on the filesystem under test.
 /// # Errors
 /// Returns native I/O, an unexpected rename outcome, a missing oplock break, or cleanup failure.
 pub fn verify_open_namespace_denial(directory: &Path, access: NamespaceAccess) -> io::Result<()> {
@@ -70,6 +151,9 @@ fn scenario(directory: &Path) -> io::Result<()> {
         completed(replacement, file.close())?;
         require_content(&target, b"source")?;
 
+        println!("open namespace: replace one link of a file held through either link or its ID");
+        replacement_follows_the_replaced_link(&root)?;
+
         println!("open namespace: rename through a delete-pending link");
         std::fs::write(&source, b"pending")?;
         let file = FileHandle::open_namespace_link(&source)?;
@@ -110,27 +194,216 @@ fn scenario(directory: &Path) -> io::Result<()> {
         require_content(&moved.join("sub").join("leaf.bin"), b"leaf")
     })()
     .inspect_err(|error| eprintln!("open namespace: verification failed: {error}"));
-    let cleanup = (|| {
-        for path in [
-            &moved.join("sub").join("leaf.bin"),
-            &moved.join("sub"),
-            &moved,
-            &leaf,
-            &sub,
-            &tree,
-            &source,
-            &target,
-            &root,
-        ] {
-            match remove_namespace_link(path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
+    let cleanup = remove_remaining(&[
+        &moved.join("sub").join("leaf.bin"),
+        &moved.join("sub"),
+        &moved,
+        &leaf,
+        &sub,
+        &tree,
+        &source,
+        &target,
+        &root,
+    ]);
+    completed(operation, cleanup)
+}
+
+/// Removes each entry in order, accepting those that a scenario already removed.
+/// # Errors
+/// Returns the first other open, disposition or close failure.
+fn remove_remaining(paths: &[&Path]) -> io::Result<()> {
+    for path in paths {
+        match remove_namespace_link(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// Permits other handles to read and write but not to delete.
+const WITHOUT_DELETE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
+/// Permits every other access.
+const WITH_DELETE: u32 = WITHOUT_DELETE | FILE_SHARE_DELETE;
+
+/// How a handle that stays open during a replacement selected the file.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HolderPath {
+    /// Through the name being replaced.
+    Replaced,
+    /// Through the file's other hard link.
+    OtherLink,
+    /// By file ID, selecting no name.
+    FileId,
+}
+
+/// Handles that stay open on a file while one of its names is replaced.
+struct HeldFile {
+    /// Path, access and sharing of each open handle.
+    holders: &'static [(HolderPath, u32, u32)],
+    /// Whether the file has a second hard link.
+    other_link: bool,
+    /// Status of ordinary replacement.
+    ordinary: NTSTATUS,
+    /// Status of POSIX replacement, unless file systems may differ.
+    posix: Option<NTSTATUS>,
+}
+
+/// Only handles of the replaced name restrict its replacement while another link remains.
+const HELD_FILES: [HeldFile; 9] = [
+    HeldFile {
+        holders: &[],
+        other_link: true,
+        ordinary: STATUS_SUCCESS,
+        posix: Some(STATUS_SUCCESS),
+    },
+    HeldFile {
+        holders: &[(HolderPath::Replaced, FILE_READ_DATA, WITHOUT_DELETE)],
+        other_link: true,
+        ordinary: STATUS_ACCESS_DENIED,
+        posix: Some(STATUS_SHARING_VIOLATION),
+    },
+    HeldFile {
+        holders: &[(HolderPath::Replaced, FILE_READ_DATA, WITH_DELETE)],
+        other_link: true,
+        ordinary: STATUS_ACCESS_DENIED,
+        posix: Some(STATUS_SUCCESS),
+    },
+    HeldFile {
+        holders: &[(HolderPath::Replaced, FILE_READ_ATTRIBUTES, 0)],
+        other_link: true,
+        ordinary: STATUS_ACCESS_DENIED,
+        posix: Some(STATUS_SUCCESS),
+    },
+    HeldFile {
+        holders: &[(HolderPath::OtherLink, FILE_READ_DATA, WITHOUT_DELETE)],
+        other_link: true,
+        ordinary: STATUS_SUCCESS,
+        posix: Some(STATUS_SUCCESS),
+    },
+    HeldFile {
+        holders: &[(HolderPath::FileId, FILE_READ_DATA, WITHOUT_DELETE)],
+        other_link: true,
+        ordinary: STATUS_SUCCESS,
+        posix: Some(STATUS_SUCCESS),
+    },
+    HeldFile {
+        holders: &[
+            (HolderPath::Replaced, FILE_READ_DATA, WITH_DELETE),
+            (HolderPath::OtherLink, FILE_READ_DATA, WITHOUT_DELETE),
+        ],
+        other_link: true,
+        ordinary: STATUS_ACCESS_DENIED,
+        posix: Some(STATUS_SUCCESS),
+    },
+    HeldFile {
+        holders: &[(HolderPath::Replaced, FILE_READ_DATA, WITHOUT_DELETE)],
+        other_link: false,
+        ordinary: STATUS_ACCESS_DENIED,
+        posix: Some(STATUS_SHARING_VIOLATION),
+    },
+    HeldFile {
+        holders: &[(HolderPath::FileId, FILE_READ_DATA, WITH_DELETE)],
+        other_link: false,
+        ordinary: STATUS_ACCESS_DENIED,
+        posix: None,
+    },
+];
+
+/// Replaces a name by rename and by hard link, with ordinary and POSIX semantics, for every set
+/// of open handles in `HELD_FILES`.
+/// # Errors
+/// Returns the first fixture failure or disagreement together with its case.
+fn replacement_follows_the_replaced_link(root: &Path) -> io::Result<()> {
+    for held in &HELD_FILES {
+        for form in [ReplacementForm::Rename, ReplacementForm::Link] {
+            let ordinary = (ReplacementSemantics::Ordinary, held.ordinary);
+            let posix = held
+                .posix
+                .map(|expected| (ReplacementSemantics::Posix, expected));
+            for (semantics, expected) in [Some(ordinary), posix].into_iter().flatten() {
+                replace_held_file(root, held, form, semantics, expected).map_err(|error| {
+                    io::Error::other(format!(
+                        "{semantics:?} {form:?} over a file held by {:?} (other link: {}): {error}",
+                        held.holders, held.other_link
+                    ))
+                })?;
             }
         }
-        Ok(())
+    }
+    Ok(())
+}
+
+/// Runs one replacement against its open handles and checks which file each name selects.
+/// # Errors
+/// Returns fixture, status, content or cleanup disagreements.
+fn replace_held_file(
+    root: &Path,
+    held: &HeldFile,
+    form: ReplacementForm,
+    semantics: ReplacementSemantics,
+    expected: NTSTATUS,
+) -> io::Result<()> {
+    let source = root.join("held-source.bin");
+    let target = root.join("held-target.bin");
+    let other = root.join("held-other.bin");
+    let operation = (|| {
+        std::fs::write(&source, b"new")?;
+        std::fs::write(&target, b"old")?;
+        if held.other_link {
+            std::fs::hard_link(&target, &other)?;
+        }
+        let holders = held
+            .holders
+            .iter()
+            .map(|&(path, access, sharing)| match path {
+                HolderPath::Replaced => {
+                    FileHandle::open_sharing(&target, access, sharing, FILE_FLAG_BACKUP_SEMANTICS)
+                }
+                HolderPath::OtherLink => {
+                    FileHandle::open_sharing(&other, access, sharing, FILE_FLAG_BACKUP_SEMANTICS)
+                }
+                HolderPath::FileId => open_target_by_id(&target, access, sharing),
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let result = (|| {
+            let file = FileHandle::open(
+                &source,
+                DELETE | FILE_WRITE_ATTRIBUTES,
+                FILE_FLAG_BACKUP_SEMANTICS,
+            )?;
+            completed(
+                replace_name(&file, &target, form, semantics, expected),
+                file.close(),
+            )?;
+            let replaced = expected == STATUS_SUCCESS;
+            require_content(&target, if replaced { b"new" } else { b"old" })?;
+            if held.other_link {
+                require_content(&other, b"old")?;
+            }
+            if source.try_exists()? != (!replaced || form == ReplacementForm::Link) {
+                return Err(io::Error::other("replacement left the wrong source name"));
+            }
+            Ok(())
+        })();
+        holders
+            .into_iter()
+            .fold(result, |result, holder| completed(result, holder.close()))
     })();
-    completed(operation, cleanup)
+    completed(operation, remove_remaining(&[&source, &target, &other]))
+}
+
+/// Opens the file currently named `target` by its file ID.
+/// # Errors
+/// Returns open, identity query or close failure.
+fn open_target_by_id(target: &Path, access: u32, sharing: u32) -> io::Result<FileHandle> {
+    const FILE_INTERNAL_INFORMATION: i32 = 6;
+    let named = FileHandle::open(target, FILE_READ_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS)?;
+    let opened = file_information_query(&named, FILE_INTERNAL_INFORMATION, 8, 0)
+        .and_then(|identity| field(&identity, 0))
+        .and_then(|id| FileHandle::open_by_id(&named, i64::from_le_bytes(id), access, sharing));
+    completed(opened, named.close())
 }
 
 /// Requires a namespace operation to fail with the Windows access-denied error.

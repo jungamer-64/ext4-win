@@ -92,6 +92,18 @@ enum LinkDeletion {
     /// Early unlink; surviving handles keep the stream but not the old namespace entry.
     DeletedRetained,
 }
+/// How the unclosed handles opened through one directory entry constrain taking that entry away.
+///
+/// Opens through another hard link or by file reference do not hold the entry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LinkHandleUse {
+    /// No unclosed handle selected this entry.
+    Unopened,
+    /// Handles remain, and every one that takes part in delete sharing permits deletion.
+    DeletionShared,
+    /// At least one handle withholds delete sharing from the entry.
+    DeletionRestricted,
+}
 /// Completion policy for an exclusively claimed link deletion.
 pub(super) enum LinkDeletionOutcome {
     /// The selected namespace entry was removed.
@@ -423,6 +435,23 @@ impl OpenedLocations {
                 observe(DeleteSharing::Link(&mut LINK_SHARE_ACCESS::default()))
             }
             OpenedLocation::FileReference(_) => observe(DeleteSharing::Unlinked),
+        }
+    }
+    /// Classifies the handles that selected `location` and have not reached cleanup.
+    pub(super) fn handle_use(&self, location: &OpenedLocation) -> LinkHandleUse {
+        let Some(table) = &self.table else {
+            return LinkHandleUse::Unopened;
+        };
+        let table = borrow(table.get());
+        let Some(link) = table.find(location).map(|index| table.link(index)) else {
+            return LinkHandleUse::Unopened;
+        };
+        if link.active_handles == 0 {
+            LinkHandleUse::Unopened
+        } else if link.sharing.SharedDelete < link.sharing.OpenCount {
+            LinkHandleUse::DeletionRestricted
+        } else {
+            LinkHandleUse::DeletionShared
         }
     }
     /// Pins just the displaced spelling so other links retain their handles and rights.
@@ -1085,6 +1114,41 @@ mod tests {
             .publish();
         assert_eq!(prospective(&links, &location(b"moved")?), Some([0; 3]));
         assert_eq!(a.link().with_delete_sharing(counts), Some([1, 0, 0]));
+        Ok(())
+    }
+
+    /// Only unclosed handles of the entry itself hold it, and an attribute-only open, which
+    /// takes no part in sharing, holds it without restricting deletion.
+    #[test]
+    fn only_handles_of_the_selected_entry_hold_it() -> DriverResult<()> {
+        let mut links = OpenedLocations::new();
+        assert_eq!(links.handle_use(&location(b"b")?), LinkHandleUse::Unopened);
+        let other = links.acquire(&location(b"c")?)?;
+        record(other.link(), [1, 0, 0]);
+        let by_id = links.acquire(&OpenedLocation::FileReference(
+            crate::metadata::WindowsFileId::from_u64(16)?,
+        ))?;
+        assert_eq!(links.handle_use(&location(b"b")?), LinkHandleUse::Unopened);
+
+        let attributes = links.acquire(&location(b"b")?)?;
+        assert_eq!(
+            links.handle_use(&location(b"b")?),
+            LinkHandleUse::DeletionShared
+        );
+        for (counts, expected) in [
+            ([1, 0, 1], LinkHandleUse::DeletionShared),
+            ([2, 1, 1], LinkHandleUse::DeletionRestricted),
+            ([1, 0, 0], LinkHandleUse::DeletionRestricted),
+        ] {
+            record(attributes.link(), counts);
+            assert_eq!(links.handle_use(&location(b"b")?), expected);
+        }
+
+        // A closed handle whose FILE_OBJECT is still referenced no longer holds the entry.
+        record(attributes.link(), [0; 3]);
+        assert_eq!(attributes.cleanup(None), None);
+        assert_eq!(links.handle_use(&location(b"b")?), LinkHandleUse::Unopened);
+        drop(by_id);
         Ok(())
     }
 

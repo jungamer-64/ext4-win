@@ -2236,6 +2236,43 @@ fn unlinked_directories_and_symlinks_stay_readable_until_retirement() -> Result<
 }
 
 #[test]
+fn replacing_an_open_symlink_keeps_it_until_retirement() -> Result<()> {
+    let root = DirectoryNodeId::ROOT;
+    let source = Ext4Name::new(b"concurrent-a")?;
+    let name = Ext4Name::new(b"unlinked-node")?;
+    for shape in [UnlinkedShape::InodeSymlink, UnlinkedShape::BlockSymlink] {
+        let mut fixture = Fixture::new()?;
+        let before = root_accounting(&mut fixture)?;
+        let file = NodeId::File(fixture.a);
+        let node = fixture.mutate(|pass| shape.create(pass, &name))?;
+        let owner = publish_with_retention(&mut fixture, |pass| {
+            let directory = pass.directory(root)?;
+            let destination = NamespaceDestination::Retain {
+                existing_name: &name,
+                origin: pass.open_retained_link_identity(root, &name)?,
+                write_attribute: None,
+            };
+            pass.rename_child(directory, &source, directory, &name, destination)
+        })?;
+        fixture.read(|pass| {
+            assert!(matches!(pass.lookup_child(root, &name)?,
+                ChildLookup::Found(child) if *child.node() == file));
+            let (metadata, _xattrs) = pass.observe_retained(&owner)?.into_parts();
+            assert_eq!(metadata.node(), node);
+            assert_eq!(metadata.links_count(), Ext4LinkCount::Unlinked);
+            Ok(())
+        })?;
+        fixture.checkpoint()?;
+        let reclaim = owner
+            .into_reclaim(&fixture.coordinator)
+            .map_err(|(error, _)| error)?;
+        finish_reclaim(&mut fixture, &reclaim)?;
+        assert_eq!(root_accounting(&mut fixture)?, before, "{shape:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn retention_refuses_a_nonempty_directory_and_leaves_it_linked() -> Result<()> {
     let root = DirectoryNodeId::ROOT;
     let name = Ext4Name::new(b"unlinked-node")?;

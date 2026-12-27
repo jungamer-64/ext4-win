@@ -334,7 +334,7 @@ pub enum NamespaceDestination<'name> {
         /// Existing on-disk name, which can differ from the requested name only by case.
         existing_name: &'name Ext4Name,
     },
-    /// Replace a different file's final link while transferring its stream to the caller.
+    /// Replace the final link of a different file or symbolic link, which the caller retains.
     Retain {
         /// Installed spelling validated against the requested destination.
         existing_name: &'name Ext4Name,

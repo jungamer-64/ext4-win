@@ -29,7 +29,7 @@ use crate::state::{
     DirectoryChangeAction, DirectoryCursor, DirectoryNotificationRegistration, DirectoryPattern,
     DirectoryScanKind, DirectoryScanPlan, FileCleanupDisposition, FileControlBlock,
     FileDeleteTarget, HandleReleaseGeneration, HandleTimestampPolicy, LinkDeletionInformation,
-    MountedVolumeAccess, MountedVolumeDevice, NodeHandleOccupancy, OpenedDirectory,
+    LinkHandleUse, MountedVolumeAccess, MountedVolumeDevice, NodeHandleOccupancy, OpenedDirectory,
     OpenedFileObject, OpenedLocation, OpenedObject, OpenedRegularFile, PagingStreamLease,
     PendingFileDeletion, PreparedFilePositionPublication, PreparedLinkRename,
     PreparedStreamDeletion, RawVolumeOperationKind, RawVolumeTarget, VolumeHandleCleanup,

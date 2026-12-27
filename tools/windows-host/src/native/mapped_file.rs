@@ -3,7 +3,10 @@
 //! View contents are copied through the process-memory API instead of dereferenced, so an
 //! in-page failure from the file system is returned as an error rather than terminating the
 //! observing process.
-use super::{close_file, completed};
+use super::{
+    close_file, completed,
+    open_namespace::{ReplacementForm, ReplacementSemantics, replace_name},
+};
 use core::{ffi::c_void, marker::PhantomData, ptr};
 use std::{
     fs::{self, File, OpenOptions},
@@ -12,7 +15,7 @@ use std::{
     path::Path,
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, ERROR_USER_MAPPED_FILE, HANDLE},
+    Foundation::{CloseHandle, ERROR_USER_MAPPED_FILE, HANDLE, STATUS_SUCCESS},
     System::{
         Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory},
         Memory::{
@@ -450,55 +453,23 @@ fn exercise_mapped_view(path: &Path, file: &File, view: &MappedView<ReadWrite>) 
 enum Detach {
     /// Recreate the name after the issuing file object's last handle closes.
     Unlink,
-    /// Move an independent file onto the open target.
-    Rename,
-    /// Add a second name for the independent file.
-    Link,
+    /// Install an independent file at the open target's name.
+    Replace(ReplacementForm),
 }
 
-/// Issues a same-directory replacement. A null root selects the source's parent.
+/// Installs `source` at the occupied `target` without backup intent.
 /// # Errors
-/// Returns path encoding, open, set-information or handle release errors.
-fn replace_open_target(source: &Path, target: &Path, action: Detach) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Wdk::Storage::FileSystem::{
-        FILE_LINK_INFORMATION, FILE_LINK_POSIX_SEMANTICS, FILE_LINK_REPLACE_IF_EXISTS,
-        FILE_RENAME_INFORMATION, FILE_RENAME_POSIX_SEMANTICS, FILE_RENAME_REPLACE_IF_EXISTS,
-        FileLinkInformationEx, FileRenameInformationEx,
-    };
+/// Returns open, set-information or handle release errors.
+fn replace_file(
+    source: &Path,
+    target: &Path,
+    form: ReplacementForm,
+    semantics: ReplacementSemantics,
+) -> io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_WRITE_ATTRIBUTES};
-    const NAME: usize = core::mem::offset_of!(FILE_LINK_INFORMATION, FileName);
-    const LENGTH: usize = core::mem::offset_of!(FILE_LINK_INFORMATION, FileNameLength);
-    const _: () = {
-        assert!(NAME == core::mem::offset_of!(FILE_RENAME_INFORMATION, FileName));
-        assert!(LENGTH == core::mem::offset_of!(FILE_RENAME_INFORMATION, FileNameLength));
-    };
-    let (class, flags) = match action {
-        Detach::Rename => (
-            FileRenameInformationEx,
-            FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS,
-        ),
-        Detach::Link => (
-            FileLinkInformationEx,
-            FILE_LINK_REPLACE_IF_EXISTS | FILE_LINK_POSIX_SEMANTICS,
-        ),
-        Detach::Unlink => return Err(io::Error::other("replacement requires a source")),
-    };
-    let name: Vec<_> = target
-        .file_name()
-        .ok_or_else(|| io::Error::other("missing target name"))?
-        .encode_wide()
-        .flat_map(u16::to_le_bytes)
-        .collect();
-    let bytes = u32::try_from(name.len()).map_err(io::Error::other)?;
-    let mut record = flags.to_le_bytes().to_vec();
-    record.resize(LENGTH, 0);
-    record.extend_from_slice(&bytes.to_le_bytes());
-    record.resize(NAME, 0);
-    record.extend_from_slice(&name);
     let file = super::FileHandle::open(source, DELETE | FILE_WRITE_ATTRIBUTES, 0)?;
     completed(
-        super::file_controls::set_information(&file, class, &record, 0),
+        replace_name(&file, target, form, semantics, STATUS_SUCCESS),
         file.close(),
     )
 }
@@ -590,10 +561,10 @@ fn detach_mapped_file(target: &Path, source: &Path, action: Detach) -> io::Resul
                 unlink_open_target(target, 0)?;
                 create_peer(target)?;
             }
-            Detach::Rename | Detach::Link => {
+            Detach::Replace(form) => {
                 create_peer(source)?;
-                replace_open_target(source, target, action)?;
-                if source.try_exists()? != (action == Detach::Link) {
+                replace_file(source, target, form, ReplacementSemantics::Posix)?;
+                if source.try_exists()? != (form == ReplacementForm::Link) {
                     return Err(io::Error::other(
                         "replacement changed the wrong source link",
                     ));
@@ -619,10 +590,63 @@ fn detach_mapped_file(target: &Path, source: &Path, action: Detach) -> io::Resul
     if fs::read(target)? != b"peer" {
         return Err(io::Error::other("old stream writes reached reused name"));
     }
-    if action == Detach::Link {
+    if action == Detach::Replace(ReplacementForm::Link) {
         super::remove_namespace_link(source)?;
     }
     super::remove_namespace_link(target)
+}
+
+/// Replaces one link of a file by an ordinary rename while a view opened through that link and a
+/// handle opened through another link remain. Both must keep reaching the original file.
+/// # Errors
+/// Returns mapped I/O, link, replacement, content or release disagreements.
+fn replace_link_of_mapped_file(directory: &Path) -> io::Result<()> {
+    let target = directory.join("mapped-link.bin");
+    let other = directory.join("mapped-other-link.bin");
+    let source = directory.join("mapped-link-source.bin");
+    let file = OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(&target)?;
+    let mapped = (|| {
+        if file.seek_write(&[0x61; REGION], 0)? != REGION {
+            return Err(io::Error::other("short original write"));
+        }
+        fs::hard_link(&target, &other)?;
+        let mapping = FileMapping::<ReadWrite>::sized(&file, file_offset(REGION)?)?;
+        completed(mapping.map(REGION), mapping.close())
+    })();
+    let view = completed(mapped, close_file(file))?;
+    let result = (|| {
+        let survivor = File::open(&other)?;
+        let replaced = (|| {
+            create_peer(&source)?;
+            replace_file(
+                &source,
+                &target,
+                ReplacementForm::Rename,
+                ReplacementSemantics::Ordinary,
+            )?;
+            require_region(&view, 0, 0x61, "view lost the file of its replaced link")?;
+            view.write(0, &[0x62; REGION])?;
+            view.flush()?;
+            let mut bytes = [0; REGION];
+            if survivor.seek_read(&mut bytes, 0)? != REGION || bytes != [0x62; REGION] {
+                return Err(io::Error::other(
+                    "handle of the other link missed a mapped write",
+                ));
+            }
+            Ok(())
+        })();
+        completed(replaced, close_file(survivor))
+    })();
+    completed(result, view.unmap())?;
+    if fs::read(&target)? != b"peer" || fs::read(&other)? != [0x62; REGION] {
+        return Err(io::Error::other("replacement mixed up the two files"));
+    }
+    super::remove_namespace_link(&other)?;
+    super::remove_namespace_link(&target)
 }
 
 /// Checks that a directory's name is reusable once the issuer closes, while another handle
@@ -663,7 +687,8 @@ fn detach_open_directory(target: &Path) -> io::Result<()> {
     fs::remove_dir(target)
 }
 
-/// Exercises POSIX namespace operations without backup intent on a disposable writable directory.
+/// Exercises POSIX namespace operations, and ordinary replacement of one link of a mapped file,
+/// without backup intent on a disposable writable directory.
 /// # Errors
 /// Returns missing volume capability, native I/O, mapping, replacement or cleanup failure.
 pub fn verify_posix_namespace(directory: &Path) -> io::Result<()> {
@@ -679,12 +704,18 @@ pub fn verify_posix_namespace(directory: &Path) -> io::Result<()> {
             "volume does not advertise POSIX namespace operations",
         ));
     }
-    for action in [Detach::Unlink, Detach::Rename, Detach::Link] {
-        let target = directory.join(format!("posix-{action:?}.bin"));
-        let source = directory.join(format!("source-{action:?}.bin"));
+    for (action, name) in [
+        (Detach::Unlink, "unlink"),
+        (Detach::Replace(ReplacementForm::Rename), "rename"),
+        (Detach::Replace(ReplacementForm::Link), "link"),
+    ] {
+        let target = directory.join(format!("posix-{name}.bin"));
+        let source = directory.join(format!("source-{name}.bin"));
         detach_mapped_file(&target, &source, action)
             .map_err(|error| io::Error::other(format!("{action:?} failed with {error}")))?;
     }
+    replace_link_of_mapped_file(directory)
+        .map_err(|error| io::Error::other(format!("mapped link replacement: {error}")))?;
     detach_open_directory(&directory.join("posix-directory"))
         .map_err(|error| io::Error::other(format!("directory unlink failed with {error}")))
 }

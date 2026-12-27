@@ -153,6 +153,35 @@ impl FileHandle {
             Ok(Self { raw: Some(raw) })
         }
     }
+    /// Opens an existing object by the 64-bit file ID that `peer`'s volume assigned to it, so the
+    /// handle selects no directory entry.
+    /// # Errors
+    /// Returns an unavailable peer handle or Windows open errors.
+    fn open_by_id(peer: &Self, id: i64, access: u32, sharing: u32) -> io::Result<Self> {
+        let descriptor = FILE_ID_DESCRIPTOR {
+            dwSize: u32::try_from(core::mem::size_of::<FILE_ID_DESCRIPTOR>())
+                .map_err(io::Error::other)?,
+            Type: FileIdType,
+            Anonymous: FILE_ID_DESCRIPTOR_0 { FileId: id },
+        };
+        let raw = unsafe {
+            // SAFETY: The peer handle and the descriptor, whose type selects its initialized
+            // 64-bit member, live through this synchronous call; no security storage is supplied.
+            OpenFileById(
+                peer.raw()?,
+                &descriptor,
+                access,
+                sharing,
+                ptr::null(),
+                FILE_FLAG_BACKUP_SEMANTICS,
+            )
+        };
+        if raw == INVALID_HANDLE_VALUE || raw.is_null() {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(Self { raw: Some(raw) })
+        }
+    }
     /// Requests DELETE with backup intent so an enabled restore privilege can authorize
     /// namespace changes even when the inode's mode alone does not grant DELETE.
     /// # Errors
