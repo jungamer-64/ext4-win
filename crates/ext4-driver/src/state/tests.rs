@@ -203,7 +203,7 @@ fn directory_handle(
     let state = super::OpenedHandleState::new(
         node_mode,
         super::OpenedLocations::new()
-            .acquire(OpenedLocation::Root)
+            .acquire(&OpenedLocation::Root)
             .ok()?,
         retained_handle_deletion(),
         NamespaceReplacementAccess::CheckDescriptor,
@@ -250,7 +250,7 @@ fn reparse_mutation_accepts_either_retained_write_right() {
         else {
             return;
         };
-        let location = super::OpenedLocations::new().acquire(OpenedLocation::Root);
+        let location = super::OpenedLocations::new().acquire(&OpenedLocation::Root);
         assert!(location.is_ok());
         let Ok(location) = location else { return };
         handle.state = super::OpenedHandleState::new(
@@ -343,7 +343,7 @@ fn data_stream_write_accepts_either_data_right_on_a_direct_file() {
             Err(DriverError::AccessDenied),
         ),
     ] {
-        let location = super::OpenedLocations::new().acquire(OpenedLocation::Root);
+        let location = super::OpenedLocations::new().acquire(&OpenedLocation::Root);
         assert!(location.is_ok());
         let Ok(location) = location else { return };
         let handle = OpenedHandle {
@@ -1638,7 +1638,7 @@ fn regular_file_handle_retains_write_authority() {
         RegularFileWriteAccess::AppendOnly,
         RegularFileWriteAccess::Positional,
     ] {
-        let location = super::OpenedLocations::new().acquire(OpenedLocation::Root);
+        let location = super::OpenedLocations::new().acquire(&OpenedLocation::Root);
         assert!(location.is_ok());
         let Ok(location) = location else { return };
         let handle = OpenedHandle {

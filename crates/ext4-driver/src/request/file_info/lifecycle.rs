@@ -766,13 +766,13 @@ pub(crate) fn close_cancelled_open(
             opened.finish_cancelled_close();
             require_owned_volume(opened.volume(), operations);
             cleanup_directory_notification(&opened);
-            let retained_share = opened.retained_share();
             let (fcb, handle) = opened.take_node_contexts();
-            release_cancelled_file_control_block(fcb, file_object.address(), retained_share);
-            drop(unsafe {
+            let handle = unsafe {
                 // SAFETY: Successful node create published this Box, and detachment took it once.
                 Box::from_raw(handle.as_ptr())
-            });
+            };
+            release_cancelled_file_control_block(fcb, file_object.address(), &handle);
+            drop(handle);
         }
         OpenedFileObject::Volume(opened) => {
             opened.finish_cancelled_close();

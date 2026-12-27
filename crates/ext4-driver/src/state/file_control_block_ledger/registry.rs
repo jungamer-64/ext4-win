@@ -377,9 +377,9 @@ mod index_tests {
             .map_err(|failure| failure.into_parts().0)?;
         let _fixture_fcb = FixtureFcb(&ledger);
         let open = |name: &[u8]| {
-            ledger.acquire_opened_location(
+            ledger.host_acquire_link(
                 fcb,
-                OpenedLocation::try_directory_entry(parent, &ext4_core::Ext4Name::new(name)?)?,
+                &OpenedLocation::try_directory_entry(parent, &ext4_core::Ext4Name::new(name)?)?,
             )
         };
         let deactivate = |handle: &OpenedLocationLease| {
@@ -392,9 +392,9 @@ mod index_tests {
         let deactivated = open(b"already-cleaned")?;
         let other = open(b"other-link")?;
         deactivate(&deactivated);
-        let by_id = ledger.acquire_opened_location(
+        let by_id = ledger.host_acquire_link(
             fcb,
-            OpenedLocation::FileReference(crate::metadata::WindowsFileId::from_u64(2)?),
+            &OpenedLocation::FileReference(crate::metadata::WindowsFileId::from_u64(2)?),
         )?;
         let link = OpenNamespaceLink { node, parent };
         let saved = ledger.open_namespace_links()?;

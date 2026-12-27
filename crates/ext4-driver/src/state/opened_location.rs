@@ -1,4 +1,5 @@
-//! Reactor-owned namespace links. Location, deletion and active opens have one authority.
+//! Reactor-owned namespace links. Location, deletion, delete sharing and active opens have one
+//! authority.
 //!
 //! Stable slots retain handles and commit publications. Coalescence redirects a source slot
 //! to the surviving link, including existing handles. Native callbacks never access this table.
@@ -7,7 +8,7 @@
 use ext4_shared::Shared;
 
 use super::{
-    DriverError, DriverResult, DriverVec, FileCleanupDisposition, FileDeleteTarget,
+    DeleteSharing, DriverError, DriverResult, DriverVec, FileCleanupDisposition, FileDeleteTarget,
     KernelFileObject, KernelWideInconsistency, OpenedLocation, PendingFileDeletion,
 };
 use core::{
@@ -15,6 +16,7 @@ use core::{
     ptr::NonNull,
 };
 use ext4_core::DirectoryNodeId;
+use wdk_sys::LINK_SHARE_ACCESS;
 
 /// One inode's selected links, allocated on its first namespace handle.
 pub(super) struct OpenedLocations {
@@ -50,8 +52,31 @@ struct OpenedLink {
     location: OpenedLocation,
     /// Handle opens not yet consumed by cleanup or rollback.
     active_handles: u32,
+    /// Native delete-sharing constraints of the opens that selected this link.
+    sharing: LINK_SHARE_ACCESS,
     /// Admission and removal ownership for this link.
     deletion: LinkDeletion,
+}
+impl OpenedLink {
+    /// Selects the delete-sharing participation fixed by how this identity was opened. A file
+    /// reference never acquires a directory entry, because renaming through it is refused.
+    fn delete_sharing(&mut self) -> DeleteSharing<'_> {
+        match self.location {
+            OpenedLocation::Root | OpenedLocation::DirectoryEntry { .. } => {
+                DeleteSharing::Link(&mut self.sharing)
+            }
+            OpenedLocation::FileReference(_) => DeleteSharing::Unlinked,
+        }
+    }
+}
+/// Combines the constraints of two links whose handles now share one namespace entry.
+fn coalesced_sharing(source: LINK_SHARE_ACCESS, target: LINK_SHARE_ACCESS) -> LINK_SHARE_ACCESS {
+    let sum = |left: u32, right: u32| left.checked_add(right).unwrap_or_else(corruption);
+    LINK_SHARE_ACCESS {
+        OpenCount: sum(source.OpenCount, target.OpenCount),
+        Deleters: sum(source.Deleters, target.Deleters),
+        SharedDelete: sum(source.SharedDelete, target.SharedDelete),
+    }
 }
 /// Removing grants one cleanup exclusive finalization; a failed result does not imply rollback.
 #[derive(Debug)]
@@ -238,9 +263,10 @@ impl LinkTable {
     /// A deleted identity does not prevent a new live entry from using the same name.
     ///
     /// # Errors
-    /// Rejects pending deletion, exhausted counters or failure to grow the slot table.
-    fn open(&mut self, location: OpenedLocation) -> DriverResult<usize> {
-        if let Some(index) = self.find(&location) {
+    /// Rejects pending deletion, exhausted counters or failure to copy a new name or grow the
+    /// slot table.
+    fn open(&mut self, location: &OpenedLocation) -> DriverResult<usize> {
+        if let Some(index) = self.find(location) {
             let link = self.link(index);
             if link.deletion.is_pending() {
                 return Err(DriverError::DeletePending);
@@ -256,8 +282,9 @@ impl LinkTable {
         let slot = Some(LinkSlot {
             references: 1,
             identity: LinkIdentity::Link(OpenedLink {
-                location,
+                location: location.try_to_owned_location()?,
                 active_handles: 1,
+                sharing: LINK_SHARE_ACCESS::default(),
                 deletion: LinkDeletion::Live,
             }),
         });
@@ -356,7 +383,7 @@ impl OpenedLocations {
     /// Rejects pending deletion or failure to allocate or retain the table, slot or handle.
     pub(super) fn acquire(
         &mut self,
-        location: OpenedLocation,
+        location: &OpenedLocation,
     ) -> DriverResult<OpenedLocationLease> {
         if self.table.is_none() {
             self.table = Some(Shared::try_new(RefCell::new(LinkTable {
@@ -377,6 +404,26 @@ impl OpenedLocations {
             active: Cell::new(true),
             paging_cleanup: RefCell::new(None),
         })
+    }
+    /// Lends the delete-sharing record that an open of `location` would join, without admitting
+    /// it. A link that no handle has selected constrains nothing.
+    pub(super) fn with_prospective_sharing<R>(
+        &self,
+        location: &OpenedLocation,
+        observe: impl FnOnce(DeleteSharing<'_>) -> R,
+    ) -> R {
+        if let Some(table) = &self.table {
+            let mut table = borrow_mut(table.get());
+            if let Some(index) = table.find(location) {
+                return observe(table.link_mut(index).delete_sharing());
+            }
+        }
+        match location {
+            OpenedLocation::Root | OpenedLocation::DirectoryEntry { .. } => {
+                observe(DeleteSharing::Link(&mut LINK_SHARE_ACCESS::default()))
+            }
+            OpenedLocation::FileReference(_) => observe(DeleteSharing::Unlinked),
+        }
     }
     /// Pins just the displaced spelling so other links retain their handles and rights.
     /// # Errors
@@ -646,7 +693,7 @@ impl OpenedLocations {
 }
 /// Stable slot reference, independent of handle cleanup authority.
 #[derive(Debug)]
-struct LinkLease {
+pub(crate) struct LinkLease {
     /// Registry allocation retained through this slot's final reference.
     table: Shared<RefCell<LinkTable>>,
     /// Private, stable slot index.
@@ -661,6 +708,17 @@ enum SlotReference {
     Transferred,
 }
 impl LinkLease {
+    /// Lends the delete-sharing record of the selected or surviving link to one native operation.
+    pub(super) fn with_delete_sharing<R>(
+        &self,
+        operation: impl FnOnce(DeleteSharing<'_>) -> R,
+    ) -> R {
+        operation(
+            borrow_mut(self.table.get())
+                .link_mut(self.index())
+                .delete_sharing(),
+        )
+    }
     /// Transferred ownership cannot be reused as a preparation lease.
     fn index(&self) -> usize {
         match self.reference {
@@ -736,6 +794,16 @@ impl OpenedLocationLease {
         {
             corruption::<()>();
         }
+    }
+    /// The slot whose record counts this handle's delete sharing until its share is removed.
+    pub(crate) const fn link(&self) -> &LinkLease {
+        &self.identity
+    }
+    /// Retains the selected slot for a rollback that can outlive this handle's own lease.
+    /// # Errors
+    /// Returns reference exhaustion without changing the slot.
+    pub(super) fn pin_link(&self) -> DriverResult<LinkLease> {
+        LinkLease::retain(self.identity.table.try_acquire()?, self.identity.index())
     }
     /// The returned guard must retire before any namespace publication or suspension.
     pub(crate) fn location(&self) -> Ref<'_, OpenedLocation> {
@@ -886,8 +954,12 @@ impl PreparedLinkRename {
                     .active_handles
                     .checked_add(table.link(root).active_handles)
                     .unwrap_or_else(corruption);
+                let sharing =
+                    coalesced_sharing(table.link(source).sharing, table.link(root).sharing);
                 let redirect = target.transfer();
-                table.link_mut(root).active_handles = handles;
+                let survivor = table.link_mut(root);
+                survivor.active_handles = handles;
+                survivor.sharing = sharing;
                 table.slot_mut(source).identity = LinkIdentity::Redirect(redirect);
             }
         }
@@ -936,8 +1008,8 @@ mod tests {
     #[test]
     fn replacement_detaches_only_the_committed_link() -> DriverResult<()> {
         let mut links = OpenedLocations::new();
-        let victim = links.acquire(location(b"victim")?)?;
-        let other = links.acquire(location(b"other")?)?;
+        let victim = links.acquire(&location(b"victim")?)?;
+        let other = links.acquire(&location(b"other")?)?;
         drop(links.prepare_removal(&location(b"victim")?)?);
         assert!(victim.controls_original_link());
         let removal = links
@@ -948,18 +1020,100 @@ mod tests {
         assert!(victim.delete_pending());
         assert!(!victim.controls_original_link());
         assert!(other.controls_original_link());
-        let fresh = links.acquire(location(b"victim")?)?;
+        let fresh = links.acquire(&location(b"victim")?)?;
         assert!(fresh.controls_original_link());
         assert!(!fresh.delete_pending());
         assert!(victim.delete_pending());
         Ok(())
     }
 
+    /// Copies the record an open of `location` would be checked against.
+    fn prospective(links: &OpenedLocations, location: &OpenedLocation) -> Option<[u32; 3]> {
+        links.with_prospective_sharing(location, counts)
+    }
+
+    /// Projects a link record to comparable open, deleter and shared-delete counts.
+    fn counts(sharing: DeleteSharing<'_>) -> Option<[u32; 3]> {
+        match sharing {
+            DeleteSharing::Link(record) => {
+                Some([record.OpenCount, record.Deleters, record.SharedDelete])
+            }
+            DeleteSharing::Unlinked | DeleteSharing::Stream => None,
+        }
+    }
+
+    /// Replaces a link's open, deleter and shared-delete counts below the native check.
+    fn record(link: &LinkLease, [opens, deleters, shared]: [u32; 3]) {
+        link.with_delete_sharing(|sharing| {
+            if let DeleteSharing::Link(record) = sharing {
+                *record = LINK_SHARE_ACCESS {
+                    OpenCount: opens,
+                    Deleters: deleters,
+                    SharedDelete: shared,
+                };
+            }
+        });
+    }
+
+    #[test]
+    fn delete_sharing_belongs_to_the_selected_link() -> DriverResult<()> {
+        let mut links = OpenedLocations::new();
+        let reference =
+            OpenedLocation::FileReference(crate::metadata::WindowsFileId::from_u64(16)?);
+        assert_eq!(prospective(&links, &location(b"a")?), Some([0; 3]));
+        assert_eq!(prospective(&links, &reference), None);
+
+        let a = links.acquire(&location(b"a")?)?;
+        let b = links.acquire(&location(b"b")?)?;
+        let by_id = links.acquire(&reference)?;
+        record(a.link(), [1, 0, 0]);
+        record(b.link(), [1, 1, 1]);
+        assert_eq!(prospective(&links, &location(b"a")?), Some([1, 0, 0]));
+        assert_eq!(prospective(&links, &location(b"b")?), Some([1, 1, 1]));
+        assert_eq!(by_id.link().with_delete_sharing(counts), None);
+        assert_eq!(prospective(&links, &reference), None);
+
+        // The record follows its link through a rename instead of staying with the old name.
+        a.prepare_rename(location(b"moved")?)?.publish();
+        assert_eq!(prospective(&links, &location(b"moved")?), Some([1, 0, 0]));
+        assert_eq!(prospective(&links, &location(b"a")?), Some([0; 3]));
+
+        // A replaced name keeps constraining only the handles that opened the displaced link.
+        links
+            .prepare_removal(&location(b"moved")?)?
+            .ok_or(DriverError::InvalidParameter)?
+            .publish();
+        assert_eq!(prospective(&links, &location(b"moved")?), Some([0; 3]));
+        assert_eq!(a.link().with_delete_sharing(counts), Some([1, 0, 0]));
+        Ok(())
+    }
+
+    #[test]
+    fn coalesced_links_constrain_deletion_together_until_each_share_retires() -> DriverResult<()> {
+        let mut links = OpenedLocations::new();
+        let a = links.acquire(&location(b"a")?)?;
+        let b = links.acquire(&location(b"b")?)?;
+        record(a.link(), [1, 1, 1]);
+        record(b.link(), [1, 0, 1]);
+        let rollback = a.pin_link()?;
+        a.prepare_merge(&location(b"b")?, location(b"b")?)?
+            .publish();
+        assert_eq!(prospective(&links, &location(b"b")?), Some([2, 1, 2]));
+        assert_eq!(a.link().with_delete_sharing(counts), Some([2, 1, 2]));
+
+        // A create abandoned after its handle still finds the surviving record.
+        drop(a);
+        record(&rollback, [1, 0, 1]);
+        drop(rollback);
+        assert_eq!(b.link().with_delete_sharing(counts), Some([1, 0, 1]));
+        Ok(())
+    }
+
     #[test]
     fn distinct_link_growth_preserves_leases_and_reuses_released_slots() -> DriverResult<()> {
         let mut links = OpenedLocations::new();
-        let first = links.acquire(location(b"link-00")?)?;
-        let duplicate = links.acquire(location(b"link-00")?)?;
+        let first = links.acquire(&location(b"link-00")?)?;
+        let duplicate = links.acquire(&location(b"link-00")?)?;
         assert_eq!(first.identity.index(), 0);
         assert_eq!(duplicate.identity.index(), first.identity.index());
 
@@ -967,7 +1121,7 @@ mod tests {
         let mut survivors = alloc::vec::Vec::new();
         for index in 1..25 {
             let name = alloc::format!("link-{index:02}");
-            let handle = links.acquire(location(name.as_bytes())?)?;
+            let handle = links.acquire(&location(name.as_bytes())?)?;
             assert_eq!(handle.identity.index(), index);
             if index == 3 {
                 to_release = Some(handle);
@@ -978,7 +1132,7 @@ mod tests {
         let to_release = to_release.ok_or(DriverError::InternalInvariantViolation)?;
         let vacant = to_release.identity.index();
         drop(to_release);
-        let replacement = links.acquire(location(b"replacement")?)?;
+        let replacement = links.acquire(&location(b"replacement")?)?;
         assert_eq!(replacement.identity.index(), vacant);
         assert_eq!(*replacement.location(), location(b"replacement")?);
 
@@ -995,9 +1149,9 @@ mod tests {
     fn independent_links_keep_both_deletions_and_wait_only_for_their_own_handles()
     -> DriverResult<()> {
         let mut links = OpenedLocations::new();
-        let a = links.acquire(location(b"a")?)?;
-        let same_a = links.acquire(location(b"a")?)?;
-        let b = links.acquire(location(b"b")?)?;
+        let a = links.acquire(&location(b"a")?)?;
+        let same_a = links.acquire(&location(b"a")?)?;
+        let b = links.acquire(&location(b"b")?)?;
         let first = PendingFileDeletion::try_from_disposition(&a.location())?;
         let first_target = first.target();
         links.set_pending(first);
@@ -1005,10 +1159,10 @@ mod tests {
         assert!(same_a.delete_pending());
         assert!(!b.delete_pending());
         assert!(matches!(
-            links.acquire(location(b"a")?),
+            links.acquire(&location(b"a")?),
             Err(DriverError::DeletePending)
         ));
-        let other_b = links.acquire(location(b"b")?)?;
+        let other_b = links.acquire(&location(b"b")?)?;
         let pending = PendingFileDeletion::try_from_disposition(&b.location())?;
         links.set_pending(pending);
         b.clear_pending(None);
@@ -1036,7 +1190,7 @@ mod tests {
         links.finish_deletion(second_target, LinkDeletionOutcome::Removed);
         assert_eq!(links.pending_links(), 0);
         // A later entry with the same spelling must have a fresh live identity.
-        let fresh_a = links.acquire(location(b"a")?)?;
+        let fresh_a = links.acquire(&location(b"a")?)?;
         assert!(!fresh_a.delete_pending());
         assert!(a.delete_pending());
         let pending = PendingFileDeletion::try_from_disposition(&fresh_a.location())?;
@@ -1056,10 +1210,10 @@ mod tests {
     {
         let mut links = OpenedLocations::new();
         let name = b"watched-directory";
-        let named = links.acquire(location(name)?)?;
+        let named = links.acquire(&location(name)?)?;
         let reference =
             OpenedLocation::FileReference(crate::metadata::WindowsFileId::from_u64(16)?);
-        let by_id = links.acquire(reference)?;
+        let by_id = links.acquire(&reference)?;
 
         // The directory check selects its sole namespace link even if the
         // current watch was opened by ID and has no selected name.
@@ -1083,7 +1237,7 @@ mod tests {
     fn mandatory_deletion_retains_its_target_through_defer_and_pre_effect_abort() -> DriverResult<()>
     {
         let mut links = OpenedLocations::new();
-        let a = links.acquire(location(b"a")?)?;
+        let a = links.acquire(&location(b"a")?)?;
         let pending = PendingFileDeletion::try_from_delete_on_close(&a.location())?;
         let target = pending.target();
         links.set_pending(pending);
@@ -1104,7 +1258,7 @@ mod tests {
             FileCleanupDisposition::Delete(target)
         );
         links.finish_deletion(target, LinkDeletionOutcome::Aborted);
-        assert!(links.acquire(location(b"a")?).is_ok());
+        assert!(links.acquire(&location(b"a")?).is_ok());
         Ok(())
     }
 
@@ -1112,16 +1266,16 @@ mod tests {
     fn paging_owner_deletion_waits_for_its_cleanup_and_remaining_control_handles()
     -> DriverResult<()> {
         let mut links = OpenedLocations::new();
-        let owner = links.acquire(location(b"paging")?)?;
+        let owner = links.acquire(&location(b"paging")?)?;
         let deletion = PendingFileDeletion::try_from_delete_on_close(&owner.location())?;
         let target = deletion.target();
         owner.arm_paging_cleanup(deletion);
-        let control = links.acquire(location(b"paging")?)?;
+        let control = links.acquire(&location(b"paging")?)?;
         assert_eq!(links.ensure_openable(Some(&location(b"paging")?)), Ok(()));
         assert!(!owner.delete_pending());
         assert!(control.cleanup(None).is_none());
         assert_eq!(links.claim_deletion(), FileCleanupDisposition::Retained);
-        let remaining = links.acquire(location(b"paging")?)?;
+        let remaining = links.acquire(&location(b"paging")?)?;
         assert!(owner.cleanup(None).is_none());
         assert_eq!(
             links.ensure_openable(Some(&location(b"paging")?)),
@@ -1141,12 +1295,12 @@ mod tests {
     fn deferred_links_survive_named_handle_close_until_the_inode_cleanup_collects_them()
     -> DriverResult<()> {
         let mut links = OpenedLocations::new();
-        let inode = links.acquire(OpenedLocation::FileReference(
+        let inode = links.acquire(&OpenedLocation::FileReference(
             crate::metadata::WindowsFileId::from_u64(16)?,
         ))?;
         let handles = [
-            links.acquire(location(b"a")?)?,
-            links.acquire(location(b"b")?)?,
+            links.acquire(&location(b"a")?)?,
+            links.acquire(&location(b"b")?)?,
         ];
         for handle in &handles {
             let pending = PendingFileDeletion::try_from_disposition(&handle.location())?;
@@ -1181,14 +1335,14 @@ mod tests {
     #[test]
     fn repeated_coalescence_reuses_redirect_slots_with_the_first_handle_open() -> DriverResult<()> {
         let mut links = OpenedLocations::new();
-        let first = links.acquire(location(b"first")?)?;
-        let mut current = links.acquire(location(b"initial")?)?;
+        let first = links.acquire(&location(b"first")?)?;
+        let mut current = links.acquire(&location(b"initial")?)?;
         first
             .prepare_merge(&location(b"initial")?, location(b"initial")?)?
             .publish();
         for index in 0..64_u8 {
             let name = [b'n', b'A' + index / 16, b'A' + index % 16];
-            let next = links.acquire(location(&name)?)?;
+            let next = links.acquire(&location(&name)?)?;
             current
                 .prepare_merge(&location(&name)?, location(&name)?)?
                 .publish();
@@ -1202,7 +1356,7 @@ mod tests {
             3
         );
 
-        let reopened = links.acquire(location(b"first")?)?;
+        let reopened = links.acquire(&location(b"first")?)?;
         let pending = PendingFileDeletion::try_from_disposition(&first.location())?;
         let target = pending.target();
         links.set_pending(pending);
@@ -1223,9 +1377,9 @@ mod tests {
     #[test]
     fn prepared_rename_keeps_its_intermediate_slot_until_abort() -> DriverResult<()> {
         let mut links = OpenedLocations::new();
-        let first = links.acquire(location(b"first")?)?;
-        let middle = links.acquire(location(b"middle")?)?;
-        let successor = links.acquire(location(b"successor")?)?;
+        let first = links.acquire(&location(b"first")?)?;
+        let middle = links.acquire(&location(b"middle")?)?;
+        let successor = links.acquire(&location(b"successor")?)?;
         let index = middle.identity.index();
         first
             .prepare_merge(&location(b"middle")?, location(b"middle")?)?
@@ -1236,13 +1390,13 @@ mod tests {
             .publish();
         drop(middle);
 
-        let filler = links.acquire(location(b"filler")?)?;
+        let filler = links.acquire(&location(b"filler")?)?;
         assert_ne!(filler.identity.index(), index);
         assert_eq!(*first.location(), location(b"successor")?);
         assert_eq!(aborted.source.index(), index);
         drop(aborted);
 
-        let reused = links.acquire(location(b"middle")?)?;
+        let reused = links.acquire(&location(b"middle")?)?;
         assert_eq!(reused.identity.index(), index);
         assert_eq!(*reused.location(), location(b"middle")?);
         assert_eq!(*first.location(), location(b"successor")?);
@@ -1254,10 +1408,10 @@ mod tests {
     #[test]
     fn coalesced_handles_follow_chained_renames_and_share_one_deletion() -> DriverResult<()> {
         let mut links = OpenedLocations::new();
-        let a = links.acquire(location(b"a")?)?;
-        let same_a = links.acquire(location(b"a")?)?;
-        let b = links.acquire(location(b"b")?)?;
-        let c = links.acquire(location(b"c")?)?;
+        let a = links.acquire(&location(b"a")?)?;
+        let same_a = links.acquire(&location(b"a")?)?;
+        let b = links.acquire(&location(b"b")?)?;
+        let c = links.acquire(&location(b"c")?)?;
         let b_location = b.location().try_to_owned_location()?;
         let aborted = a.prepare_merge(&b_location, location(b"b")?)?;
         drop(aborted);
@@ -1271,8 +1425,8 @@ mod tests {
         assert!(!a.controls_original_link());
         assert!(!b.controls_original_link());
         assert!(c.controls_original_link());
-        let reopened = links.acquire(location(b"c")?)?;
-        let reused_a = links.acquire(location(b"a")?)?;
+        let reopened = links.acquire(&location(b"c")?)?;
+        let reused_a = links.acquire(&location(b"a")?)?;
         let pending = PendingFileDeletion::try_from_disposition(&a.location())?;
         let target = pending.target();
         links.set_pending(pending);
@@ -1292,7 +1446,7 @@ mod tests {
         drop((a, same_a, b, c, reopened, reused_a));
         // Retired aliases release their destination references; slots remain reusable.
         for _ in 0..128 {
-            drop(links.acquire(location(b"fresh")?)?);
+            drop(links.acquire(&location(b"fresh")?)?);
         }
         assert!(
             borrow(links.table.as_ref().unwrap_or_else(corruption).get())

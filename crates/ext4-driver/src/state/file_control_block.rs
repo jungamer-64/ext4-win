@@ -99,24 +99,6 @@ impl FileControlBlock {
     ) -> DriverResult<()> {
         self.stream_context.change_scan_section(change)
     }
-    /// Acquires the selected namespace identity while a create claim retains this FCB.
-    /// # Errors
-    /// Returns `DeletePending` for a link awaiting deletion. Allocation failure or exhausted
-    /// reference or handle counters can also prevent publication.
-    #[expect(
-        unsafe_code,
-        reason = "the retaining create claim keeps this FCB's owning ledger alive"
-    )]
-    pub(crate) fn acquire_opened_location(
-        &self,
-        location: OpenedLocation,
-    ) -> DriverResult<OpenedLocationLease> {
-        unsafe {
-            // SAFETY: Every FCB is owned by its ledger until the final FILE_OBJECT claim retires.
-            self.owner.as_ref()
-        }
-        .acquire_opened_location(NonNull::from(self), location)
-    }
 
     /// Creates an FCB boundary value for a mounted node with one open reference.
     /// # Errors
@@ -576,6 +558,17 @@ pub(crate) enum StreamProjectionOutcome {
     Incomplete(StreamProjectionFailure),
 }
 
+/// One FILE_OBJECT admitted to a stream and to the link that it selected.
+#[derive(Debug)]
+pub(crate) struct AdmittedShare {
+    /// User-handle count after this claim was recorded.
+    pub(crate) open_count: NonZeroU32,
+    /// Selected link and its active-open obligation, transferred to the prepared handle.
+    pub(crate) location: OpenedLocationLease,
+    /// Rolls the recorded share back even when handle preparation has consumed `location`.
+    pub(crate) link: LinkLease,
+}
+
 /// Mutable FCB lifecycle state owned exclusively by `FileControlBlockLedger`.
 pub(super) struct FileControlBlockOpenState {
     /// A committed Windows allocation request requires reconciliation on final active cleanup.
@@ -629,29 +622,46 @@ impl FileControlBlockOpenState {
         Ok(())
     }
 
-    /// Checks existing-node operation access, then admits the FILE_OBJECT share claim.
+    /// Selects the opened link, checks existing-node operation access against it, then admits the
+    /// FILE_OBJECT share claim on that link and the stream together.
     /// # Errors
-    /// An existing handle excludes a reserve-filter open. Operation or handle sharing can
-    /// conflict, and the active-handle count can be exhausted. Claimed POSIX cleanup also
-    /// seals the stream before either native preflight.
+    /// An existing handle excludes a reserve-filter open. The link can await deletion or fail to
+    /// allocate. Operation or handle sharing can conflict, and the active-handle count can be
+    /// exhausted. Claimed POSIX cleanup also seals the stream before either native preflight.
+    /// Every failure leaves both sharing records unchanged.
     pub(super) fn record_share_access(
         &mut self,
-        file_object: KernelFileObject,
-        desired_access: GrantedAccess,
-        share_access: ShareAccess,
+        claim: ShareClaim<'_>,
         share_check: FileControlBlockShareCheck,
-    ) -> DriverResult<NonZeroU32> {
+    ) -> DriverResult<AdmittedShare> {
         self.require_new_share_admission()?;
-        if let FileControlBlockShareCheck::ExistingNode(policy) = share_check {
-            if matches!(policy.oplock_policy, OplockCreatePolicy::ReserveFilter)
-                && self.shares.active_handle_count() != 0
-            {
-                return Err(DriverError::OplockNotGranted);
-            }
-            self.shares
-                .check_operation(file_object, policy.operation_access, share_access)?;
+        if let FileControlBlockShareCheck::ExistingNode(policy) = share_check
+            && matches!(policy.oplock_policy, OplockCreatePolicy::ReserveFilter)
+            && self.shares.active_handle_count() != 0
+        {
+            return Err(DriverError::OplockNotGranted);
         }
-        self.shares.open(file_object, desired_access, share_access)
+        let location = self.locations.acquire(claim.location)?;
+        let link = location.pin_link()?;
+        if let FileControlBlockShareCheck::ExistingNode(policy) = share_check {
+            link.with_delete_sharing(|sharing| {
+                self.shares.check_operation(
+                    claim.file,
+                    policy.operation_access,
+                    claim.sharing,
+                    sharing,
+                )
+            })?;
+        }
+        let open_count = link.with_delete_sharing(|sharing| {
+            self.shares
+                .open(claim.file, claim.access, claim.sharing, sharing)
+        })?;
+        Ok(AdmittedShare {
+            open_count,
+            location,
+            link,
+        })
     }
 
     /// A prepared share becomes ready only once its qualified CCB has been attached.
@@ -689,10 +699,11 @@ impl FileControlBlockOpenState {
         file_object: KernelFileObject,
         release: HandleRelease,
         retained_share: RetainedShareClass,
+        link: &LinkLease,
     ) {
         self.cluster_mobility.cleanup(file_object);
         self.retire_retained_share(retained_share);
-        self.shares.cleanup(file_object, release);
+        link.with_delete_sharing(|sharing| self.shares.cleanup(file_object, release, sharing));
     }
 
     /// Returns whether one active handle still owns share-access authority for this stream.

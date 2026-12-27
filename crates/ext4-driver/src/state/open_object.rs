@@ -2534,13 +2534,19 @@ pub(crate) fn abort_cleanup_file_delete(
 pub(crate) fn abandon_file_control_block(
     fcb: NonNull<FileControlBlock>,
     file_object: KernelFileObject,
+    link: &LinkLease,
 ) {
     let owner = file_control_block_owner(fcb);
     let owner = unsafe {
         // SAFETY: The unpublished FCB remains owned by this ledger until rollback returns.
         owner.as_ref()
     };
-    owner.release_share_access_and_reference(fcb, file_object, RetainedShareClass::LinkedOnly);
+    owner.release_share_access_and_reference(
+        fcb,
+        file_object,
+        RetainedShareClass::LinkedOnly,
+        link,
+    );
 }
 
 /// Atomically releases a cancelled open's active share claim and final FCB reference.
@@ -2551,14 +2557,19 @@ pub(crate) fn abandon_file_control_block(
 pub(crate) fn release_cancelled_file_control_block(
     fcb: NonNull<FileControlBlock>,
     file_object: KernelFileObject,
-    retained_share: RetainedShareClass,
+    handle: &OpenedHandle,
 ) {
     let owner = file_control_block_owner(fcb);
     let owner = unsafe {
         // SAFETY: The cancelled FILE_OBJECT retains its FCB and owner until close consumes both.
         owner.as_ref()
     };
-    owner.release_share_access_and_reference(fcb, file_object, retained_share);
+    owner.release_share_access_and_reference(
+        fcb,
+        file_object,
+        handle.retained_share(),
+        handle.state.location.link(),
+    );
 }
 
 /// Returns the ledger pointer stored immutably in one live FCB.

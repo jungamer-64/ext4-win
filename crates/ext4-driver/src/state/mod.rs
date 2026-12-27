@@ -25,8 +25,8 @@ use ext4_core::{
     VolumeGeometry, VolumeIdentity, XattrName, XattrValue,
 };
 use wdk_sys::{
-    DO_DEVICE_INITIALIZING, DO_DIRECT_IO, FILE_OBJECT, LARGE_INTEGER, PDEVICE_OBJECT,
-    PDRIVER_OBJECT, SHARE_ACCESS, STATUS_SUCCESS, UNICODE_STRING,
+    DO_DEVICE_INITIALIZING, DO_DIRECT_IO, FILE_OBJECT, LARGE_INTEGER, LINK_SHARE_ACCESS,
+    PDEVICE_OBJECT, PDRIVER_OBJECT, SHARE_ACCESS, STATUS_SUCCESS, UNICODE_STRING,
 };
 #[cfg(not(test))]
 use wdk_sys::{LIST_ENTRY, PNOTIFY_SYNC, STATUS_PENDING};
@@ -68,7 +68,7 @@ mod mounted_volume_device;
 mod open_object;
 mod opened_location;
 use opened_location::{LinkDeletionOutcome, OpenedLocations};
-pub(crate) use opened_location::{OpenedLocationLease, PreparedLinkRename};
+pub(crate) use opened_location::{LinkLease, OpenedLocationLease, PreparedLinkRename};
 mod volume;
 mod volume_runtime;
 
@@ -92,8 +92,8 @@ pub(crate) use file_control_block_ledger::{
     VolumeLockStreamDrainLease,
 };
 use file_control_block_ledger::{FileControlBlockLedger, FileControlBlockShareCheck};
-use file_object_shares::{FileObjectShares, HandleRelease};
-pub(crate) use file_object_shares::{HandleReleaseGeneration, NodeHandleOccupancy};
+use file_object_shares::{DeleteSharing, FileObjectShares, HandleRelease};
+pub(crate) use file_object_shares::{HandleReleaseGeneration, NodeHandleOccupancy, ShareClaim};
 pub(crate) use kernel_object::*;
 #[cfg(test)]
 use mounted_volume_device::shutdown_registration_status;

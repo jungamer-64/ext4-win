@@ -831,38 +831,30 @@ pub(crate) struct ExistingNodeOpenPolicy {
 
 /// One normalized existing-stream claim admitted atomically by the FCB ledger.
 #[derive(Clone, Copy, Debug)]
-struct ExistingFileControlBlockOpen {
+struct ExistingFileControlBlockOpen<'claim> {
     /// Mounted-volume identity that owns the stream.
     volume: NonNull<VolumeControlBlock>,
     /// Write-only event capability inherited from the mounted volume owner.
     trace: OperationalTrace,
     /// Committed metadata and source epoch for this existing stream if it needs a new FCB.
     stream: CommittedNodeStreamMetadata,
-    /// FILE_OBJECT whose share claim is being published.
-    file_object: KernelFileObject,
-    /// Access already granted by the create security boundary.
-    desired_access: GrantedAccess,
+    /// FILE_OBJECT, link and access admitted together.
+    claim: ShareClaim<'claim>,
     /// Existing-node operation access that participates in share validation.
     policy: ExistingNodeOpenPolicy,
-    /// Requested Windows sharing.
-    share_access: ShareAccess,
 }
 
 /// Common construction and share-admission facts for one ledger open.
 #[derive(Clone, Copy, Debug)]
-struct FileControlBlockOpen {
+struct FileControlBlockOpen<'claim> {
     /// Mounted-volume identity that owns the stream.
     volume: NonNull<VolumeControlBlock>,
     /// Committed metadata and source epoch supplied when constructing an FCB.
     stream: CommittedNodeStreamMetadata,
     /// Write-only event capability inherited from the mounted volume owner.
     trace: OperationalTrace,
-    /// FILE_OBJECT whose share claim is being published.
-    file_object: KernelFileObject,
-    /// Access already granted by the create security boundary.
-    desired_access: GrantedAccess,
-    /// Requested Windows sharing.
-    share_access: ShareAccess,
+    /// FILE_OBJECT, link and access admitted together.
+    claim: ShareClaim<'claim>,
     /// Existing/new-node share and oplock validation policy.
     share_check: FileControlBlockShareCheck,
 }
@@ -877,63 +869,56 @@ pub(crate) enum ExistingStreamResidency {
 }
 
 /// Exact existing-node FCB/share claim plus its pre-admission residency fact.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Debug)]
 pub(crate) struct ExistingFileControlBlockAdmission {
     /// Open FCB reference and recorded share claim.
     fcb: NonNull<FileControlBlock>,
     /// Whether the stream existed before this claim was recorded.
     residency: ExistingStreamResidency,
-    /// User-handle count after this exact share claim was recorded.
-    open_count: NonZeroU32,
+    /// Recorded stream and link share claim.
+    share: AdmittedShare,
 }
 
 impl ExistingFileControlBlockAdmission {
-    /// Returns the exact FCB whose share claim is now rollback-owned by create.
-    pub(crate) const fn file_control_block(self) -> NonNull<FileControlBlock> {
-        self.fcb
-    }
-
-    /// Returns the pre-admission stream residency fact.
-    pub(crate) const fn residency(self) -> ExistingStreamResidency {
-        self.residency
-    }
-
-    /// Returns the nonzero handle count admitted with this share claim.
-    pub(crate) const fn open_count(self) -> NonZeroU32 {
-        self.open_count
+    /// Transfers the FCB and share claim whose rollback create must now own, with the
+    /// pre-admission residency fact.
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        NonNull<FileControlBlock>,
+        ExistingStreamResidency,
+        AdmittedShare,
+    ) {
+        (self.fcb, self.residency, self.share)
     }
 }
 
 /// Exact first-open FCB/share claim for one transaction-local node.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Debug)]
 pub(crate) struct NewFileControlBlockAdmission {
     /// Newly inserted FCB retained by the recorded FILE_OBJECT claim.
     fcb: NonNull<FileControlBlock>,
-    /// User-handle count proven to be one when the staged node entered the ledger.
-    open_count: NonZeroU32,
+    /// Recorded share claim, proven to be the only one when the staged node entered the ledger.
+    share: AdmittedShare,
 }
 
 impl NewFileControlBlockAdmission {
-    /// Returns the exact newly inserted FCB whose share claim is rollback-owned by create.
-    pub(crate) const fn file_control_block(self) -> NonNull<FileControlBlock> {
-        self.fcb
-    }
-
-    /// Returns the first and only user-handle count admitted for this staged node.
-    pub(crate) const fn open_count(self) -> NonZeroU32 {
-        self.open_count
+    /// Transfers the newly inserted FCB and the share claim whose rollback create must now own.
+    pub(crate) fn into_parts(self) -> (NonNull<FileControlBlock>, AdmittedShare) {
+        (self.fcb, self.share)
     }
 }
 
 impl FileControlBlockLedger {
-    /// Interns one exact link while a create claim retains its FCB in this ledger.
+    /// Selects a link below native share admission, which requires the I/O Manager.
     /// # Errors
     /// An existing link pending deletion returns `DeletePending`. Creating or retaining the table,
     /// reserving a slot or increasing reference and active-handle counts can also fail.
-    pub(super) fn acquire_opened_location(
+    #[cfg(test)]
+    pub(super) fn host_acquire_link(
         &self,
         fcb: NonNull<FileControlBlock>,
-        location: OpenedLocation,
+        location: &OpenedLocation,
     ) -> DriverResult<OpenedLocationLease> {
         let mut tables = self.lock.acquire();
         let table = &mut tables.table;
@@ -1034,15 +1019,13 @@ impl FileControlBlockLedger {
     /// limits, and the operation and share checks for the requested open.
     fn open_existing(
         &self,
-        request: ExistingFileControlBlockOpen,
+        request: ExistingFileControlBlockOpen<'_>,
     ) -> DriverResult<ExistingFileControlBlockAdmission> {
         self.open(FileControlBlockOpen {
             volume: request.volume,
             stream: request.stream,
             trace: request.trace,
-            file_object: request.file_object,
-            desired_access: request.desired_access,
-            share_access: request.share_access,
+            claim: request.claim,
             share_check: FileControlBlockShareCheck::ExistingNode(request.policy),
         })
     }
@@ -1061,9 +1044,7 @@ impl FileControlBlockLedger {
         volume: NonNull<VolumeControlBlock>,
         stream: StagedNodeStreamMetadata,
         trace: OperationalTrace,
-        file_object: KernelFileObject,
-        desired_access: GrantedAccess,
-        share_access: ShareAccess,
+        claim: ShareClaim<'_>,
     ) -> DriverResult<NewFileControlBlockAdmission> {
         let node = stream.node();
         let volume_stream = unsafe {
@@ -1086,17 +1067,15 @@ impl FileControlBlockLedger {
                     Ok(()) => match record_file_control_block_share(
                         table,
                         fcb,
-                        file_object,
-                        desired_access,
-                        share_access,
+                        claim,
                         FileControlBlockShareCheck::NewNode,
                     ) {
-                        Ok(open_count) => {
-                            if open_count != NonZeroU32::MIN {
+                        Ok(share) => {
+                            if share.open_count != NonZeroU32::MIN {
                                 KernelWideInconsistency::file_control_block_ownership_corruption()
                                     .bugcheck();
                             }
-                            Ok(NewFileControlBlockAdmission { fcb, open_count })
+                            Ok(NewFileControlBlockAdmission { fcb, share })
                         }
                         Err(error) => {
                             removed = release_file_object_lease_in_table(
@@ -1133,27 +1112,18 @@ impl FileControlBlockLedger {
     )]
     fn open(
         &self,
-        request: FileControlBlockOpen,
+        request: FileControlBlockOpen<'_>,
     ) -> DriverResult<ExistingFileControlBlockAdmission> {
         let FileControlBlockOpen {
             volume,
             stream,
             trace,
-            file_object,
-            desired_access,
-            share_access,
+            claim,
             share_check,
         } = request;
         let node = stream.node();
         let generation = stream.snapshot().allocation_generation();
-        if let Some(result) = self.try_open_present(
-            node,
-            generation,
-            file_object,
-            desired_access,
-            share_access,
-            share_check,
-        ) {
+        if let Some(result) = self.try_open_present(node, generation, claim, share_check) {
             return result;
         }
 
@@ -1179,43 +1149,36 @@ impl FileControlBlockLedger {
                         &self.native_residents,
                         table,
                         fcb,
-                        file_object,
-                        desired_access,
-                        share_access,
+                        claim,
                         share_check,
                     )
-                    .map(|open_count| ExistingFileControlBlockAdmission {
+                    .map(|share| ExistingFileControlBlockAdmission {
                         fcb,
                         residency: ExistingStreamResidency::Resident,
-                        open_count,
+                        share,
                     })
                 }
                 None => {
                     let fcb = NonNull::from(candidate.as_ref().get_ref());
                     match table.try_push_owned(candidate) {
-                        Ok(()) => match record_file_control_block_share(
-                            table,
-                            fcb,
-                            file_object,
-                            desired_access,
-                            share_access,
-                            share_check,
-                        ) {
-                            Ok(open_count) => Ok(ExistingFileControlBlockAdmission {
-                                fcb,
-                                residency: ExistingStreamResidency::FirstOpen,
-                                open_count,
-                            }),
-                            Err(error) => {
-                                removed = release_file_object_lease_in_table(
-                                    &self.native_residents,
-                                    table,
+                        Ok(()) => {
+                            match record_file_control_block_share(table, fcb, claim, share_check) {
+                                Ok(share) => Ok(ExistingFileControlBlockAdmission {
                                     fcb,
-                                    false,
-                                );
-                                Err(error)
+                                    residency: ExistingStreamResidency::FirstOpen,
+                                    share,
+                                }),
+                                Err(error) => {
+                                    removed = release_file_object_lease_in_table(
+                                        &self.native_residents,
+                                        table,
+                                        fcb,
+                                        false,
+                                    );
+                                    Err(error)
+                                }
                             }
-                        },
+                        }
                         Err(error) => {
                             let (error, candidate) = error.into_parts();
                             discarded = Some(candidate);
@@ -1297,9 +1260,7 @@ impl FileControlBlockLedger {
         &self,
         node: NodeId,
         generation: ext4_core::InodeGeneration,
-        file_object: KernelFileObject,
-        desired_access: GrantedAccess,
-        share_access: ShareAccess,
+        claim: ShareClaim<'_>,
         share_check: FileControlBlockShareCheck,
     ) -> Option<DriverResult<ExistingFileControlBlockAdmission>> {
         let mut tables = self.lock.acquire();
@@ -1313,15 +1274,13 @@ impl FileControlBlockLedger {
                 &self.native_residents,
                 table,
                 fcb,
-                file_object,
-                desired_access,
-                share_access,
+                claim,
                 share_check,
             )
-            .map(|open_count| ExistingFileControlBlockAdmission {
+            .map(|share| ExistingFileControlBlockAdmission {
                 fcb,
                 residency: ExistingStreamResidency::Resident,
-                open_count,
+                share,
             }),
         )
     }
@@ -1344,7 +1303,7 @@ impl FileControlBlockLedger {
         let mut guard = self.lock.acquire();
         let tables = &mut *guard;
         let state = tables.table.open_state_mut(fcb);
-        state.remove_share_access(file_object, release, retained_share);
+        state.remove_share_access(file_object, release, retained_share, location.link());
         let disposition = state.locations.cleanup_link(location, file_object);
         if release == HandleRelease::Releasing {
             tables.handle_releases = tables.handle_releases.advanced();
@@ -1512,6 +1471,7 @@ impl FileControlBlockLedger {
     }
 
     /// Atomically releases a share claim and the same FILE_OBJECT's final FCB reference.
+    /// `link` retains the slot that admitted the claim.
     #[expect(
         unsafe_code,
         reason = "native residency is observed through the closing FILE_OBJECT's raw FCB pointer before the ledger resource is taken"
@@ -1521,6 +1481,7 @@ impl FileControlBlockLedger {
         fcb: NonNull<FileControlBlock>,
         file_object: KernelFileObject,
         retained_share: RetainedShareClass,
+        link: &LinkLease,
     ) {
         let native_resident = unsafe {
             // SAFETY: The closing FILE_OBJECT retains its FCB until this release completes.
@@ -1537,6 +1498,7 @@ impl FileControlBlockLedger {
                 file_object,
                 HandleRelease::Retained,
                 retained_share,
+                link,
             );
             release_file_object_lease_in_table(&self.native_residents, table, fcb, native_resident)
         };
@@ -1979,13 +1941,15 @@ impl FileControlBlockLedger {
         Ok((OplockMutationLease { owner, node }, stream))
     }
 
-    /// Observes sharing without recording a claim or treating conflict as terminal admission.
+    /// Observes sharing on the stream and the selected link without recording a claim or treating
+    /// conflict as terminal admission.
     /// # Errors
     /// A sealed retained cohort rejects even this preflight; a native sharing conflict leaves
     /// both accounting domains unchanged.
     pub(super) fn check_existing_create_sharing(
         &self,
         node: NodeId,
+        location: &OpenedLocation,
         file: KernelFileObject,
         access: ExistingOperationAccess,
         sharing: ShareAccess,
@@ -1997,7 +1961,9 @@ impl FileControlBlockLedger {
         };
         let state = table.open_state_mut(fcb);
         state.require_new_share_admission()?;
-        state.shares.check_operation(file, access, sharing)
+        state.locations.with_prospective_sharing(location, |link| {
+            state.shares.check_operation(file, access, sharing, link)
+        })
     }
 
     /// Acquires one oplock lease for an exact provisional create claim.
@@ -2316,9 +2282,7 @@ impl VolumeControlBlock {
     pub(crate) fn open_existing_file_control_block(
         volume: NonNull<Self>,
         stream: CommittedNodeStreamMetadata,
-        file_object: KernelFileObject,
-        desired_access: GrantedAccess,
-        share_access: ShareAccess,
+        claim: ShareClaim<'_>,
         policy: ExistingNodeOpenPolicy,
     ) -> DriverResult<ExistingFileControlBlockAdmission> {
         let owner = unsafe {
@@ -2332,10 +2296,8 @@ impl VolumeControlBlock {
                 volume,
                 trace: owner.trace,
                 stream,
-                file_object,
-                desired_access,
+                claim,
                 policy,
-                share_access,
             })
     }
 }
@@ -2348,11 +2310,9 @@ fn record_reused_file_control_block_open(
     native_residents: &NativeResidentCount,
     table: &mut FcbRegistry,
     fcb: NonNull<FileControlBlock>,
-    file_object: KernelFileObject,
-    desired_access: GrantedAccess,
-    share_access: ShareAccess,
+    claim: ShareClaim<'_>,
     share_check: FileControlBlockShareCheck,
-) -> DriverResult<NonZeroU32> {
+) -> DriverResult<AdmittedShare> {
     let resident = table.resident(fcb);
     if resident.is_paging_file()
         && (!matches!(share_check, FileControlBlockShareCheck::ExistingNode(policy)
@@ -2363,27 +2323,24 @@ fn record_reused_file_control_block_open(
     }
     let state = table.open_state_mut(fcb);
     let references = state.next_file_object_reference()?;
-    let open_count =
-        state.record_share_access(file_object, desired_access, share_access, share_check)?;
+    let share = state.record_share_access(claim, share_check)?;
     native_residents.publish(&mut state.lifetime, references);
-    Ok(open_count)
+    Ok(share)
 }
 
 /// Records the first share claim on a newly inserted FCB.
 /// # Errors
 ///
-/// Propagates active-handle exhaustion or a share conflict. Existing-node opens also
+/// Propagates link admission failure, active-handle exhaustion or a share conflict. Existing-node opens also
 /// check reserve-filter exclusion and the operation access before handle admission.
 fn record_file_control_block_share(
     table: &mut FcbRegistry,
     fcb: NonNull<FileControlBlock>,
-    file_object: KernelFileObject,
-    desired_access: GrantedAccess,
-    share_access: ShareAccess,
+    claim: ShareClaim<'_>,
     share_check: FileControlBlockShareCheck,
-) -> DriverResult<NonZeroU32> {
+) -> DriverResult<AdmittedShare> {
     let state = table.open_state_mut(fcb);
-    state.record_share_access(file_object, desired_access, share_access, share_check)
+    state.record_share_access(claim, share_check)
 }
 
 /// Consumes one handle lease and removes the FCB only after the stream becomes reclaimable.

@@ -1135,7 +1135,7 @@ pub(super) const fn map_file_generic_access(raw: wdk_sys::ACCESS_MASK) -> wdk_sy
 }
 
 impl ExistingOperationAccess {
-    /// Returns the WDK access mask for `IoCheckShareAccess`.
+    /// Returns the WDK access mask for `IoCheckLinkShareAccess`.
     pub(crate) const fn as_raw(self) -> wdk_sys::ACCESS_MASK {
         self.raw
     }
@@ -1162,7 +1162,7 @@ impl ShareAccess {
         })
     }
 
-    /// Returns the WDK share mask for `IoCheckShareAccess`.
+    /// Returns the WDK share mask for `IoCheckLinkShareAccess`.
     pub(crate) const fn as_ulong(self) -> wdk_sys::ULONG {
         self.raw
     }

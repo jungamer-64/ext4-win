@@ -44,9 +44,57 @@ pub(crate) enum NodeHandleOccupancy {
     Open,
 }
 
+/// Everything one open contributes to share admission. The stream and link records are checked
+/// and updated for the same claim, so none of these facts can come from another open.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ShareClaim<'open> {
+    /// FILE_OBJECT whose access the I/O Manager records.
+    pub(crate) file: KernelFileObject,
+    /// Link selected by this open, which owns its delete sharing.
+    pub(crate) location: &'open OpenedLocation,
+    /// Access already granted by the create security boundary.
+    pub(crate) access: GrantedAccess,
+    /// Access that the open permits to other handles.
+    pub(crate) sharing: ShareAccess,
+}
+
+/// Record against which one open's delete access and delete sharing are compared.
+///
+/// Windows shares reads and writes across the whole stream, but deletion removes one name: opens
+/// through different hard links of an inode do not restrict each other's delete access.
+#[derive(Debug)]
+pub(super) enum DeleteSharing<'link> {
+    /// The open selected this namespace link.
+    Link(&'link mut LINK_SHARE_ACCESS),
+    /// A file-reference open selects no name, so no link's delete sharing applies to it.
+    Unlinked,
+    /// A direct volume open has no links; its stream record decides delete sharing as well.
+    Stream,
+}
+
+impl DeleteSharing<'_> {
+    /// Projects the native link record, which is absent for an open without a selected link.
+    fn as_native(&mut self) -> wdk_sys::PLINK_SHARE_ACCESS {
+        match self {
+            Self::Link(record) => core::ptr::from_mut::<LINK_SHARE_ACCESS>(record),
+            Self::Unlinked | Self::Stream => core::ptr::null_mut(),
+        }
+    }
+
+    /// Without a link record the native check compares delete access across the stream, which a
+    /// file-reference open must not take part in.
+    const fn check_flags(&self) -> wdk_sys::ULONG {
+        match self {
+            Self::Link(_) | Self::Stream => 0,
+            Self::Unlinked => wdk_sys::IO_CHECK_SHARE_ACCESS_DONT_CHECK_DELETE,
+        }
+    }
+}
+
 /// Serially owned accounting from successful create admission through cleanup.
 ///
-/// The native record excludes metadata-only opens. `active_handles` includes every admitted
+/// The native record excludes metadata-only opens and decides read and write sharing; each
+/// selected link owns its delete sharing. `active_handles` includes every admitted
 /// FILE_OBJECT and is the authority for oplock, deletion and volume-lock decisions. Neither count
 /// includes cleaned handles; their remaining lifetime belongs to the FILE_OBJECT reference owner.
 pub(super) struct FileObjectShares {
@@ -88,16 +136,19 @@ impl FileObjectShares {
         file_object: KernelFileObject,
         access: ExistingOperationAccess,
         sharing: ShareAccess,
+        mut link: DeleteSharing<'_>,
     ) -> DriverResult<()> {
+        let flags = link.check_flags() | wdk_sys::IO_CHECK_SHARE_ACCESS_DONT_UPDATE_FILE_OBJECT;
         let status = unsafe {
-            // SAFETY: The owner retains the FILE_OBJECT and exclusively owns this native record.
-            // Update=false checks the operation without publishing an active open.
-            ffi::IoCheckShareAccess(
+            // SAFETY: The owner retains the FILE_OBJECT and exclusively borrows both records.
+            // Without the update flag this checks the operation and publishes no active open.
+            ffi::IoCheckLinkShareAccess(
                 access.as_raw(),
                 sharing.as_ulong(),
                 file_object.as_ptr(),
                 core::ptr::addr_of_mut!(self.native),
-                0,
+                link.as_native(),
+                flags,
             )
         };
         if status < STATUS_SUCCESS {
@@ -118,17 +169,20 @@ impl FileObjectShares {
         file_object: KernelFileObject,
         access: GrantedAccess,
         sharing: ShareAccess,
+        mut link: DeleteSharing<'_>,
     ) -> DriverResult<NonZeroU32> {
         let next = self.next_handle_count()?;
+        let flags = link.check_flags() | wdk_sys::IO_CHECK_SHARE_ACCESS_UPDATE_SHARE_ACCESS;
         let status = unsafe {
             // SAFETY: The live FILE_OBJECT is not yet admitted; this exclusive owner serializes
-            // native sharing. All fallible local preparation precedes this external transition.
-            ffi::IoCheckShareAccess(
+            // both records. All fallible local preparation precedes this external transition.
+            ffi::IoCheckLinkShareAccess(
                 access.as_raw(),
                 sharing.as_ulong(),
                 file_object.as_ptr(),
                 core::ptr::addr_of_mut!(self.native),
-                1,
+                link.as_native(),
+                flags,
             )
         };
         if status < STATUS_SUCCESS {
@@ -143,7 +197,7 @@ impl FileObjectShares {
         self.active_handles = next.get();
     }
 
-    /// Counts a modeled successful native admission without simulating IoCheckShareAccess.
+    /// Counts a modeled successful native admission without simulating the I/O Manager's check.
     /// # Errors
     /// Returns the same active-share capacity exhaustion as an ordinary admission.
     #[cfg(test)]
@@ -183,16 +237,27 @@ impl FileObjectShares {
     }
 
     /// Consumes the unique cleanup/rollback obligation for one successfully admitted FILE_OBJECT.
+    /// `link` selects the record that admitted it, following any later coalescence.
     #[expect(
         unsafe_code,
         reason = "the handle lifecycle grants one serialized native share removal"
     )]
-    pub(super) fn cleanup(&mut self, file_object: KernelFileObject, release: HandleRelease) {
+    pub(super) fn cleanup(
+        &mut self,
+        file_object: KernelFileObject,
+        release: HandleRelease,
+        mut link: DeleteSharing<'_>,
+    ) {
         let (active, releasing) = self.counts_after_cleanup(release);
         unsafe {
             // SAFETY: Successful admission established this exact FILE_OBJECT's native claim.
             // Its lifecycle transfers cleanup once, including metadata-only native no-op claims.
-            ffi::IoRemoveShareAccess(file_object.as_ptr(), core::ptr::addr_of_mut!(self.native));
+            // The slot retained since that admission selects the link record that counted it.
+            ffi::IoRemoveLinkShareAccess(
+                file_object.as_ptr(),
+                core::ptr::addr_of_mut!(self.native),
+                link.as_native(),
+            );
         }
         self.active_handles = active;
         self.releasing_handles = releasing;

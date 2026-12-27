@@ -17,7 +17,9 @@ use windows_sys::{
     },
     Win32::{
         Devices::DeviceAndDriverInstallation::SetupGetInfDriverStoreLocationW,
-        Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, UNICODE_STRING},
+        Foundation::{
+            CloseHandle, ERROR_SHARING_VIOLATION, HANDLE, INVALID_HANDLE_VALUE, UNICODE_STRING,
+        },
         Security::{CheckTokenMembership, CreateWellKnownSid, WinBuiltinAdministratorsSid},
         Storage::FileSystem::*,
         System::{
@@ -119,6 +121,18 @@ impl FileHandle {
     /// # Errors
     /// Returns invalid path or Windows open errors.
     fn open(path: &Path, access: u32, flags: u32) -> io::Result<Self> {
+        Self::open_sharing(
+            path,
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            flags,
+        )
+    }
+    /// Opens an existing object while permitting other handles only the access in `sharing`.
+    /// # Errors
+    /// Returns invalid path or Windows open errors, including a sharing violation against the
+    /// handles that are already open.
+    fn open_sharing(path: &Path, access: u32, sharing: u32, flags: u32) -> io::Result<Self> {
         let path = wide(path.as_os_str())?;
         let raw = unsafe {
             // SAFETY: path is NUL-terminated and alive for this synchronous call; no borrowed
@@ -126,7 +140,7 @@ impl FileHandle {
             CreateFileW(
                 path.as_ptr(),
                 access,
-                7,
+                sharing,
                 ptr::null(),
                 OPEN_EXISTING,
                 flags,
@@ -1414,6 +1428,52 @@ fn remove_namespace_link(path: &Path) -> io::Result<()> {
     completed(delete_file_link(&file), file.close())
 }
 
+/// Checks that delete access conflicts only between handles of the same link, whichever of the
+/// deleting and the restricting handle was opened first.
+/// # Errors
+/// Returns fixture, open or close failure, a conflict across the two links, or a missing conflict
+/// within one link.
+fn link_delete_sharing(first: &Path, second: &Path) -> io::Result<()> {
+    const WITHOUT_DELETE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
+    const WITH_DELETE: u32 = WITHOUT_DELETE | FILE_SHARE_DELETE;
+    let restrict = |path: &Path| {
+        FileHandle::open_sharing(
+            path,
+            FILE_READ_DATA,
+            WITHOUT_DELETE,
+            FILE_FLAG_BACKUP_SEMANTICS,
+        )
+    };
+    let delete = |path: &Path| {
+        FileHandle::open_sharing(
+            path,
+            DELETE | FILE_READ_ATTRIBUTES,
+            WITH_DELETE,
+            FILE_FLAG_BACKUP_SEMANTICS,
+        )
+    };
+    let conflicts = |result: io::Result<FileHandle>, case: &str| match result {
+        Err(error)
+            if error.raw_os_error().map(i32::cast_unsigned) == Some(ERROR_SHARING_VIOLATION) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(io::Error::other(format!("{case}: {error}"))),
+        Ok(file) => completed(
+            Err(io::Error::other(format!("{case}: no sharing violation"))),
+            file.close(),
+        ),
+    };
+    let holder = restrict(first)?;
+    let result = conflicts(delete(first), "delete access to a restricted link")
+        .and_then(|()| delete(second)?.close());
+    completed(result, holder.close())?;
+    let holder = delete(first)?;
+    let result = conflicts(restrict(first), "restriction of a link being deleted")
+        .and_then(|()| restrict(second)?.close());
+    completed(result, holder.close())
+}
+
 /// Checks that deletion follows one link while another stays open, then renames a
 /// coalesced link through each of its original handles with and without replacement.
 ///
@@ -1431,6 +1491,8 @@ fn hard_link_lifecycle(directory: &Path) -> io::Result<()> {
         println!("hard-link lifecycle: create links for independent cleanup");
         std::fs::write(&a, b"surviving link")?;
         std::fs::hard_link(&a, &b)?;
+        println!("hard-link lifecycle: restrict delete access through one link");
+        link_delete_sharing(&a, &b)?;
         let first = FileHandle::open_namespace_link(&a)?;
         let second = FileHandle::open(&b, 0x80, 0)?;
         println!("hard-link lifecycle: delete one link with another handle retained");

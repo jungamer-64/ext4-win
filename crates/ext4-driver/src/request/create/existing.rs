@@ -15,7 +15,8 @@ use crate::{
     state::{
         CommittedNodeStreamMetadata, ExistingStreamResidency, FileControlBlock,
         MountedVolumeAccess, NodeStreamMetadata, OpenedLocation, OpenedNodeMode,
-        PendingFileDeletion, PreparedStreamWriteOpen, UninitializedFileObject, VolumeControlBlock,
+        PendingFileDeletion, PreparedStreamWriteOpen, ShareClaim, UninitializedFileObject,
+        VolumeControlBlock,
     },
 };
 
@@ -101,6 +102,7 @@ fn share_admission_error(status: wdk_sys::NTSTATUS, error: DriverError) -> Drive
 fn existing_oplock_plan(
     request: &mut AuthorizedOpen<'_>,
     node: NodeId,
+    location: &OpenedLocation,
     operations: &MountedVolumeAccess<'_>,
     checked: Option<&CheckedCreateOplock>,
 ) -> DriverResult<Option<CreateOplockPlan>> {
@@ -111,6 +113,7 @@ fn existing_oplock_plan(
     let sharing = request.with_file_object(|file| {
         operations.check_existing_create_sharing(
             node,
+            location,
             file.kernel_file_object(),
             access,
             parameters.share_access(),
@@ -347,15 +350,17 @@ impl PendingExistingCreateOpen {
         {
             return Err(DriverError::InternalInvariantViolation);
         }
-        let validation_location = location.try_to_owned_location()?;
         let file_object =
             request.with_file_object(|file_object| Ok(file_object.kernel_file_object()))?;
         let admission = VolumeControlBlock::open_existing_file_control_block(
             volume,
             stream,
-            file_object,
-            policy.granted_access(),
-            policy.share_access(),
+            ShareClaim {
+                file: file_object,
+                location: &location,
+                access: policy.granted_access(),
+                sharing: policy.share_access(),
+            },
             crate::state::ExistingNodeOpenPolicy {
                 operation_access: policy.existing_operation_access(),
                 oplock_policy: policy.oplock_policy(),
@@ -363,7 +368,8 @@ impl PendingExistingCreateOpen {
             },
         )
         .map_err(|error| share_admission_error(checked.status, error))?;
-        let claim = PendingFileControlBlockClaim::new(admission.file_control_block(), file_object);
+        let (fcb, residency, share) = admission.into_parts();
+        let claim = PendingFileControlBlockClaim::new(fcb, file_object, share.link);
         if policy.file_mode() == crate::irp::CreateFileMode::PagingFile {
             if node_mode != OpenedNodeMode::Direct
                 || policy.regular_file_write_access() != RegularFileWriteAccess::Positional
@@ -375,8 +381,7 @@ impl PendingExistingCreateOpen {
                 if !matches!(intent, ExistingCreateIntent::Open(_)) {
                     return Err(DriverError::ShareAccessConflict);
                 }
-            } else if admission.residency() != ExistingStreamResidency::FirstOpen
-                || admission.open_count().get() != 1
+            } else if residency != ExistingStreamResidency::FirstOpen || share.open_count.get() != 1
             {
                 return Err(DriverError::ShareAccessConflict);
             }
@@ -387,7 +392,7 @@ impl PendingExistingCreateOpen {
             claim,
             node,
             node_mode,
-            location,
+            share.location,
             policy,
             pending_deletion,
             allocation_reserved,
@@ -403,14 +408,14 @@ impl PendingExistingCreateOpen {
             }
             NodeId::File(_) => ExistingWriteOpenRequirement::for_regular_file(
                 policy.regular_file_write_access(),
-                admission.residency(),
+                residency,
             ),
             NodeId::Directory(_) | NodeId::Symlink(_) => ExistingWriteOpenRequirement::NotRequired,
         };
         let oplock = if checked.status == wdk_sys::STATUS_OPLOCK_BREAK_IN_PROGRESS {
             ExistingCreateOplockState::BreakInProgress
         } else {
-            ExistingCreateOplockState::from_policy(policy.oplock_policy(), admission.open_count())
+            ExistingCreateOplockState::from_policy(policy.oplock_policy(), share.open_count)
         };
         Ok(Self {
             paging_target: None,
@@ -420,7 +425,7 @@ impl PendingExistingCreateOpen {
             target: ResolvedNode {
                 node,
                 node_mode,
-                location: validation_location,
+                location,
             },
             policy,
             intent,
@@ -865,7 +870,13 @@ pub(super) fn open_existing_node(
         request.granted_access(),
         request.device(),
     )?;
-    if let Some(plan) = existing_oplock_plan(&mut request, node, operations, checked_oplock)? {
+    if let Some(plan) = existing_oplock_plan(
+        &mut request,
+        node,
+        &target.location,
+        operations,
+        checked_oplock,
+    )? {
         return Ok(CreateResolution::CheckOplock(plan));
     }
     let checked_oplock = checked_oplock.ok_or(DriverError::InternalInvariantViolation)?;
@@ -1040,7 +1051,9 @@ pub(super) fn open_target_directory(
         parameters.disposition(),
     )?;
     let mut request = owner.authorize_target_directory(directory, requirement, mutation)?;
-    if let Some(plan) = existing_oplock_plan(&mut request, node, operations, checked_oplock)? {
+    if let Some(plan) =
+        existing_oplock_plan(&mut request, node, &location, operations, checked_oplock)?
+    {
         return Ok(CreateResolution::CheckOplock(plan));
     }
     let target = CommittedOpenTarget::observe(

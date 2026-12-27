@@ -1087,9 +1087,12 @@ impl MountedVolumeAccess<'_> {
             .volume_file_objects
             .checked_add(1)
             .ok_or(DriverError::InsufficientResources)?;
-        control
-            .handles
-            .open(file_object, desired_access, share_access)?;
+        control.handles.open(
+            file_object,
+            desired_access,
+            share_access,
+            DeleteSharing::Stream,
+        )?;
         control.volume_file_objects = next_count;
         Ok(())
     }
@@ -1102,7 +1105,7 @@ impl MountedVolumeAccess<'_> {
         let control = &mut self.volume_control;
         control
             .handles
-            .cleanup(file_object, HandleRelease::Retained);
+            .cleanup(file_object, HandleRelease::Retained, DeleteSharing::Stream);
         let (state, effect) = control.state.cleanup(file_object);
         control.state = state;
         effect
@@ -1719,13 +1722,14 @@ impl MountedVolumeAccess<'_> {
     pub(crate) fn check_existing_create_sharing(
         &self,
         node: NodeId,
+        location: &OpenedLocation,
         file: KernelFileObject,
         access: crate::irp::ExistingOperationAccess,
         sharing: crate::irp::ShareAccess,
     ) -> DriverResult<()> {
         self.volume
             .file_control_blocks
-            .check_existing_create_sharing(node, file, access, sharing)
+            .check_existing_create_sharing(node, location, file, access, sharing)
     }
 
     /// Retains the exact stream already owned by a provisional create claim.
@@ -2854,9 +2858,7 @@ impl PendingChildCreation {
     )]
     pub(crate) fn open_file_control_block(
         &self,
-        file_object: KernelFileObject,
-        desired_access: GrantedAccess,
-        share_access: ShareAccess,
+        claim: ShareClaim<'_>,
         stream_metadata: StagedNodeStreamMetadata,
     ) -> DriverResult<NewFileControlBlockAdmission> {
         if stream_metadata.node() != self.node {
@@ -2870,9 +2872,7 @@ impl PendingChildCreation {
             self.volume.as_non_null(),
             stream_metadata,
             self.volume.trace(),
-            file_object,
-            desired_access,
-            share_access,
+            claim,
         )
     }
 

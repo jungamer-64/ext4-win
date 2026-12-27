@@ -14,8 +14,8 @@ use crate::{
     memory,
     state::{
         DataTransferMode, FileControlBlock, HandleDeletion, KernelDevice, KernelFileObject,
-        MountedVolumeAccess, NoIntermediateTransfer, NormalizedNameAccess, OpenedHandle,
-        OpenedLocation, OpenedNodeMode, OpenedVolumeHandle, PendingFileDeletion,
+        LinkLease, MountedVolumeAccess, NoIntermediateTransfer, NormalizedNameAccess, OpenedHandle,
+        OpenedLocationLease, OpenedNodeMode, OpenedVolumeHandle, PendingFileDeletion,
         UninitializedFileObject, VolumeControlBlock, WriteCommitment, abandon_file_control_block,
     },
 };
@@ -191,17 +191,17 @@ pub(super) struct PreparedNodeAttachment {
 impl PreparedNodeAttachment {
     /// Allocates the handle while the provisional claim still owns rollback.
     /// # Errors
-    /// Returns selected-link admission or handle allocation failure.
+    /// Returns handle allocation failure.
     pub(super) fn prepare(
         claim: PendingFileControlBlockClaim,
         node: NodeId,
         mode: OpenedNodeMode,
-        location: OpenedLocation,
+        location: OpenedLocationLease,
         policy: CreateHandlePolicy,
         pending_deletion: Option<PendingFileDeletion>,
         allocation_reserved: bool,
     ) -> DriverResult<Self> {
-        let handle = claim.prepare_handle(node, mode, location, policy)?;
+        let handle = prepare_handle(node, mode, location, policy)?;
         Ok(Self {
             claim,
             handle,
@@ -249,6 +249,30 @@ impl PreparedNodeAttachment {
     }
 }
 
+/// Builds the handle around the link lease that its share admission acquired.
+/// # Errors
+/// Returns CCB or directory cursor allocation failure; the caller's claim still owns rollback.
+fn prepare_handle(
+    node: NodeId,
+    mode: OpenedNodeMode,
+    location: OpenedLocationLease,
+    policy: CreateHandlePolicy,
+) -> DriverResult<Box<OpenedHandle>> {
+    let normalized = NormalizedNameAccess::for_open(&location.location(), policy.granted_access());
+    memory::boxed_try_with(|| {
+        OpenedHandle::new(
+            node,
+            mode,
+            location,
+            policy.handle_deletion(),
+            policy.data_transfer_mode(),
+            policy.granted_access(),
+            normalized,
+        )
+        .map(|handle| handle.with_retained_share(policy.file_mode()))
+    })
+}
+
 /// The prepared claim or attached FILE_OBJECT retains this exact stream through publication.
 #[expect(
     unsafe_code,
@@ -269,12 +293,23 @@ pub(super) struct PendingFileControlBlockClaim {
     fcb: NonNull<FileControlBlock>,
     /// Exact create FILE_OBJECT used for share accounting.
     file_object: KernelFileObject,
+    /// Slot whose delete sharing counts this claim, independent of the handle being prepared.
+    /// Consumption releases it, which leaves nothing for rollback to remove.
+    link: Option<LinkLease>,
 }
 
 impl PendingFileControlBlockClaim {
     /// Takes rollback ownership immediately after the ledger admits the FCB/share pair.
-    pub(super) const fn new(fcb: NonNull<FileControlBlock>, file_object: KernelFileObject) -> Self {
-        Self { fcb, file_object }
+    pub(super) const fn new(
+        fcb: NonNull<FileControlBlock>,
+        file_object: KernelFileObject,
+        link: LinkLease,
+    ) -> Self {
+        Self {
+            fcb,
+            file_object,
+            link: Some(link),
+        }
     }
 
     /// Revalidates raw initialization only while this claim retains the exact FCB witness owner.
@@ -311,40 +346,6 @@ impl PendingFileControlBlockClaim {
         }
     }
 
-    /// Prepares a handle against this retained stream's selected-link authority.
-    /// # Errors
-    /// Returns shared-location or CCB allocation failure while this claim still owns rollback.
-    #[expect(
-        unsafe_code,
-        reason = "this unpublished create claim retains the exact FCB through preparation"
-    )]
-    fn prepare_handle(
-        &self,
-        node: NodeId,
-        mode: OpenedNodeMode,
-        location: OpenedLocation,
-        policy: CreateHandlePolicy,
-    ) -> DriverResult<Box<OpenedHandle>> {
-        let normalized = NormalizedNameAccess::for_open(&location, policy.granted_access());
-        let fcb = unsafe {
-            // SAFETY: The owned share/reference claim cannot retire before this borrow ends.
-            self.fcb.as_ref()
-        };
-        let location = fcb.acquire_opened_location(location)?;
-        memory::boxed_try_with(|| {
-            OpenedHandle::new(
-                node,
-                mode,
-                location,
-                policy.handle_deletion(),
-                policy.data_transfer_mode(),
-                policy.granted_access(),
-                normalized,
-            )
-            .map(|handle| handle.with_retained_share(policy.file_mode()))
-        })
-    }
-
     /// Returns the exact FCB retained by this provisional share claim.
     pub(super) const fn file_control_block(&self) -> NonNull<FileControlBlock> {
         self.fcb
@@ -356,15 +357,17 @@ impl PendingFileControlBlockClaim {
     }
 
     /// Disarms rollback and returns the exact attachment values.
-    fn consume(self) -> (NonNull<FileControlBlock>, KernelFileObject) {
-        let claim = core::mem::ManuallyDrop::new(self);
-        (claim.fcb, claim.file_object)
+    fn consume(mut self) -> (NonNull<FileControlBlock>, KernelFileObject) {
+        drop(self.link.take());
+        (self.fcb, self.file_object)
     }
 }
 
 impl Drop for PendingFileControlBlockClaim {
     fn drop(&mut self) {
-        abandon_file_control_block(self.fcb, self.file_object);
+        if let Some(link) = self.link.take() {
+            abandon_file_control_block(self.fcb, self.file_object, &link);
+        }
     }
 }
 

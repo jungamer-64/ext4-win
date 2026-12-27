@@ -19,7 +19,7 @@ use crate::{
     state::{
         ChildCreationTarget, DirectoryChange, DirectoryChangeAction, FileControlBlock,
         KernelFileObject, MountedVolumeAccess, OpenedLocation, OpenedNodeMode,
-        PendingChildCreation, PendingFileDeletion, StagedNodeStreamMetadata,
+        PendingChildCreation, PendingFileDeletion, ShareClaim, StagedNodeStreamMetadata,
     },
 };
 
@@ -370,18 +370,21 @@ impl PendingCreatePublication {
             notification,
         } = self;
         let admission = creation.open_file_control_block(
-            file_object,
-            policy.granted_access(),
-            policy.share_access(),
+            ShareClaim {
+                file: file_object,
+                location: &location,
+                access: policy.granted_access(),
+                sharing: policy.share_access(),
+            },
             staged_stream,
         )?;
-        let fcb = admission.file_control_block();
-        let claim = PendingFileControlBlockClaim::new(fcb, file_object);
+        let (fcb, share) = admission.into_parts();
+        let claim = PendingFileControlBlockClaim::new(fcb, file_object, share.link);
         let attachment = PreparedNodeAttachment::prepare(
             claim,
             creation.node(),
             OpenedNodeMode::Direct,
-            location,
+            share.location,
             policy,
             pending_deletion,
             allocation_reserved,
@@ -402,10 +405,7 @@ impl PendingCreatePublication {
             granted: policy.granted_access(),
             paging,
             attachment,
-            oplock: NewCreateOplockState::from_policy(
-                policy.oplock_policy(),
-                admission.open_count(),
-            ),
+            oplock: NewCreateOplockState::from_policy(policy.oplock_policy(), share.open_count),
             link,
             notification: Some(notification),
         })

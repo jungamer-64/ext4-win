@@ -1186,9 +1186,9 @@ fn claim_retained_host_unlink(
 ) -> DriverResult<super::super::opened_location::OpenedLocationLease> {
     let [issuer, unrelated, survivor, cached_object] = objects;
     let named = || OpenedLocation::try_directory_entry(DirectoryNodeId::ROOT, name);
-    let a = opened.stream().acquire_opened_location(named()?)?;
-    let b = opened.stream().acquire_opened_location(named()?)?;
-    let c = opened.stream().acquire_opened_location(named()?)?;
+    let a = opened.ledger.host_acquire_link(opened.fcb, &named()?)?;
+    let b = opened.ledger.host_acquire_link(opened.fcb, &named()?)?;
+    let c = opened.ledger.host_acquire_link(opened.fcb, &named()?)?;
     let arm_with = |access: &mut MountedVolumeAccess<'_>,
                     disk: &mut Device,
                     exclusion: &OplockMutationLease| {
@@ -1245,7 +1245,7 @@ fn claim_retained_host_unlink(
         .publish_share_attachment(RetainedShareClass::LinkedOnly);
     assert_eq!(arm(access, disk), Err(DriverError::NotSupported));
     assert!(!a.delete_pending());
-    let cached = opened.stream().acquire_opened_location(named()?)?;
+    let cached = opened.ledger.host_acquire_link(opened.fcb, &named()?)?;
     assert_eq!(
         ledger.host_cleanup_link(fcb, &cached, cached_object, RetainedShareClass::LinkedOnly),
         super::super::FileCleanupDisposition::Retained
@@ -1303,7 +1303,7 @@ fn claim_retained_host_unlink(
     ledger.host_rollback_share(fcb);
     arm(access, disk)?;
     assert_eq!(
-        opened.stream().acquire_opened_location(named()?).err(),
+        opened.ledger.host_acquire_link(opened.fcb, &named()?).err(),
         Some(DriverError::DeletePending)
     );
     assert_eq!(

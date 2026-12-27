@@ -42,7 +42,7 @@ pub(crate) use wdk::file_system::complete_request;
 pub(crate) use wdk_sys::FILE_DEVICE_DISK_FILE_SYSTEM;
 #[cfg(not(test))]
 pub(crate) use wdk_sys::ntddk::{
-    IoCheckShareAccess, IoCreateDevice, IoDeleteDevice, IoRemoveShareAccess,
+    IoCheckLinkShareAccess, IoCreateDevice, IoDeleteDevice, IoRemoveLinkShareAccess,
     KeQueryInterruptTimePrecise, KeQuerySystemTimePrecise,
 };
 pub(crate) use wdk_sys::ntddk::{
@@ -112,8 +112,8 @@ pub(crate) unsafe fn IoDeleteDevice(_device: wdk_sys::PDEVICE_OBJECT) {
 /// Prevents a host test from treating a share check or update as native admission.
 ///
 /// # Safety
-/// The driver retains the file object and serializes access to the share record.
-/// This stub neither inspects nor updates that record.
+/// The driver retains the file object and serializes access to the stream and link records.
+/// This stub neither inspects nor updates either record.
 ///
 /// # Panics
 /// Always panics because the I/O Manager must decide native share access.
@@ -131,12 +131,13 @@ pub(crate) unsafe fn IoDeleteDevice(_device: wdk_sys::PDEVICE_OBJECT) {
     clippy::disallowed_macros,
     reason = "host tests must not report native sharing behavior without the I/O Manager"
 )]
-pub(crate) unsafe fn IoCheckShareAccess(
+pub(crate) unsafe fn IoCheckLinkShareAccess(
     _access: wdk_sys::ACCESS_MASK,
     _sharing: wdk_sys::ULONG,
     _file: wdk_sys::PFILE_OBJECT,
     _shares: wdk_sys::PSHARE_ACCESS,
-    _update: wdk_sys::BOOLEAN,
+    _link: wdk_sys::PLINK_SHARE_ACCESS,
+    _flags: wdk_sys::ULONG,
 ) -> wdk_sys::NTSTATUS {
     panic!("native share admission requires the I/O Manager")
 }
@@ -163,9 +164,10 @@ pub(crate) unsafe fn IoCheckShareAccess(
     clippy::disallowed_macros,
     reason = "host tests cannot consume a native claim that they never acquired"
 )]
-pub(crate) unsafe fn IoRemoveShareAccess(
+pub(crate) unsafe fn IoRemoveLinkShareAccess(
     _file: wdk_sys::PFILE_OBJECT,
     _shares: wdk_sys::PSHARE_ACCESS,
+    _link: wdk_sys::PLINK_SHARE_ACCESS,
 ) {
     panic!("native share removal requires the I/O Manager")
 }
