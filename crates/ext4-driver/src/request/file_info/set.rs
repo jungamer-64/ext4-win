@@ -1801,8 +1801,10 @@ impl PreparedNamespaceDestination {
     }
 
     /// Binds the installed spelling to the inode it displaces after namespace oplock checks.
-    /// Only a final link needs an orphan. Other links keep the inode in normal operation, but
-    /// handles that selected the replaced entry must not follow a later file of that name.
+    /// Only a final link needs an orphan, and only while a stream of the inode remains: after the
+    /// last handle closes, the cache can still hold accepted data whose writeback needs the inode.
+    /// Other links keep the inode in normal operation, but handles that selected the replaced
+    /// entry must not follow a later file of that name.
     /// # Errors
     /// Rejects stale links, incompatible opens and failed victim or short-name preparation.
     fn bind<'a>(
@@ -1822,24 +1824,21 @@ impl PreparedNamespaceDestination {
             return Ok((NamespaceDestination::Vacant, None));
         };
         let ordinary = NamespaceDestination::Replace { existing_name };
-        let ReplacedInode::Other(target, policy) = replaced else {
+        let ReplacedInode::Other(target, _) = replaced else {
             return Ok((ordinary, None));
         };
         let node = NodeId::from(*target);
         let metadata = crate::metadata::staged_node_metadata(mutation, node)?;
         let location = OpenedLocation::try_directory_entry(parent, existing_name)?;
-        match (
-            ReplacedInodeLinks::after_removal(metadata.links_count()),
-            policy,
-        ) {
-            (ReplacedInodeLinks::Remaining, _) => {
+        match ReplacedInodeLinks::after_removal(metadata.links_count()) {
+            ReplacedInodeLinks::Remaining => {
                 let publication = operations.prepare_link_replacement(node, &location)?;
                 if crate::short_name::has_stored_linkset(&mutation.staged_xattrs(node)?) {
                     crate::short_name::forget(mutation, parent, existing_name, node)?;
                 }
                 Ok((ordinary, publication))
             }
-            (ReplacedInodeLinks::Exhausted, OpenTargetPolicy::PreserveStream) => {
+            ReplacedInodeLinks::Exhausted => {
                 let origin = mutation.open_retained_link_identity(parent, existing_name)?;
                 if !origin.matches_allocation(node, metadata.allocation_generation()) {
                     return Err(DriverError::CannotDelete);
@@ -1863,9 +1862,6 @@ impl PreparedNamespaceDestination {
                     },
                     Some(publication),
                 ))
-            }
-            (ReplacedInodeLinks::Exhausted, OpenTargetPolicy::RequireClosed) => {
-                Ok((ordinary, None))
             }
         }
     }

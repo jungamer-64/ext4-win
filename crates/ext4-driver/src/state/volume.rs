@@ -2952,4 +2952,6 @@ mod query_removal_tests {
 #[cfg(test)]
 mod retained_host;
 #[cfg(test)]
-pub(crate) use retained_host::{closed_volume_handle, with_released_clusters};
+pub(crate) use retained_host::{
+    closed_volume_handle, require_writeback_after_replacement, with_released_clusters,
+};

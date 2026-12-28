@@ -247,6 +247,40 @@ fn hard_link_openability_checks_keep_the_installed_spelling_and_allocation() {
     assert_eq!(result, Ok(()));
 }
 
+/// Both policies admit a file without handles, yet the cache can still hold its accepted data.
+/// # Errors
+/// Returns a refused replacement, or a write that no longer reaches the replaced stream.
+#[test]
+fn replacing_a_closed_file_keeps_its_cached_data_writable() -> DriverResult<()> {
+    let root = DirectoryNodeId::ROOT;
+    let (source, target) = (Ext4Name::new(b"source")?, Ext4Name::new(b"target")?);
+    for policy in [
+        OpenTargetPolicy::RequireClosed,
+        OpenTargetPolicy::PreserveStream,
+    ] {
+        crate::state::require_writeback_after_replacement(
+            &source,
+            &target,
+            |mutation, operations, replaced| {
+                let destination = super::PreparedNamespaceDestination::Replace {
+                    existing_name: target.try_to_owned_name()?,
+                    replaced: super::ReplacedInode::Other(HardLinkNodeId::File(replaced), policy),
+                };
+                if destination.replacement_gate(mutation, operations, root)?
+                    != super::HandleGate::Proceed
+                {
+                    return Err(DriverError::InternalInvariantViolation);
+                }
+                let (bound, displaced) = destination.bind(mutation, operations, root)?;
+                let directory = mutation.directory(root)?;
+                mutation.rename_child(directory, &source, directory, &target, bound)?;
+                Ok(displaced)
+            },
+        )?;
+    }
+    Ok(())
+}
+
 #[test]
 fn hard_link_destinations_preserve_parent_oplock_effects() {
     let vacant = super::PreparedNamespaceDestination::Vacant;

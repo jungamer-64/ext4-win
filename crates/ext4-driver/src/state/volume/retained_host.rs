@@ -379,6 +379,63 @@ pub(crate) fn with_released_clusters(
     })
 }
 
+/// Replaces the final link of a file that has no handle but whose stream is still resident, and
+/// lends both files to `stage`. Data the cache accepted before the replacement must still be
+/// written, and the inode is reclaimed once the stream is gone.
+pub(crate) fn require_writeback_after_replacement(
+    source_name: &Ext4Name,
+    target_name: &Ext4Name,
+    mut stage: impl FnMut(
+        &mut MutationResolvePass<'_, '_, '_>,
+        &MountedVolumeAccess<'_>,
+        FileNodeId,
+    ) -> DriverResult<Option<PreparedFileReplacement>>,
+) -> DriverResult<()> {
+    with_fixture(|actor, disk| {
+        let accepted = [0x35; 512];
+        let deferred = actor.with_access(|access| {
+            create(access, disk, source_name, &[0x51; 512])?;
+            let replaced = create(access, disk, target_name, &[0x13; 512])?;
+            let node = NodeId::File(replaced);
+            let opened = open_recipient(access, disk, node)?;
+            assert_eq!(
+                access.node_handle_occupancy(node),
+                NodeHandleOccupancy::Vacant
+            );
+            if let Some(displaced) = accept_edit(
+                access,
+                disk,
+                |pass, actor| stage(pass, actor, replaced).map_err(core_from_driver),
+                |_| NameChange::Invalidate,
+            )? {
+                displaced.publish();
+            }
+            settle(access, disk)?;
+            host_direct_overwrite(
+                access,
+                disk,
+                &opened,
+                FileOffset::ZERO,
+                &accepted,
+                HandleTimestampPolicy::AUTOMATIC,
+            )?;
+            assert_eq!(
+                direct_actor_window(access, disk, &opened, FileOffset::ZERO, true)?.1,
+                accepted
+            );
+            let deferred = opened.ledger.retain_regular_stream(opened.fcb, node)?;
+            drop(opened);
+            Ok::<_, DriverError>(deferred)
+        })?;
+        actor.await_retained_release(move || drop(deferred))?;
+        actor.reclaim_ready(|request| disk.complete(request))?;
+        actor.with_access(|access| {
+            assert!(!access.volume.file_control_blocks.has_retained_owners());
+            Ok(())
+        })
+    })
+}
+
 /// One flush covers every change accepted before it, whatever their number.
 #[test]
 fn a_flush_shares_one_commit_among_earlier_changes() -> DriverResult<()> {
