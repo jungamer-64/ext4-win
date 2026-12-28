@@ -389,7 +389,7 @@ impl SetFilePublication {
 }
 
 /// Resolves the retained FILE_OBJECT only at publication, after allocation has committed.
-fn publish_allocation_reservation(request: &mut PendingIrpLease<'_>) {
+pub(crate) fn publish_allocation_reservation(request: &mut PendingIrpLease<'_>) {
     request
         .with_active(|active| {
             let file = active.current_stack()?.file_object()?;
@@ -1244,8 +1244,9 @@ pub(crate) struct PreservedHandleTimes {
 
 impl PreservedHandleTimes {
     /// Captures suppression only for ordinary I/O; basic-information assignments own their values.
+    /// Times that this pass already gave earlier cached appends count as the original ones.
     /// # Errors
-    /// Returns request/context decoding or committed metadata read failures.
+    /// Returns request/context decoding or metadata observation failures.
     pub(crate) fn capture(
         mut request: PendingIrpLease<'_>,
         is_set_information: bool,
@@ -1269,7 +1270,7 @@ impl PreservedHandleTimes {
         };
         Ok(Some(Self {
             node,
-            before: crate::metadata::load_node_metadata(mutation, node)?.times(),
+            before: crate::metadata::staged_node_metadata(mutation, node)?.times(),
             policy,
         }))
     }
@@ -1847,6 +1848,11 @@ impl PreparedNamespaceDestination {
                 else {
                     return Ok((ordinary, None));
                 };
+                if let NodeId::File(file) = node {
+                    // An inode without a name accepts no later size change.
+                    let appended = operations.stop_cached_appends(node)?;
+                    super::data::stage_appended_data(mutation, file, appended)?;
+                }
                 // Only a file has data whose later writes set the archive attribute.
                 let write_attribute = match target {
                     HardLinkNodeId::File(_) => Some(WindowsOverlay::retained_archive_attribute(
@@ -3731,15 +3737,15 @@ fn file_offset_from_large_integer(value: LARGE_INTEGER) -> DriverResult<FileOffs
     ))
 }
 
-/// Returns the current size of a regular file inode.
+/// Returns the size of a regular file inode, including what this pass already staged.
 /// # Errors
 ///
-/// Returns an error when `file_id` cannot be loaded as a regular file.
+/// Returns an error when `file_id` cannot be observed as a live inode.
 pub(super) fn regular_file_size(
-    read: &mut impl CommittedReadPass,
+    mutation: &mut DriverMutationPass<'_, '_, '_>,
     file_id: FileNodeId,
 ) -> DriverResult<FileSize> {
-    Ok(read.load_file(file_id)?.size())
+    Ok(mutation.staged_node_metadata(NodeId::File(file_id))?.size())
 }
 
 /// Returns the signed payload of a LARGE_INTEGER.

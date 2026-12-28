@@ -1,6 +1,6 @@
 //! Committed payload allocation projected into Windows VCN/LCN continuation records.
 
-use ext4_core::{ByteOffset, CommittedReadPass, EpochReadPass, FileOffset, NodeId, VolumeGeometry};
+use ext4_core::{ByteOffset, EpochReadPass, FileOffset, NodeId, VolumeGeometry};
 
 use crate::{
     irp::{IrpCompletion, PendingIrpLease},
@@ -352,9 +352,13 @@ pub(crate) fn query(
     geometry: VolumeGeometry,
     scratch: &mut AllocationQueryScratch,
 ) -> DriverResult<IrpCompletion> {
-    let node: NodeId = request.with_active(|active| {
+    let (node, eof) = request.with_active(|active| {
         match OpenedFileObject::decode(active.current_stack()?.file_object()?)? {
-            OpenedFileObject::Node(opened) => Ok(opened.node()),
+            // Cached appends can precede the epoch, whose mapping already covers them.
+            OpenedFileObject::Node(opened) => Ok((
+                opened.node(),
+                opened.file_control_block().stream_sizes()?.eof()?,
+            )),
             // MS-FSCC 2.3.32: a handle to neither a file nor a directory is an invalid parameter.
             OpenedFileObject::Volume(_) => Err(DriverError::InvalidParameter),
         }
@@ -384,10 +388,9 @@ pub(crate) fn query(
             return IrpCompletion::from_usize(4);
         }
         AllocationStart::Ranges { start, end } => {
-            let NodeId::File(file) = node else {
+            let NodeId::File(_) = node else {
                 return Err(DriverError::InvalidParameter);
             };
-            let eof = read.load_file(file)?.size().bytes();
             let observe = |offset| -> DriverResult<Option<AllocationSegment>> {
                 Ok(read
                     .node_data_allocation(node, offset)?
@@ -399,7 +402,7 @@ pub(crate) fn query(
             allocated_ranges_into(
                 scratch,
                 start,
-                end.bytes().min(eof),
+                end.bytes().min(eof.bytes()),
                 u64::from(geometry.block_size().bytes()),
                 target.capacity(),
                 observe,

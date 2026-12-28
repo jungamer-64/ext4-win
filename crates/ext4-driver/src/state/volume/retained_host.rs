@@ -1923,14 +1923,19 @@ fn cached_growth_stays_exclusive_from_publication_until_its_copy_ends() -> Drive
             let node = NodeId::File(file);
             let opened = open_recipient(access, disk, node)?;
             let (ticket, _activity) = access.admit_mutation()?;
-            let (resolved, ()) = resolve(access, disk, ticket, |pass, _actor| {
+            let (resolved, extension) = resolve(access, disk, ticket, |pass, _actor| {
                 let target = pass.file(file)?;
                 pass.extend_file_for_payload(
                     target,
                     FileOffset::from_bytes(5),
                     ext4_core::FileSize::from_bytes(8),
+                    ext4_core::FileAllocationSize::from_bytes(0),
                 )
             })?;
+            let appends = crate::kernel::stream::AppendWindow::new(
+                extension.mapped_end(),
+                access.volume_geometry().cluster_size(),
+            )?;
             let slot = access.reserve_epoch_publication()?;
             let intent = access.grant_intent(ticket);
             let reserved = access.reserve_mutation(resolved, intent)?;
@@ -1943,7 +1948,7 @@ fn cached_growth_stays_exclusive_from_publication_until_its_copy_ends() -> Drive
                     updates,
                     None,
                     None,
-                    StreamSizeIntent::CachedGrowth(node),
+                    StreamSizeIntent::CachedGrowth { node, appends },
                     None,
                     || Ok(None),
                 )?

@@ -212,6 +212,10 @@ const NATIVE_ORACLES: &[(&str, &str)] = &[
         "issued physical bytes and original-requestor direct I/O accounting",
     ),
     (
+        "fast_io_append.tests.c",
+        "native cached append claim, size publication order and refusal contract",
+    ),
+    (
         "fast_io_lock.tests.c",
         "native Fast I/O lock oplock admission and resource ownership contract",
     ),

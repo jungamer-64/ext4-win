@@ -8,7 +8,10 @@ use super::{
 use crate::kernel::{
     fatal::KernelWideInconsistency,
     status::{DriverError, DriverResult},
-    stream::{GrowthPayload, SizeProjection, StreamMetadataPublication, StreamSizes},
+    stream::{
+        AppendWindow, GrowthPayload, ObservedStreamSizes, SizeProjection,
+        StreamMetadataPublication, StreamSizes,
+    },
 };
 use crate::memory::DriverVec;
 use core::ptr::NonNull;
@@ -37,6 +40,7 @@ impl StreamPublicationLease {
         metadata: NodeStreamMetadata,
         epoch: ext4_core::EpochSequence,
         projection: SizeProjection,
+        appends: Option<AppendWindow>,
     ) -> DriverResult<StreamMetadataPublication> {
         let fcb = unsafe {
             // SAFETY: This lease keeps the FCB table entry alive until its own Drop completes.
@@ -47,6 +51,7 @@ impl StreamPublicationLease {
             metadata.snapshot(),
             epoch,
             projection,
+            appends,
         )
     }
 }
@@ -54,20 +59,48 @@ impl StreamPublicationLease {
 /// What the resolving operation does to a stream beyond its projected final sizes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum StreamSizeIntent {
-    /// The final sizes describe every native effect.
+    /// The final sizes describe every native effect. Cached appends to any stream may continue,
+    /// so a size that such appends have already passed is not a change.
     Projected,
+    /// The operation stopped cached appends to its own file before it read the end of file.
+    /// Every other size is therefore a change that it asked for.
+    Settled(NodeId),
     /// An existing-file create discards this file's previous contents.
     Reset(NodeId),
     /// A write extends this file and copies its bytes into the cache after publication.
-    CachedGrowth(NodeId),
+    CachedGrowth {
+        /// Extended regular file, whose cached appends the operation stopped as well.
+        node: NodeId,
+        /// Cached appends that the publication admits next.
+        appends: AppendWindow,
+    },
 }
 
 impl StreamSizeIntent {
-    /// The one stream that the operation singles out.
+    /// The one stream that needs a gate of its own kind.
     const fn node(self) -> Option<NodeId> {
         match self {
-            Self::Projected => None,
-            Self::Reset(node) | Self::CachedGrowth(node) => Some(node),
+            Self::Projected | Self::Settled(_) => None,
+            Self::Reset(node) | Self::CachedGrowth { node, .. } => Some(node),
+        }
+    }
+
+    /// Whether the end of file of `node` cannot have moved since the operation read it.
+    fn stopped_appends(self, node: NodeId) -> bool {
+        match self {
+            Self::Projected | Self::Reset(_) => false,
+            Self::Settled(stopped) | Self::CachedGrowth { node: stopped, .. } => stopped == node,
+        }
+    }
+
+    /// Cached appends that a size change of `node` admits.
+    fn append_window(self, node: NodeId) -> Option<AppendWindow> {
+        match self {
+            Self::CachedGrowth {
+                node: grown,
+                appends,
+            } if grown == node => Some(appends),
+            _ => None,
         }
     }
 }
@@ -87,17 +120,18 @@ impl StreamSizeChangeKind {
     /// Selects the gate shared by preparation and post-worker revalidation.
     fn select(
         node: NodeId,
-        current: StreamSizes,
+        current: ObservedStreamSizes,
         target: StreamSizes,
         intent: StreamSizeIntent,
     ) -> Option<Self> {
+        let header = current.header();
         if intent == StreamSizeIntent::Reset(node) {
             Some(Self::Reset)
-        } else if current.same_cache_dimensions(target) {
-            None
-        } else if intent == StreamSizeIntent::CachedGrowth(node)
-            && target.file_size() > current.file_size()
+        } else if header.same_cache_dimensions(target)
+            || (!intent.stopped_appends(node) && current.trails_header(target))
         {
+            None
+        } else if intent.append_window(node).is_some() && target.file_size() > header.file_size() {
             Some(Self::Extend)
         } else {
             Some(Self::Resize)
@@ -140,7 +174,7 @@ enum SizeGatePreparation {
 /// under that exclusion, and Memory Manager end-of-file requests only extend a section.
 fn select_size_gate(
     node: NodeId,
-    current: StreamSizes,
+    current: ObservedStreamSizes,
     target: StreamSizes,
     intent: StreamSizeIntent,
     requester: Option<NodeId>,
@@ -151,7 +185,7 @@ fn select_size_gate(
     if requester != Some(node) {
         return Ok(Some((kind, SizeGatePreparation::Driver)));
     }
-    if kind != StreamSizeChangeKind::Resize || target.file_size() < current.file_size() {
+    if kind != StreamSizeChangeKind::Resize || target.file_size() < current.header().file_size() {
         return Err(DriverError::InternalInvariantViolation);
     }
     Ok(Some((kind, SizeGatePreparation::Requester)))
@@ -335,6 +369,8 @@ pub(crate) struct PreparedStreamPublication {
     _deletion: Option<PreparedStreamDeletion>,
     /// Exact pre-effect owner recipient, kept until publication.
     retained: Option<ReservedRetainedRecipient>,
+    /// Selects the append window that the publication opens.
+    intent: StreamSizeIntent,
 }
 
 impl PreparedStreamPublication {
@@ -638,7 +674,7 @@ impl FileControlBlockLedger {
                     // SAFETY: The owning table retains this FCB while the resource is held.
                     fcb.as_ref()
                 };
-                let current = match fcb_ref.stream_sizes() {
+                let current = match fcb_ref.observed_stream_sizes() {
                     Ok(current) => current,
                     Err(error) => {
                         result = Err(error);
@@ -776,6 +812,7 @@ impl FileControlBlockLedger {
                 size_changes: sizes,
                 _deletion: deletion,
                 retained,
+                intent,
             },
         ))
     }
@@ -820,7 +857,7 @@ impl FileControlBlockLedger {
                 // SAFETY: The owning table retains this FCB while the ledger resource is held.
                 fcb.as_ref()
             }
-            .stream_sizes()?;
+            .observed_stream_sizes()?;
             let Some(kind) =
                 StreamSizeChangeKind::select(update.node(), current, update.sizes(), intent)
             else {
@@ -893,8 +930,8 @@ impl FileControlBlockLedger {
     /// Retires freed allocations before any fallible native projection, preserving their exact
     /// pointer lifetimes. Live streams are retained through short leases while the ledger
     /// resource is released for each native Cc/MM call. Each size change is projected by the
-    /// thread its retained gate selects; a regular file without a gate must keep its native cache
-    /// dimensions, and the stream rejects it before its header commits otherwise. Directories
+    /// thread its retained gate selects; a regular file without a gate keeps its native cache
+    /// dimensions, and the stream rejects any other size before its header commits. Directories
     /// and symbolic links have no cache to project, so their new sizes need no gate.
     /// # Errors
     ///
@@ -941,7 +978,8 @@ impl FileControlBlockLedger {
                     .unwrap_or(SizeProjection::Unchanged),
                 NodeId::Directory(_) | NodeId::Symlink(_) => SizeProjection::Uncached,
             };
-            match lease.publish(*update, epoch, projection) {
+            let appends = prepared.intent.append_window(update.node());
+            match lease.publish(*update, epoch, projection, appends) {
                 Ok(StreamMetadataPublication::Complete) => {
                     published_streams = published_streams.checked_add(1).unwrap_or_else(|| {
                         KernelWideInconsistency::file_control_block_ownership_corruption()
@@ -1041,6 +1079,11 @@ mod size_gate_tests {
             )
         };
         let (small, large) = (sizes(4_096)?, sizes(65_536)?);
+        // Every stream here holds exactly its committed bytes.
+        let select_size_gate = |node, current: StreamSizes, target, intent, requester| {
+            let current = ObservedStreamSizes::new(current, current.file_size());
+            select_size_gate(node, current, target, intent, requester)
+        };
         // Selection depends only on stream identity; the plan restricts gates to regular files.
         let node = NodeId::Directory(DirectoryNodeId::ROOT);
         let projected = StreamSizeIntent::Projected;
@@ -1084,7 +1127,10 @@ mod size_gate_tests {
             )))
         );
         // Only the growing direction keeps cached pages valid.
-        let growth = StreamSizeIntent::CachedGrowth(node);
+        let growth = StreamSizeIntent::CachedGrowth {
+            node,
+            appends: AppendWindow::new(ext4_core::FileSize::from_bytes(65_536), cluster)?,
+        };
         for (current, target, kind) in [
             (small, large, Some(StreamSizeChangeKind::Extend)),
             (large, small, Some(StreamSizeChangeKind::Resize)),
@@ -1093,6 +1139,47 @@ mod size_gate_tests {
             assert_eq!(
                 select_size_gate(node, current, target, growth, None),
                 Ok(kind.map(|kind| (kind, SizeGatePreparation::Driver)))
+            );
+        }
+        Ok(())
+    }
+
+    /// Only an operation that stopped cached appends may treat a trailing size as a truncation.
+    #[test]
+    fn a_size_behind_cached_appends_needs_a_gate_only_from_the_owner_that_stopped_them()
+    -> DriverResult<()> {
+        let cluster = ext4_core::ClusterSize::new(4_096)?;
+        let sizes = |bytes| {
+            StreamSizes::try_from_ext4(
+                ext4_core::FileSize::from_bytes(bytes),
+                ext4_core::FileAllocationSize::from_bytes(65_536),
+                cluster,
+            )
+        };
+        let node = NodeId::Directory(DirectoryNodeId::ROOT);
+        let settled = StreamSizeIntent::Settled(node);
+        let growth = StreamSizeIntent::CachedGrowth {
+            node,
+            appends: AppendWindow::new(ext4_core::FileSize::from_bytes(65_536), cluster)?,
+        };
+        let current = ObservedStreamSizes::new(sizes(20_000)?, 10_000);
+        let resize = Some(StreamSizeChangeKind::Resize);
+        for (target, intent, kind) in [
+            (10_000, StreamSizeIntent::Projected, None),
+            (15_000, StreamSizeIntent::Projected, None),
+            (20_000, StreamSizeIntent::Projected, None),
+            (9_999, StreamSizeIntent::Projected, resize),
+            (30_000, StreamSizeIntent::Projected, resize),
+            (15_000, settled, resize),
+            (20_000, settled, None),
+            (30_000, settled, resize),
+            (15_000, growth, resize),
+            (30_000, growth, Some(StreamSizeChangeKind::Extend)),
+        ] {
+            assert_eq!(
+                StreamSizeChangeKind::select(node, current, sizes(target)?, intent),
+                kind,
+                "{target} {intent:?}"
             );
         }
         Ok(())

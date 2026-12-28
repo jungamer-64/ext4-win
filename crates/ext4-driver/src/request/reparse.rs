@@ -366,7 +366,8 @@ fn set_node_reparse_point(
 ) -> DriverResult<()> {
     match node {
         NodeId::File(file) => {
-            if crate::metadata::load_node_metadata(transaction, NodeId::File(file))?
+            if transaction
+                .staged_node_metadata(NodeId::File(file))?
                 .size()
                 .bytes()
                 != 0

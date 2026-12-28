@@ -11,13 +11,16 @@ impl MutationRequestOperation {
     /// can precede the payload.
     pub(super) fn begin_growth_copy(
         mut self: Box<Self>,
-        owned: OwnedIrp,
+        mut owned: OwnedIrp,
         growth: PreparedWriteGrowth,
         streams: &mut crate::state::PreparedStreamPublication,
         checkpoint: Option<ext4_core::EpochSequence>,
         publication_failure: Option<DriverError>,
     ) -> OperationTransition {
         while self.metadata_oplocks.pop().is_some() {}
+        if growth.reserved {
+            crate::request::file_info::publish_allocation_reservation(&mut owned.request());
+        }
         let exclusion = match publication_failure.map_or_else(
             || streams.take_growth(growth.node),
             // Without a coherent size projection the cache cannot take the payload either.
@@ -32,6 +35,8 @@ impl MutationRequestOperation {
             start,
             offset,
             length,
+            appends: _,
+            reserved: _,
             publication,
         } = growth;
         self.state = MutationOperationState::CopyingGrowth {

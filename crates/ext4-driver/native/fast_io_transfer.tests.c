@@ -66,7 +66,8 @@ static unsigned write_checks;
 static BOOLEAN copy_handled, copy_raises;
 static int copy_status;
 static ULONG_PTR copy_length;
-static unsigned copies, dated_writes;
+static unsigned copies, dated_writes, append_offers;
+static BOOLEAN append_handled;
 static unsigned char buffer[32];
 
 __declspec(dllimport) void __stdcall RaiseException(ULONG, ULONG, ULONG, const ULONG_PTR *);
@@ -162,6 +163,17 @@ static BOOLEAN ext4win_fast_io_check_if_possible(
     return stream.eligible && stream.eof >= 96 && stream.unlocked && stream.oplock_possible;
 }
 
+/* A write that is no in-file transfer goes to the append boundary, which has its own oracle. */
+static BOOLEAN ext4win_fast_io_append(PFILE_OBJECT observed_file, PLARGE_INTEGER observed_offset,
+    ULONG length, ULONG key, PVOID input, PIO_STATUS_BLOCK result)
+{
+    assert(observed_file == &file && observed_offset == &offset && length == 32);
+    assert(key == 0x1234 && input == buffer && result == &status);
+    assert(!expected_read && stream.MainResource.held == 0 && acquisitions == 0);
+    append_offers++;
+    return append_handled;
+}
+
 #include "fast_io_transfer.h"
 
 static void reset(void)
@@ -183,7 +195,8 @@ static void reset(void)
     copy_raises = FALSE;
     copy_status = STATUS_SUCCESS;
     copy_length = 32;
-    copies = dated_writes = 0;
+    copies = dated_writes = append_offers = 0;
+    append_handled = FALSE;
     stream.SectionState = &copies;
 }
 
@@ -259,6 +272,7 @@ int main(void)
             ? ext4win_fast_io_read(&file, &offset, 32, TRUE, 0x1234, buffer, &status, &device)
             : ext4win_fast_io_write(&file, &offset, 32, TRUE, 0x1234, buffer, &status, &device)));
         assert(prechecks == 1 && checks == 0 && acquisitions == 0 && copies == 0);
+        assert(append_offers == (expected_read ? 0U : 1U));
         reset();
         change = UNCHANGED;
         assert(!ext4win_stream_acquire_fast_io_main(&file, &stream, &offset,
@@ -272,5 +286,14 @@ int main(void)
         32, TRUE, 0x1234, FALSE, &status, &device));
     assert(write_checks == 1 && acquisitions == 0 && releases == 0 && checks == 0);
     verify_copy_completion();
+    /* The append boundary completes what it accepts; a caller that cannot wait gets no offer. */
+    reset();
+    expected_read = FALSE;
+    stream.eligible = FALSE;
+    append_handled = TRUE;
+    assert(ext4win_fast_io_write(&file, &offset, 32, TRUE, 0x1234, buffer, &status, &device));
+    assert(append_offers == 1);
+    assert(!ext4win_fast_io_write(&file, &offset, 32, FALSE, 0x1234, buffer, &status, &device));
+    assert(append_offers == 1 && acquisitions == 0 && copies == 0);
     return 0;
 }

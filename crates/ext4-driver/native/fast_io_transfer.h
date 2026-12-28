@@ -120,11 +120,12 @@ ext4win_fast_io_write(
     PEXT4WIN_STREAM_CONTEXT stream;
     BOOLEAN handled;
 
-    if ((buffer == NULL) || (io_status == NULL) || (file_offset == NULL) ||
-        !wait ||
-        !ext4win_stream_fast_io_transfer_candidate(file_object, file_offset, length,
-            lock_key, FALSE, io_status, device_object, &stream)) {
+    if ((buffer == NULL) || (io_status == NULL) || (file_offset == NULL) || !wait) {
         return FALSE;
+    }
+    if (!ext4win_stream_fast_io_transfer_candidate(file_object, file_offset, length,
+            lock_key, FALSE, io_status, device_object, &stream)) {
+        return ext4win_fast_io_append(file_object, file_offset, length, lock_key, buffer, io_status);
     }
     ext4win_trace_selected(stream, EXT4WIN_TRACE_EVENT_FAST_IO_WRITE);
     handled = FALSE;

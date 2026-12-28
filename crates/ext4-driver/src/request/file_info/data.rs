@@ -3,6 +3,7 @@
 use super::*;
 use crate::{
     irp::{DataCachePolicy, PassiveWork},
+    kernel::stream::AppendWindow,
     state::{
         DataTransferMode, FileObjectCacheLease, KernelDevice, NoIntermediateTransfer,
         RegularFileBacking,
@@ -633,8 +634,143 @@ pub(crate) struct PreparedWriteGrowth {
     pub(crate) offset: i64,
     /// Complete payload length.
     pub(crate) length: usize,
+    /// Cached appends that the published extension admits without another mutation.
+    pub(crate) appends: AppendWindow,
+    /// Whether the extension reserved storage behind the new end of file.
+    pub(crate) reserved: bool,
     /// Cursor and byte count, published only after the cache accepted every byte.
     pub(crate) publication: PreparedWritePublication,
+}
+
+/// Bytes that Fast I/O appended to a cached file and that no epoch holds yet.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct AppendedData {
+    /// End of file that every request already observes.
+    pub(crate) end: FileSize,
+    /// Time of the last cached write, unless mapped writers hide it.
+    pub(crate) modified: Option<i64>,
+}
+
+/// What a mutation did about cached appends to the file of its request.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct SettledAppends {
+    /// File whose end can no longer move before the mutation publishes.
+    pub(crate) stopped: Option<NodeId>,
+    /// Whether the pass now stages an end of file that needs a commit.
+    pub(crate) staged: bool,
+}
+
+/// Brings the inode of the requested file to the end of file that cached appends reached, so
+/// that the rest of the pass starts from the size that its issuer observes.
+///
+/// A request through a handle stops further appends first: it must publish the size that it
+/// read here. Writeback lets them continue, because it only ever commits a part of them.
+/// # Errors
+/// Returns request decoding, header observation or extension failures.
+pub(crate) fn settle_appended_data(
+    mut request: PendingIrpLease<'_>,
+    mutation: &mut DriverMutationPass<'_, '_, '_>,
+    writeback: Option<&RegularFileDataAuthority>,
+) -> DriverResult<SettledAppends> {
+    let (file, appended, stopped) = match request.with_active(|active| {
+        let file_object = active.current_stack()?.file_object()?;
+        if let Some(RegularFileDataAuthority::Paging(paging)) = writeback {
+            let appended = paging.stream(file_object)?.appended_data()?;
+            return Ok::<_, DriverError>(Some((paging.file(file_object)?, appended, None)));
+        }
+        let OpenedFileObject::Node(opened) = OpenedFileObject::decode(file_object)? else {
+            return Ok(None);
+        };
+        let node = opened.node();
+        let NodeId::File(file) = node else {
+            return Ok(None);
+        };
+        let appended = opened.file_control_block().stop_cached_appends()?;
+        Ok(Some((file, appended, Some(node))))
+    })? {
+        Some(target) => target,
+        None => return Ok(SettledAppends::default()),
+    };
+    Ok(SettledAppends {
+        stopped,
+        staged: stage_appended_data(mutation, file, appended)?,
+    })
+}
+
+/// Stages the end of file and write time of appended data. The bytes themselves follow with
+/// writeback; until then the range reads as zeroes from its mapped, unwritten storage.
+/// Returns whether anything was staged.
+/// # Errors
+/// Returns inode observation, extension or timestamp failures.
+pub(crate) fn stage_appended_data(
+    mutation: &mut DriverMutationPass<'_, '_, '_>,
+    file: FileNodeId,
+    appended: Option<AppendedData>,
+) -> DriverResult<bool> {
+    let Some(appended) = appended else {
+        return Ok(false);
+    };
+    if appended.end <= regular_file_size(mutation, file)? {
+        return Ok(false);
+    }
+    let selected = mutation.file(file)?;
+    mutation.extend_file(selected, appended.end)?;
+    if let Some(ticks) = appended.modified {
+        stage_write_time(mutation, NodeId::File(file), ticks)?;
+    }
+    Ok(true)
+}
+
+/// Dates the data of a file without changing its other timestamps.
+/// # Errors
+/// Returns inode observation, timestamp conversion or staging failures.
+fn stage_write_time(
+    mutation: &mut DriverMutationPass<'_, '_, '_>,
+    node: NodeId,
+    ticks: i64,
+) -> DriverResult<()> {
+    let times = mutation.staged_node_metadata(node)?.times();
+    let target = mutation.node(node)?;
+    mutation.set_times(
+        target,
+        ext4_core::Ext4Times::new(
+            times.accessed(),
+            crate::kernel::time::ext4_timestamp(ticks)?,
+            times.changed(),
+            times.created(),
+        ),
+    )?;
+    Ok(())
+}
+
+/// Storage to reserve behind a file that a cached write extends from `eof` on.
+///
+/// Later appends then need no mutation of their own. Only a file that already grew past the
+/// size of most files gets a reservation, since releasing one costs a mutation at the last
+/// close. The share of free space keeps many open files from exhausting the volume.
+fn append_reservation(
+    start: FileOffset,
+    eof: FileSize,
+    geometry: ext4_core::VolumeGeometry,
+) -> ext4_core::FileAllocationSize {
+    /// Smallest file that receives a reservation.
+    const MINIMUM_EOF: u64 = 64 << 10;
+    /// Largest reservation of one file.
+    const LIMIT: u64 = 1 << 20;
+    /// Reciprocal of the free space that one file can reserve.
+    const FREE_SPACE_SHARE: u64 = 1024;
+    if start.bytes() != eof.bytes() || eof.bytes() < MINIMUM_EOF {
+        return ext4_core::FileAllocationSize::from_bytes(0);
+    }
+    let available = geometry
+        .available_cluster_count()
+        .as_u64()
+        .saturating_mul(u64::from(geometry.cluster_size().bytes()));
+    ext4_core::FileAllocationSize::from_bytes(
+        eof.bytes()
+            .min(LIMIT)
+            .min(available.checked_div(FREE_SPACE_SHARE).unwrap_or(0)),
+    )
 }
 
 /// Result of one restartable write resolve pass.
@@ -1204,25 +1340,26 @@ fn select_write_start(
 /// Returns an error when the latest committed end of file is outside the signed Windows offset
 /// domain.
 fn resolve_write_start(
-    read: &mut impl CommittedReadPass,
+    mutation: &mut DriverMutationPass<'_, '_, '_>,
     file_id: FileNodeId,
     anchor: WriteRangeAnchor,
 ) -> DriverResult<FileOffset> {
     match anchor {
         WriteRangeAnchor::Fixed(offset) => Ok(offset),
-        WriteRangeAnchor::LatestEndOfFile => regular_file_end(read, file_id),
+        WriteRangeAnchor::LatestEndOfFile => regular_file_end(mutation, file_id),
     }
 }
 
-/// Returns the latest committed EOF as a signed-Windows-compatible file offset.
+/// Returns the latest EOF, including one that this pass staged, as a signed-Windows-compatible
+/// file offset.
 /// # Errors
 ///
 /// Returns an error when the file cannot be loaded or EOF exceeds `i64::MAX`.
 fn regular_file_end(
-    read: &mut impl CommittedReadPass,
+    mutation: &mut DriverMutationPass<'_, '_, '_>,
     file_id: FileNodeId,
 ) -> DriverResult<FileOffset> {
-    let end = FileOffset::from_bytes(regular_file_size(read, file_id)?.bytes());
+    let end = FileOffset::from_bytes(regular_file_size(mutation, file_id)?.bytes());
     let _signed_end = i64::try_from(end.bytes()).map_err(|_| DriverError::InvalidParameter)?;
     Ok(end)
 }
@@ -1244,7 +1381,7 @@ fn read_regular_file_direct(
     let stack = request.prepared_read()?.stack();
     let cache_policy = request.prepared_read()?.cache_policy();
     let output_address = request.prepared_read()?.output_address();
-    let Some((backing, range)) = request.with_active(|active| {
+    let Some((backing, range, visible_end)) = request.with_active(|active| {
         let kind = active.data_io_kind();
         let file_object = active.current_stack()?.file_object()?;
         match authority {
@@ -1280,13 +1417,15 @@ fn read_regular_file_direct(
                 )? {
                     return Err(DriverError::FileLockConflict);
                 }
-                Ok(Some((backing, range)))
+                Ok(Some((backing, range, None)))
             }
             RegularFileDataAuthority::Paging(paging) => {
                 if kind != DataIoKind::Paging {
                     return Err(DriverError::InternalInvariantViolation);
                 }
-                let backing = access.regular_file_backing(paging.stream(file_object)?)?;
+                let stream = paging.stream(file_object)?;
+                let backing = access.regular_file_backing(stream)?;
+                let appended = stream.observed_stream_sizes()?.uncommitted_end()?;
                 let SelectedReadStart::Absolute(start) =
                     select_read_start(kind, stack.starting_point())?
                 else {
@@ -1297,7 +1436,7 @@ fn read_regular_file_direct(
                     return Ok(None);
                 }
                 let _output = output_address.ok_or(DriverError::InternalInvariantViolation)?;
-                Ok(Some((backing, range)))
+                Ok(Some((backing, range, appended)))
             }
         }
     })?
@@ -1329,7 +1468,12 @@ fn read_regular_file_direct(
                     })
         })?;
     }
-    let bytes_read = resumed?;
+    let bytes_read = match visible_end {
+        Some(end) => {
+            zero_appended_range(&mut request, range.start(), range.length(), resumed?, end)?
+        }
+        None => resumed?,
+    };
     if let RegularFileDataAuthority::Handle = authority {
         require_handle_read_progress(bytes_read)?;
         request.with_active(|active| {
@@ -1342,6 +1486,31 @@ fn read_regular_file_direct(
         })?;
     }
     IrpCompletion::from_usize(bytes_read)
+}
+
+/// Completes a paging read across the bytes that cached appends added since the epoch. No
+/// writeback has stored them, so a page that the cache does not hold can only contain zeroes.
+/// Returns the byte count up to the end of file that every request observes.
+/// # Errors
+/// Returns a failed copy into the captured output.
+fn zero_appended_range(
+    request: &mut PendingIrpLease<'_>,
+    start: FileOffset,
+    length: usize,
+    mut filled: usize,
+    end: FileSize,
+) -> DriverResult<usize> {
+    /// Source of each bounded copy.
+    static ZEROES: [u8; 4_096] = [0; 4_096];
+    let visible = paging_write_length(start, length, end.bytes());
+    while let Some(remaining) = visible.checked_sub(filled).filter(|bytes| *bytes != 0) {
+        let zeroes = ZEROES.get(..remaining).unwrap_or(&ZEROES);
+        request.copy_read_output(filled, zeroes)?;
+        filled = filled
+            .checked_add(zeroes.len())
+            .ok_or(DriverError::InvalidBufferSize)?;
+    }
+    Ok(filled)
 }
 
 /// Writes a regular file from bounded snapshots of the pending write IRP's input mapping, or
@@ -1468,13 +1637,21 @@ pub(crate) fn write(
         return Ok(WriteResolution::Complete(IrpCompletion::EMPTY));
     }
 
+    let mut extension = None;
     let bytes_written = if route == WriteRoute::CachedGrowth {
         let end = range.start().checked_add_len(range.length())?.bytes();
-        if end <= regular_file_size(mutation, file_id)?.bytes() {
+        let eof = regular_file_size(mutation, file_id)?;
+        if end <= eof.bytes() {
             return Err(DriverError::PlanRevalidationRequired);
         }
+        let reserve = append_reservation(range.start(), eof, access.volume_geometry());
         let file = mutation.file(file_id)?;
-        mutation.extend_file_for_payload(file, range.start(), FileSize::from_bytes(end))?;
+        extension = Some(mutation.extend_file_for_payload(
+            file,
+            range.start(),
+            FileSize::from_bytes(end),
+            reserve,
+        )?);
         range.length()
     } else {
         let total =
@@ -1499,17 +1676,7 @@ pub(crate) fn write(
             paging.cached_write_time(active.current_stack()?.file_object()?)
         })?;
         if let Some(ticks) = accepted {
-            let times = metadata.times();
-            let node = mutation.node(node)?;
-            mutation.set_times(
-                node,
-                ext4_core::Ext4Times::new(
-                    times.accessed(),
-                    crate::kernel::time::ext4_timestamp(ticks)?,
-                    times.changed(),
-                    times.created(),
-                ),
-            )?;
+            stage_write_time(mutation, node, ticks)?;
         }
     }
     if let Some(overlay) = super::set::archive_overlay(metadata.windows_attributes().bits())? {
@@ -1532,9 +1699,9 @@ pub(crate) fn write(
         completion: IrpCompletion::from_usize(bytes_written)?,
         position,
     };
-    if route != WriteRoute::CachedGrowth {
+    let Some(extension) = extension else {
         return Ok(WriteResolution::Mutation(publication));
-    }
+    };
     Ok(WriteResolution::Growth(PreparedWriteGrowth {
         file_object: request.with_active(|active| {
             access.acquire_file_object_cache_lease(active.current_stack()?.file_object()?)
@@ -1543,6 +1710,11 @@ pub(crate) fn write(
         start: range.start(),
         offset: i64::try_from(range.start().bytes()).map_err(|_| DriverError::InvalidParameter)?,
         length: range.length(),
+        appends: AppendWindow::new(
+            extension.mapped_end(),
+            access.volume_geometry().cluster_size(),
+        )?,
+        reserved: extension.reserved(),
         publication,
     }))
 }

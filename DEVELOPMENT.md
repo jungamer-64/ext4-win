@@ -393,9 +393,12 @@ exits with status 1 when a request fails or is not implemented.
 ## Ext4 durability and interoperability
 
 A change succeeds once it has joined the running journal transaction and later
-requests observe it. That success does not promise durability: a crash can lose
-recent successful changes. Recovery restores the metadata of whole transactions
-only. Data overwritten in place is not atomic across a crash.
+requests observe it. A buffered write can succeed earlier, once the cache holds its
+bytes: a size within storage that is already allocated then joins the journal
+with writeback, the next change of that file or its last close. Success does not
+promise durability: a crash can lose recent successful changes. Recovery restores
+the metadata of whole transactions only. Data overwritten in place is not atomic
+across a crash.
 
 A crash never exposes the previous contents of allocated storage. Storage that
 becomes readable is either written before the metadata that makes it reachable is
@@ -405,10 +408,10 @@ while the range that was not written back reads as zeroes.
 
 The [journal schedule](crates/ext4-driver/src/state/volume_runtime/journal.rs)
 bounds how long a change stays uncommitted when no caller waits for it. Success
-does promise durability for `FlushFileBuffers`, which covers every change that
-succeeded before it, for write-through handles, and for volume lock, dismount and
-shutdown. Clusters freed by a change are reused only after a checkpoint, so
-replay cannot overwrite their new contents.
+does promise durability for `FlushFileBuffers`, which covers its file and every
+change that had joined the journal before it, for write-through handles, and for
+volume lock, dismount and shutdown. Clusters freed by a change are reused only
+after a checkpoint, so replay cannot overwrite their new contents.
 
 If a commit fails after its changes were reported as successful, the volume
 rejects waiting flushes and later changes until a new mount recovers the last

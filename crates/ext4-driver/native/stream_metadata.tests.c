@@ -43,6 +43,8 @@ typedef struct {
     ERESOURCE MainResource;
     SECTION_OBJECT_POINTERS SectionObjects;
     LONGLONG AllocationCharge;
+    LONGLONG CommittedFileSize, AppendLimit;
+    ULONG AppendUnit;
     EXT4WIN_PUBLISHED_STREAM_METADATA PublishedMetadata;
     BOOLEAN MetadataValid;
     volatile LONG CacheProjectionPending;
@@ -140,8 +142,11 @@ static void observe(BOOLEAN published, ULONGLONG epoch, LONGLONG allocation, LON
     BOOLEAN observed_published = 99;
     ULONGLONG observed_epoch = 99;
     LONGLONG observed_allocation = -1, observed_eof = -1, observed_vdl = -1, observed_charge = -1;
+    LONGLONG observed_committed = -1;
     assert(ext4win_stream_observe_publication(&stream.Header, &observed_published, &observed_epoch,
-        &observed_allocation, &observed_eof, &observed_vdl, &observed_charge) == STATUS_SUCCESS);
+        &observed_allocation, &observed_eof, &observed_vdl, &observed_charge,
+        &observed_committed) == STATUS_SUCCESS);
+    assert(observed_committed == stream.CommittedFileSize);
     assert(observed_published == published && (!published || observed_epoch == epoch));
     assert(observed_allocation == allocation && observed_eof == eof && observed_vdl == eof);
     assert(observed_charge == charge && stream.HeaderMutex.held == 0);
@@ -154,7 +159,9 @@ static NTSTATUS commit(BOOLEAN observed_published, ULONGLONG observed_epoch, LON
     const unsigned owner = stream.MainResource.writer;
     const unsigned readers = stream.MainResource.readers;
     const NTSTATUS status = ext4win_stream_commit_publication(&stream.Header, observed_published,
-        observed_epoch, projection, allocation, eof, eof, charge, &metadata);
+        observed_epoch, projection, allocation, eof, eof, charge, eof + 100, 512, &metadata);
+    /* Every commit states the end of file of its epoch, whether or not the header moves. */
+    assert(status != STATUS_SUCCESS || stream.CommittedFileSize == eof);
     /* Publication never acquires MainResource: its owners may be awaiting the reactor. */
     assert(stream.HeaderMutex.held == 0 && stream.MainResource.writer == owner);
     assert(stream.MainResource.readers == readers && cache_file.references == 0);
@@ -186,6 +193,9 @@ int main(void)
     observe(TRUE, 2, 8192, 8192, 12288);
     assert(!stream.CacheProjectionPending && reference_calls == 0 && cache_calls == 0);
 
+    /* The commits above selected no size change, so they opened no append window. */
+    assert(stream.AppendLimit == 0 && stream.AppendUnit == 0);
+
     /* A publication that did not observe the current identity commits nothing. */
     assert(commit(FALSE, 0, SETTLED, 3, 8192, 8192, 1) == STATUS_INVALID_PARAMETER);
     assert(commit(TRUE, 1, PROJECTED, 3, 16384, 12288, 1) == STATUS_INVALID_PARAMETER);
@@ -198,6 +208,7 @@ int main(void)
     cache_result = STATUS_SUCCESS;
     assert(commit(TRUE, 2, PROJECTED, 3, 16384, 12288, 8192) == STATUS_SUCCESS);
     observe(TRUE, 3, 16384, 12288, 8192);
+    assert(stream.AppendLimit == 12388 && stream.AppendUnit == 512);
     assert(stream.CacheProjectionPending && cache_calls == 0);
     assert(ext4win_stream_cc_project_sizes(&stream.Header) == STATUS_SUCCESS);
     assert(!stream.CacheProjectionPending && cache_calls == 1 && cache_file.references == 0);
@@ -260,6 +271,16 @@ int main(void)
     assert(ext4win_stream_cc_project_sizes(&stream.Header) == STATUS_SUCCESS);
     assert(cache_calls == 7 && reference_calls == 9);
     observe(TRUE, 9, 32768, 24576, 8192);
+
+    /* Writeback commits a part of the appended bytes and leaves the header and window alone.
+     * Closing the window touches nothing else. */
+    assert(commit(TRUE, 9, SETTLED, 10, 8192, 20000, 8192) == STATUS_SUCCESS);
+    observe(TRUE, 10, 32768, 24576, 8192);
+    assert(stream.AppendLimit == 24676 && stream.CommittedFileSize == 20000);
+    assert(ext4win_stream_close_appends(&stream.Header) == STATUS_SUCCESS);
+    assert(stream.AppendLimit == 0 && stream.CommittedFileSize == 20000);
+    observe(TRUE, 10, 32768, 24576, 8192);
+    assert(ext4win_stream_close_appends(NULL) == STATUS_INVALID_PARAMETER);
 
     assert(ext4win_stream_cc_project_sizes(NULL) == STATUS_INVALID_PARAMETER);
     assert(ext4win_stream_observe_projection(NULL, &release_asked) == STATUS_INVALID_PARAMETER);

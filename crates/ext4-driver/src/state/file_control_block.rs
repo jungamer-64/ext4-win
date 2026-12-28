@@ -67,7 +67,7 @@ impl FileControlBlock {
         owner.set_allocation_reservation(NonNull::from(self), reserved);
     }
 
-    /// Observes whether final active cleanup must reconcile a Windows allocation reservation.
+    /// Observes whether final active cleanup must release storage reserved beyond EOF.
     #[expect(
         unsafe_code,
         reason = "the cleanup FILE_OBJECT retains the FCB and its ledger"
@@ -79,6 +79,24 @@ impl FileControlBlock {
         };
         owner.allocation_release_needed(NonNull::from(self))
     }
+
+    /// Observes whether final active cleanup must commit the end of file that cached appends
+    /// reached. Until the next writeback, nothing else would bring it to the inode.
+    #[expect(
+        unsafe_code,
+        reason = "the cleanup FILE_OBJECT retains the FCB and its ledger"
+    )]
+    pub(crate) fn append_commit_needed(&self) -> bool {
+        let owner = unsafe {
+            // SAFETY: Cleanup retains this FCB until the original IRP completes.
+            self.owner.as_ref()
+        };
+        owner.stream_open_count(NonNull::from(self)) == 0
+            && self
+                .observed_stream_sizes()
+                .is_ok_and(|sizes| !matches!(sizes.uncommitted_end(), Ok(None)))
+    }
+
     /// Counts a qualified active share only after its exact native CCB contexts were published.
     #[expect(
         unsafe_code,
@@ -194,6 +212,43 @@ impl FileControlBlock {
     /// Returns an invariant error if the native header cannot provide a coherent snapshot.
     pub(crate) fn stream_sizes(&self) -> DriverResult<StreamSizes> {
         self.stream_context.sizes()
+    }
+
+    /// Observes bytes that cached appends added since the published epoch.
+    /// # Errors
+    ///
+    /// Returns an invariant error if this is not a live node stream.
+    pub(crate) fn appended_data(
+        &self,
+    ) -> DriverResult<Option<crate::request::file_info::AppendedData>> {
+        Ok(self.observed_stream_sizes()?.uncommitted_end()?.map(|end| {
+            crate::request::file_info::AppendedData {
+                end,
+                modified: self.stream_context.cached_write_time(),
+            }
+        }))
+    }
+
+    /// Ends cached appends, so that a mutation can publish the end of file that it reads now,
+    /// and observes the bytes that they added since the published epoch.
+    /// # Errors
+    ///
+    /// Returns an invariant error if this is not a live node stream.
+    pub(crate) fn stop_cached_appends(
+        &self,
+    ) -> DriverResult<Option<crate::request::file_info::AppendedData>> {
+        self.stream_context.close_append_window()?;
+        self.appended_data()
+    }
+
+    /// Reads the header sizes beside the end of file of the published epoch.
+    /// # Errors
+    ///
+    /// Returns an invariant error if this is not a live node stream.
+    pub(crate) fn observed_stream_sizes(
+        &self,
+    ) -> DriverResult<crate::kernel::stream::ObservedStreamSizes> {
+        self.stream_context.observed_sizes()
     }
 
     /// Reports the FCB's immutable paging-file allocation policy.

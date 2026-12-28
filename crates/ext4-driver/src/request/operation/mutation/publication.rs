@@ -36,6 +36,8 @@ pub(super) struct PendingDriverPublication {
     pub(super) effect: PendingDriverEffect,
     /// Actual metadata changes prepared from the same restart-local epoch.
     pub(super) changes: crate::memory::DriverVec<crate::state::DirectoryChange>,
+    /// File whose cached appends the resolving pass stopped before it read the end of file.
+    pub(super) stopped_appends: Option<ext4_core::NodeId>,
 }
 
 /// Both the success barrier and quota events are specific to the accepted postimages.
@@ -177,6 +179,7 @@ impl PendingDriverPublication {
         Self {
             effect,
             changes: crate::memory::DriverVec::new(),
+            stopped_appends: None,
         }
     }
 

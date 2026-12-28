@@ -2277,6 +2277,20 @@ impl FileControlBlockLedger {
         table.open_state(fcb).locations.ensure_openable(location)
     }
 
+    /// Ends cached appends to a node's live stream and observes the bytes that they added since
+    /// the published epoch. A node without a resident stream has none.
+    /// # Errors
+    /// Returns a failed native size observation.
+    pub(super) fn stop_cached_appends(
+        &self,
+        node: NodeId,
+    ) -> DriverResult<Option<crate::request::file_info::AppendedData>> {
+        let tables = self.lock.acquire();
+        let table = &tables.table;
+        find_file_control_block_in_table(table, node)
+            .map_or(Ok(None), |fcb| table.resident(fcb).stop_cached_appends())
+    }
+
     /// Reads the sizes of a node's live stream, if one is resident.
     /// # Errors
     /// Returns delete-pending for an unlinked stream or a failed native size observation.

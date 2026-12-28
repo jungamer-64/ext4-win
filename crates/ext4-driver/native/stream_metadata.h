@@ -86,7 +86,8 @@ ext4win_stream_observe_publication(
     _Out_ LONGLONG *allocation_size_out,
     _Out_ LONGLONG *file_size_out,
     _Out_ LONGLONG *valid_data_length_out,
-    _Out_ LONGLONG *allocation_charge_out)
+    _Out_ LONGLONG *allocation_charge_out,
+    _Out_ LONGLONG *committed_file_size_out)
 {
     PEXT4WIN_STREAM_CONTEXT stream = ext4win_stream_from_header(stream_header);
 
@@ -100,14 +101,35 @@ ext4win_stream_observe_publication(
     *file_size_out = stream->Header.FileSize.QuadPart;
     *valid_data_length_out = stream->Header.ValidDataLength.QuadPart;
     *allocation_charge_out = stream->AllocationCharge;
+    *committed_file_size_out = stream->CommittedFileSize;
+    ExReleaseFastMutex(&stream->HeaderMutex);
+    return STATUS_SUCCESS;
+}
+
+/* Refuses later cached appends, so the header end of file stays put for a mutation that is
+ * about to read it. Only the publication of a cached growth opens the window again. */
+_IRQL_requires_max_(APC_LEVEL)
+_Must_inspect_result_
+NTSTATUS
+NTAPI
+ext4win_stream_close_appends(_In_ PVOID stream_header)
+{
+    PEXT4WIN_STREAM_CONTEXT stream = ext4win_stream_from_header(stream_header);
+
+    if ((stream == NULL) || (stream->Kind != 1)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    ExAcquireFastMutex(&stream->HeaderMutex);
+    stream->AppendLimit = 0;
     ExReleaseFastMutex(&stream->HeaderMutex);
     return STATUS_SUCCESS;
 }
 
 /* Commits one Rust-selected projection only while the header still carries the observed
  * publication identity; a mismatch means a concurrent publisher and commits nothing. A
- * projection other than NONE also commits the size tuple and, when Cc maps the stream, leaves
- * that value pending; some thread must then own MainResource exclusively. */
+ * projection other than NONE also commits the size tuple and the append window and, when Cc
+ * maps the stream, leaves that value pending; some thread must then own MainResource
+ * exclusively. With NONE, the header can stay ahead of the committed end of file. */
 _IRQL_requires_max_(APC_LEVEL)
 _Must_inspect_result_
 NTSTATUS
@@ -121,6 +143,8 @@ ext4win_stream_commit_publication(
     _In_ LONGLONG file_size,
     _In_ LONGLONG valid_data_length,
     _In_ LONGLONG allocation_charge,
+    _In_ LONGLONG append_limit,
+    _In_ ULONG append_unit,
     _In_ const EXT4WIN_PUBLISHED_STREAM_METADATA *metadata)
 {
     PEXT4WIN_STREAM_CONTEXT stream = ext4win_stream_from_header(stream_header);
@@ -138,10 +162,13 @@ ext4win_stream_commit_publication(
         stream->Header.AllocationSize.QuadPart = allocation_size;
         stream->Header.FileSize.QuadPart = file_size;
         stream->Header.ValidDataLength.QuadPart = valid_data_length;
+        stream->AppendLimit = append_limit;
+        stream->AppendUnit = append_unit;
         if (stream->SectionObjects.SharedCacheMap != NULL) {
             (VOID)InterlockedExchange(&stream->CacheProjectionPending, projection);
         }
     }
+    stream->CommittedFileSize = file_size;
     stream->AllocationCharge = allocation_charge;
     stream->PublishedMetadata = *metadata;
     stream->MetadataValid = TRUE;

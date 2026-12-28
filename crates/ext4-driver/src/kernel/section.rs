@@ -590,6 +590,23 @@ unsafe extern "system" fn ext4win_section_accept_cached_write(
     state.accept_cached_write(super::time::current_windows_ticks());
 }
 
+/// Whether a page can hold bytes beyond the end of file that no request described.
+/// # Safety
+/// `state` is retained by the live stream until all native callbacks retire.
+#[cfg(not(test))]
+#[expect(
+    unsafe_code,
+    reason = "the Fast I/O observation borrows the retained state for one atomic read"
+)]
+#[unsafe(no_mangle)]
+unsafe extern "system" fn ext4win_section_page_writer(state: *const SectionSynchronization) -> u8 {
+    let state = unsafe {
+        // SAFETY: The native stream retains this initialized state through its Fast I/O call.
+        &*state
+    };
+    u8::from(state.page_writer_admitted())
+}
+
 /// Records a writable section or MDL before its holder can change a page.
 /// # Safety
 /// `state` is retained by the live stream, and the caller holds its MainResource.

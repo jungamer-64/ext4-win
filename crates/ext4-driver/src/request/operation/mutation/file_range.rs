@@ -118,7 +118,7 @@ pub(super) fn apply(
         }
         Ok(opened.id())
     })?;
-    let metadata = crate::metadata::load_node_metadata(mutation, NodeId::File(id))?;
+    let metadata = crate::metadata::staged_node_metadata(mutation, NodeId::File(id))?;
     if let FrozenOperation::Zero { start, end } = *operation
         && let Some((start, count)) = lock_window(start, end, metadata.size().bytes())?
     {

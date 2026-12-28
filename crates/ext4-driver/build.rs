@@ -55,6 +55,7 @@ const NATIVE_HEADERS: &[&str] = &[
     "native/io_manager_input.h",
     "native/input_validation.h",
     "native/cache_initialization.h",
+    "native/fast_io_append.h",
     "native/fast_io_transfer.h",
     "native/fast_io_query.h",
     "native/open_query.h",

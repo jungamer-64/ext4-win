@@ -350,7 +350,13 @@ impl MutationRequestOperation {
         }
         let intent = match &publication.effect {
             PendingDriverEffect::WriteGrowth(growth) => {
-                crate::state::StreamSizeIntent::CachedGrowth(growth.node)
+                crate::state::StreamSizeIntent::CachedGrowth {
+                    node: growth.node,
+                    appends: growth.appends,
+                }
+            }
+            _ if let Some(node) = publication.stopped_appends => {
+                crate::state::StreamSizeIntent::Settled(node)
             }
             _ if self.paging.is_none() => self
                 .pending_existing_create

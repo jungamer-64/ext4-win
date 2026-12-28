@@ -187,6 +187,22 @@ impl MutationRequestOperation {
                 ))
             });
         }
+        let settled = match &*request {
+            // The FILE_OBJECT of a create has no stream before the create publishes one.
+            PreparedMutationRequest::Create { .. } => {
+                crate::request::file_info::SettledAppends::default()
+            }
+            PreparedMutationRequest::DataWrite {
+                authority:
+                    authority @ crate::request::file_info::RegularFileDataAuthority::Paging(_),
+                ..
+            } => crate::request::file_info::settle_appended_data(
+                owned.request(),
+                mutation,
+                Some(authority),
+            )?,
+            _ => crate::request::file_info::settle_appended_data(owned.request(), mutation, None)?,
+        };
         if let PreparedMutationRequest::DataWrite {
             authority,
             route,
@@ -236,6 +252,12 @@ impl MutationRequestOperation {
                 {
                     Ok(DriverResolveDisposition::Mutation(
                         PendingDriverPublication::new(PendingDriverEffect::ReleaseAllocation),
+                    ))
+                } else if settled.staged {
+                    Ok(DriverResolveDisposition::Mutation(
+                        PendingDriverPublication::new(PendingDriverEffect::Normal(
+                            IrpCompletion::EMPTY,
+                        )),
                     ))
                 } else {
                     Ok(DriverResolveDisposition::Complete(
@@ -519,6 +541,7 @@ impl MutationRequestOperation {
             preservation.restore(mutation)?;
         }
         if let DriverResolveDisposition::Mutation(publication) = &mut result {
+            publication.stopped_appends = settled.stopped;
             publication.changes = notification::prepare(
                 request,
                 state.pending_existing_create.as_ref(),

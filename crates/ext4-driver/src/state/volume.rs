@@ -2023,6 +2023,16 @@ impl MountedVolumeAccess<'_> {
     ) -> DriverResult<Option<crate::kernel::stream::StreamSizes>> {
         self.volume.file_control_blocks.resident_stream_sizes(node)
     }
+    /// Ends cached appends to the node's live stream and observes the bytes that they added
+    /// since the published epoch.
+    /// # Errors
+    /// Returns a failed native size observation.
+    pub(crate) fn stop_cached_appends(
+        &self,
+        node: NodeId,
+    ) -> DriverResult<Option<crate::request::file_info::AppendedData>> {
+        self.volume.file_control_blocks.stop_cached_appends(node)
+    }
     /// Whether another active inode handle prevents reclaiming its final link.
     pub(crate) fn has_active_inode_handles(&self, fcb: NonNull<FileControlBlock>) -> bool {
         self.volume.file_control_blocks.stream_open_count(fcb) != 0

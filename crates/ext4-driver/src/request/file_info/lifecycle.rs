@@ -422,7 +422,8 @@ fn cleanup_opened_node(
     file_object.mark_cleanup_complete();
     match cleanup {
         FileCleanupDisposition::Retained => {
-            if opened_file.file_control_block().allocation_release_needed() {
+            let stream = opened_file.file_control_block();
+            if stream.allocation_release_needed() || stream.append_commit_needed() {
                 CleanupPlan::ReleaseAllocation
             } else {
                 CleanupPlan::Complete

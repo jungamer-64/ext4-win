@@ -18,6 +18,7 @@
 extern VOID NTAPI ext4win_oplock_wait_complete(_In_ PVOID context, _Inout_ PIRP irp);
 extern VOID NTAPI ext4win_oplock_prepost(_In_ PVOID context, _Inout_ PIRP irp);
 extern UCHAR NTAPI ext4win_section_phase(const VOID *state);
+extern BOOLEAN NTAPI ext4win_section_page_writer(const VOID *state);
 extern VOID NTAPI ext4win_section_accept_cached_write(const VOID *state);
 extern VOID NTAPI ext4win_section_admit_page_writer(const VOID *state);
 extern BOOLEAN NTAPI ext4win_section_acquire_sync(const VOID *state, PERESOURCE resource,
@@ -56,22 +57,38 @@ typedef struct _EXT4WIN_FAST_IO_QUERY_SNAPSHOT {
 
 typedef struct _EXT4WIN_FAST_IO_TRANSFER_OBSERVATION {
     LONGLONG Eof;
+    LONGLONG AppendLimit;
+    ULONG AppendUnit;
     ULONG Flags;
     ULONG FileAttributes;
     LONG Projection;
     UCHAR Cached, Media, Close, Mutation, ReadAccess, WriteAccess, Policy, CachedWritableData;
+    UCHAR PageWriter;
 } EXT4WIN_FAST_IO_TRANSFER_OBSERVATION;
+
+/* Header change that Rust selected for one cached append. */
+typedef struct _EXT4WIN_APPEND_CLAIM {
+    LONGLONG Start;
+    LONGLONG Eof;
+    LONGLONG End;
+    LONGLONG AllocationSize;
+    LONG Projection;
+} EXT4WIN_APPEND_CLAIM;
 
 extern BOOLEAN NTAPI ext4win_fast_io_query_admit(ULONG flags, UCHAR read_access, UCHAR possible,
     UCHAR media, UCHAR verify_required, UCHAR mutation, UCHAR policy);
 extern BOOLEAN NTAPI ext4win_fast_io_check_if_possible(PFILE_OBJECT file, PLARGE_INTEGER offset,
     ULONG length, BOOLEAN wait, ULONG key, BOOLEAN read, PIO_STATUS_BLOCK status, PDEVICE_OBJECT device);
+extern BOOLEAN NTAPI ext4win_fast_io_select_append(PFILE_OBJECT file, PLARGE_INTEGER offset,
+    ULONG length, ULONG key, EXT4WIN_APPEND_CLAIM *claim);
 extern VOID NTAPI ext4win_fast_io_basic_record(const EXT4WIN_FAST_IO_QUERY_SNAPSHOT *snapshot, PFILE_BASIC_INFORMATION output);
 extern VOID NTAPI ext4win_fast_io_standard_record(const EXT4WIN_FAST_IO_QUERY_SNAPSHOT *snapshot, PFILE_STANDARD_INFORMATION output);
 extern VOID NTAPI ext4win_fast_io_network_record(const EXT4WIN_FAST_IO_QUERY_SNAPSHOT *snapshot, PFILE_NETWORK_OPEN_INFORMATION output);
-C_ASSERT(sizeof(EXT4WIN_FAST_IO_TRANSFER_OBSERVATION) == 32);
-C_ASSERT(FIELD_OFFSET(EXT4WIN_FAST_IO_TRANSFER_OBSERVATION, FileAttributes) == 12);
-C_ASSERT(FIELD_OFFSET(EXT4WIN_FAST_IO_TRANSFER_OBSERVATION, CachedWritableData) == 27);
+C_ASSERT(sizeof(EXT4WIN_FAST_IO_TRANSFER_OBSERVATION) == 48);
+C_ASSERT(FIELD_OFFSET(EXT4WIN_FAST_IO_TRANSFER_OBSERVATION, FileAttributes) == 24);
+C_ASSERT(FIELD_OFFSET(EXT4WIN_FAST_IO_TRANSFER_OBSERVATION, PageWriter) == 40);
+C_ASSERT(sizeof(EXT4WIN_APPEND_CLAIM) == 40);
+C_ASSERT(FIELD_OFFSET(EXT4WIN_APPEND_CLAIM, Projection) == 32);
 C_ASSERT(sizeof(EXT4WIN_FAST_IO_QUERY_SNAPSHOT) == 72);
 
 typedef struct _EXT4WIN_STREAM_CONTEXT {
@@ -85,6 +102,11 @@ typedef struct _EXT4WIN_STREAM_CONTEXT {
     /* Physical storage charge is not the header's logical section bound. */
     LONGLONG AllocationCharge;
     EXT4WIN_PUBLISHED_STREAM_METADATA PublishedMetadata;
+    /* End of file of the published epoch. Only cached appends move the header beyond it, up to
+     * the limit while that is nonzero. All three fields belong to HeaderMutex. */
+    LONGLONG CommittedFileSize;
+    LONGLONG AppendLimit;
+    ULONG AppendUnit;
     PVOID FileContextSupport;
     PVOID Owner;
     /* Published once with the VCB owner, before any volume FILE_OBJECT is exposed. */
@@ -332,6 +354,12 @@ ext4win_stream_section_callback_stream(
     return TRUE;
 }
 
+/* Extends a cached file when the requested range is not inside its end of file. */
+_Success_(return != FALSE)
+static BOOLEAN ext4win_fast_io_append(_In_ PFILE_OBJECT file, _In_ PLARGE_INTEGER offset,
+    _In_ ULONG length, _In_ ULONG key, _In_reads_bytes_(length) PVOID buffer,
+    _Out_ PIO_STATUS_BLOCK status);
+
 #include "fast_io_transfer.h"
 
 static VOID
@@ -442,6 +470,7 @@ ext4win_stream_create(
     stream->Header.FileSize.QuadPart = file_size;
     stream->Header.ValidDataLength.QuadPart = valid_data_length;
     stream->AllocationCharge = allocation_charge;
+    stream->CommittedFileSize = file_size;
     if (metadata_valid) {
         stream->PublishedMetadata = *metadata;
         stream->MetadataValid = TRUE;
@@ -738,6 +767,7 @@ ext4win_stream_get_sizes(
 }
 
 #include "stream_metadata.h"
+#include "fast_io_append.h"
 
 _IRQL_requires_max_(APC_LEVEL)
 _Must_inspect_result_
@@ -1230,6 +1260,8 @@ BOOLEAN NTAPI ext4win_fast_io_observe(PFILE_OBJECT file, EXT4WIN_FAST_IO_TRANSFE
     RtlZeroMemory(output, sizeof(*output));
     ExAcquireFastMutex(&stream->HeaderMutex);
     output->Eof = stream->Header.FileSize.QuadPart;
+    output->AppendLimit = stream->AppendLimit;
+    output->AppendUnit = stream->AppendUnit;
     if (stream->MetadataValid != 0) {
         output->CachedWritableData = stream->PublishedMetadata.CachedWritableData != 0;
         output->FileAttributes = stream->PublishedMetadata.FileAttributes;
@@ -1241,6 +1273,7 @@ BOOLEAN NTAPI ext4win_fast_io_observe(PFILE_OBJECT file, EXT4WIN_FAST_IO_TRANSFE
     output->Media = ext4win_storage_media_state(volume->RustState);
     output->Close = ext4win_storage_close_phase(volume->RustState);
     output->Mutation = (UCHAR)ext4win_section_phase(stream->SectionState);
+    output->PageWriter = ext4win_section_page_writer(stream->SectionState);
     output->ReadAccess = file->ReadAccess;
     output->WriteAccess = file->WriteAccess;
     output->Policy = ext4win_storage_cached_policy(volume->RustState);

@@ -133,6 +133,15 @@ impl StreamSizes {
         })
     }
 
+    /// Returns EOF as a file size.
+    /// # Errors
+    /// Rejects a negative native size.
+    pub(crate) fn eof(self) -> DriverResult<FileSize> {
+        u64::try_from(self.file_size)
+            .map(FileSize::from_bytes)
+            .map_err(|_| DriverError::InternalInvariantViolation)
+    }
+
     /// Returns EOF in the signed Windows wire representation.
     pub(crate) const fn file_size(self) -> i64 {
         self.file_size
@@ -146,11 +155,77 @@ impl StreamSizes {
     /// Returns whether two projections expose the same Cache Manager and Memory Manager bounds.
     ///
     /// The physical allocation charge is intentionally excluded: paging writeback may change that
-    /// query projection without changing any native section size.
+    /// query projection without changing any native section size. VDL is no separate dimension:
+    /// it differs from EOF only while a cached append copies its bytes under the main resource.
     pub(crate) const fn same_cache_dimensions(self, other: Self) -> bool {
-        self.allocation_size == other.allocation_size
-            && self.file_size == other.file_size
-            && self.valid_data_length == other.valid_data_length
+        self.allocation_size == other.allocation_size && self.file_size == other.file_size
+    }
+}
+
+/// Header sizes together with the end of file that the published epoch holds.
+///
+/// Cached appends move the header first, so the committed end can trail it until a mutation or
+/// writeback of the stream follows. Nothing else separates the two.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ObservedStreamSizes {
+    /// Sizes that every request, the Cache Manager and the Memory Manager observe.
+    header: StreamSizes,
+    /// End of file of the published epoch.
+    committed_file_size: i64,
+}
+
+impl ObservedStreamSizes {
+    /// Pairs both observations of one header lock scope.
+    pub(crate) const fn new(header: StreamSizes, committed_file_size: i64) -> Self {
+        Self {
+            header,
+            committed_file_size,
+        }
+    }
+
+    /// Sizes that every request observes.
+    pub(crate) const fn header(self) -> StreamSizes {
+        self.header
+    }
+
+    /// End of file that cached appends reached, while the published epoch still trails it.
+    /// # Errors
+    /// Rejects a negative native size.
+    pub(crate) fn uncommitted_end(self) -> DriverResult<Option<FileSize>> {
+        if self.committed_file_size >= self.header.file_size {
+            return Ok(None);
+        }
+        self.header.eof().map(Some)
+    }
+
+    /// Whether `target` commits only appends that the header already shows. Later appends can
+    /// have moved the header beyond it, so such a commit must leave the header sizes alone.
+    pub(crate) const fn trails_header(self, target: StreamSizes) -> bool {
+        self.committed_file_size < self.header.file_size
+            && self.committed_file_size <= target.file_size
+            && target.file_size <= self.header.file_size
+    }
+}
+
+/// Range in which Fast I/O may extend a file without another mutation, because storage behind
+/// its end of file is already mapped.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct AppendWindow {
+    /// Greatest end of file that an append may reach.
+    limit: i64,
+    /// Rounds the section bound of an appended file.
+    cluster_size: ClusterSize,
+}
+
+impl AppendWindow {
+    /// Opens a window up to the end of mapped storage.
+    /// # Errors
+    /// Rejects a limit outside the signed Windows offset domain.
+    pub(crate) fn new(limit: FileSize, cluster_size: ClusterSize) -> DriverResult<Self> {
+        Ok(Self {
+            limit: i64::try_from(limit.bytes()).map_err(|_| DriverError::InvalidParameter)?,
+            cluster_size,
+        })
     }
 }
 
@@ -229,10 +304,11 @@ pub(crate) enum SizeProjection {
     /// completes. The header commits without that resource, and the owner projects Cc before
     /// releasing it.
     Requester,
-    /// No gate covers this stream, so no thread may bring Cc to a new size. A publication that
-    /// would change the native cache dimensions is refused before the header commits: the
-    /// reactor would otherwise wait for the main resource without a sealed permit excluding its
-    /// owners, and such an owner may be awaiting the reactor.
+    /// No gate covers this stream, so no thread may bring Cc to a new size. A publication can
+    /// still commit cached appends that the header already shows. One that would change the
+    /// native cache dimensions is refused before the header commits: the reactor would otherwise
+    /// wait for the main resource without a sealed permit excluding its owners, and such an owner
+    /// may be awaiting the reactor.
     Unchanged,
     /// This directory or symbolic link never has a Cache Manager map or a section, so no gate
     /// covers it. New sizes commit under the header mutex alone.
@@ -244,8 +320,8 @@ pub(crate) enum SizeProjection {
 struct PublishedProjection {
     /// Committed epoch, absent until the first publication of a staged node.
     epoch: Option<u64>,
-    /// Header sizes and allocation charge committed with that epoch.
-    sizes: StreamSizes,
+    /// Header sizes and allocation charge beside the end of file committed with that epoch.
+    sizes: ObservedStreamSizes,
 }
 
 /// Native header transition selected for one accepted publication.
@@ -275,13 +351,14 @@ impl HeaderCommit {
         if current.epoch.is_some_and(|current| epoch <= current) {
             return Err(DriverError::InternalInvariantViolation);
         }
-        if current.sizes.same_cache_dimensions(target) {
+        if current.sizes.header.same_cache_dimensions(target) {
             return Ok(Self::Metadata);
         }
         match projection {
             SizeProjection::Reactor => Ok(Self::ResizeByReactor),
             SizeProjection::Requester => Ok(Self::ResizeByRequester),
             SizeProjection::Uncached => Ok(Self::ResizeUncached),
+            SizeProjection::Unchanged if current.sizes.trails_header(target) => Ok(Self::Metadata),
             SizeProjection::Unchanged => Err(DriverError::InternalInvariantViolation),
         }
     }
@@ -397,9 +474,9 @@ pub(crate) struct StreamContext {
     /// Stable host ABI storage; tests access fields only through the external pointer boundary.
     #[cfg(test)]
     section_objects: UnsafeCell<wdk_sys::SECTION_OBJECT_POINTERS>,
-    /// Host equivalent of the native header mutex and size fields.
+    /// Host equivalent of the native header mutex, size fields and committed end of file.
     #[cfg(test)]
-    sizes: Mutex<StreamSizes>,
+    sizes: Mutex<ObservedStreamSizes>,
     /// Host equivalent of the native epoch-tagged Fast I/O query projection.
     #[cfg(test)]
     metadata: Mutex<Option<StreamMetadata>>,
@@ -523,7 +600,7 @@ impl StreamContext {
                 owner: AtomicPtr::new(core::ptr::null_mut()),
                 control_device: AtomicPtr::new(core::ptr::null_mut()),
                 section_objects: UnsafeCell::new(wdk_sys::SECTION_OBJECT_POINTERS::default()),
-                sizes: Mutex::new(sizes),
+                sizes: Mutex::new(ObservedStreamSizes::new(sizes, sizes.file_size)),
                 metadata: Mutex::new(metadata),
                 namespace_query_fallback: AtomicBool::new(false),
             })
@@ -1190,7 +1267,7 @@ impl StreamContext {
         {
             self.sizes
                 .lock()
-                .map(|sizes| *sizes)
+                .map(|sizes| sizes.header)
                 .map_err(|_| DriverError::InternalInvariantViolation)
         }
     }
@@ -1207,6 +1284,7 @@ impl NodeStream {
     /// uses [`SizeProjection::Uncached`] instead. The volume reactor serializes publications; the
     /// native commit applies only while the header still carries the observed publication, so a
     /// concurrent publisher cannot interleave with this selection.
+    /// A size change replaces the append window by `appends`; any other commit keeps it.
     /// # Errors
     ///
     /// Returns an invariant error only when no native header commit occurred, such as a malformed
@@ -1225,6 +1303,7 @@ impl NodeStream {
         snapshot: WindowsNodeMetadata,
         epoch: EpochSequence,
         projection: SizeProjection,
+        appends: Option<AppendWindow>,
     ) -> DriverResult<StreamMetadataPublication> {
         let metadata = StreamMetadata::from_snapshot(snapshot, epoch);
         let current = self.published_projection()?;
@@ -1251,7 +1330,7 @@ impl NodeStream {
                 // reactor, or the requester that retains the resource until its IRP completes.
                 // An uncached stream has no transition, because no commit leaves one pending.
                 self.pending_projection()?
-                    .after_resize(current.sizes, sizes)
+                    .after_resize(current.sizes.header, sizes)
             } else {
                 CacheProjection::Settled
             };
@@ -1267,6 +1346,8 @@ impl NodeStream {
                     sizes.file_size,
                     sizes.valid_data_length,
                     sizes.allocation_charge,
+                    appends.map_or(0, |window| window.limit),
+                    appends.map_or(0, |window| window.cluster_size.bytes()),
                     core::ptr::from_ref(&metadata),
                 )
             };
@@ -1292,12 +1373,19 @@ impl NodeStream {
         }
         #[cfg(test)]
         {
-            // Host streams have no Cache Manager observer for either projection owner.
-            let _commit = commit;
-            *self
-                .sizes
-                .lock()
-                .map_err(|_| DriverError::InternalInvariantViolation)? = sizes;
+            // Host streams have neither a Cache Manager observer nor Fast I/O appends.
+            let _appends = appends;
+            {
+                let mut current = self
+                    .sizes
+                    .lock()
+                    .map_err(|_| DriverError::InternalInvariantViolation)?;
+                if commit != HeaderCommit::Metadata {
+                    current.header = sizes;
+                }
+                current.header.allocation_charge = sizes.allocation_charge;
+                current.committed_file_size = sizes.file_size;
+            }
             *self
                 .metadata
                 .lock()
@@ -1341,6 +1429,7 @@ impl NodeStream {
             let mut published = 0;
             let mut epoch = 0;
             let mut sizes = StreamSizes::EMPTY;
+            let mut committed_file_size = 0;
             let status = unsafe {
                 // SAFETY: `self` owns the live node header and native code writes every output.
                 ext4win_stream_observe_publication(
@@ -1351,12 +1440,13 @@ impl NodeStream {
                     core::ptr::addr_of_mut!(sizes.file_size),
                     core::ptr::addr_of_mut!(sizes.valid_data_length),
                     core::ptr::addr_of_mut!(sizes.allocation_charge),
+                    &mut committed_file_size,
                 )
             };
             native_status(status)?;
             Ok(PublishedProjection {
                 epoch: (published != 0).then_some(epoch),
-                sizes,
+                sizes: ObservedStreamSizes::new(sizes, committed_file_size),
             })
         }
         #[cfg(test)]
@@ -1368,9 +1458,47 @@ impl NodeStream {
                 .map(|metadata| metadata.epoch);
             Ok(PublishedProjection {
                 epoch,
-                sizes: self.sizes()?,
+                sizes: *self
+                    .sizes
+                    .lock()
+                    .map_err(|_| DriverError::InternalInvariantViolation)?,
             })
         }
+    }
+
+    /// Observes the header sizes and the committed end of file under one header lock.
+    /// # Errors
+    /// Returns an invariant violation when this is not a live node stream.
+    pub(crate) fn observed_sizes(&self) -> DriverResult<ObservedStreamSizes> {
+        self.published_projection().map(|published| published.sizes)
+    }
+
+    /// Ends the append window, so that the header end of file stays put for a mutation that is
+    /// about to read it. The next published cached growth opens another one.
+    /// # Errors
+    /// Returns an invariant violation when this is not a live node stream.
+    #[cfg_attr(
+        not(test),
+        expect(
+            unsafe_code,
+            reason = "the append window is guarded by the mutex of the opaque native header"
+        )
+    )]
+    #[cfg_attr(
+        test,
+        expect(
+            clippy::unused_self,
+            clippy::unnecessary_wraps,
+            reason = "a host stream has no Fast I/O that could append to it"
+        )
+    )]
+    pub(crate) fn close_append_window(&self) -> DriverResult<()> {
+        #[cfg(not(test))]
+        native_status(unsafe {
+            // SAFETY: `self` owns the live node header, whose mutex the native code takes.
+            ext4win_stream_close_appends(self.header.as_ptr())
+        })?;
+        Ok(())
     }
 
     /// Selects IRP metadata queries while the namespace ledger has link-specific deletion state.
@@ -2885,7 +3013,9 @@ unsafe extern "system" {
         file_size: *mut i64,
         valid_data_length: *mut i64,
         allocation_charge: *mut i64,
+        committed_file_size: *mut i64,
     ) -> NTSTATUS;
+    fn ext4win_stream_close_appends(stream_header: *mut c_void) -> NTSTATUS;
     fn ext4win_stream_commit_publication(
         stream_header: *mut c_void,
         observed_published: u8,
@@ -2895,6 +3025,8 @@ unsafe extern "system" {
         file_size: i64,
         valid_data_length: i64,
         allocation_charge: i64,
+        append_limit: i64,
+        append_unit: u32,
         metadata: *const StreamMetadata,
     ) -> NTSTATUS;
     fn ext4win_stream_observe_projection(stream_header: *mut c_void, pending: *mut i32)
@@ -3476,7 +3608,7 @@ mod tests {
 
     #[test]
     fn header_commit_requires_monotonic_epochs_and_a_covering_projection() -> DriverResult<()> {
-        use super::{HeaderCommit, PublishedProjection};
+        use super::{HeaderCommit, ObservedStreamSizes, PublishedProjection};
         let cluster = ClusterSize::new(4_096)?;
         let baseline = StreamSizes::try_from_ext4(
             FileSize::from_bytes(4_096),
@@ -3495,11 +3627,11 @@ mod tests {
         )?;
         let staged = PublishedProjection {
             epoch: None,
-            sizes: baseline,
+            sizes: ObservedStreamSizes::new(baseline, 4_096),
         };
         let published = PublishedProjection {
             epoch: Some(4),
-            sizes: baseline,
+            sizes: ObservedStreamSizes::new(baseline, 4_096),
         };
         let stale = Err(DriverError::InternalInvariantViolation);
 
@@ -3539,6 +3671,56 @@ mod tests {
             HeaderCommit::select(published, 5, baseline, SizeProjection::Uncached),
             Ok(HeaderCommit::Metadata)
         );
+        Ok(())
+    }
+
+    /// A commit may trail the end of file that cached appends reached, but never move it.
+    #[test]
+    fn appended_sizes_accept_only_commits_between_the_committed_and_the_header_end()
+    -> DriverResult<()> {
+        use super::{HeaderCommit, ObservedStreamSizes, PublishedProjection};
+        let sizes = |end: u64| {
+            StreamSizes::try_from_ext4(
+                FileSize::from_bytes(end),
+                FileAllocationSize::from_bytes(65_536),
+                ClusterSize::new(4_096)?,
+            )
+        };
+        let appended = ObservedStreamSizes::new(sizes(9_000)?, 5_000);
+        assert_eq!(
+            appended.uncommitted_end(),
+            Ok(Some(FileSize::from_bytes(9_000)))
+        );
+        let published = PublishedProjection {
+            epoch: Some(4),
+            sizes: appended,
+        };
+        for (end, trails) in [
+            (4_999, false),
+            (5_000, true),
+            (7_000, true),
+            (9_000, true),
+            (9_001, false),
+        ] {
+            assert_eq!(appended.trails_header(sizes(end)?), trails, "{end}");
+            assert_eq!(
+                HeaderCommit::select(published, 5, sizes(end)?, SizeProjection::Unchanged),
+                if trails {
+                    Ok(HeaderCommit::Metadata)
+                } else {
+                    Err(DriverError::InternalInvariantViolation)
+                },
+                "{end}"
+            );
+        }
+        // A gate always states the new header sizes, also inside the appended range.
+        assert_eq!(
+            HeaderCommit::select(published, 5, sizes(7_000)?, SizeProjection::Reactor),
+            Ok(HeaderCommit::ResizeByReactor)
+        );
+        let settled = ObservedStreamSizes::new(sizes(9_000)?, 9_000);
+        assert_eq!(settled.uncommitted_end(), Ok(None));
+        assert!(!settled.trails_header(sizes(9_000)?));
         Ok(())
     }
 
