@@ -397,9 +397,14 @@ impl RetainedSlot {
     }
 }
 
-/// A full or absent orphan file selects the fallback chain. A corrupt file never does.
+/// Finds the first vacancy. A full or absent orphan file selects the fallback chain.
+///
+/// Mount authenticates the whole tracker and empties it, and only this session fills it, so
+/// blocks behind the vacancy have nothing to add. Their number grows with the volume, and
+/// reading them all would also displace the metadata that the rest of the pass uses.
 /// # Errors
-/// Rejects an inactive session, duplicate orphan, malformed tracker or failed image read.
+/// Rejects an inactive session, an orphan already tracked in an examined block, a malformed
+/// examined block or a failed image read.
 fn vacant_slot(
     volume: &mut EpochReadView<'_, '_>,
     inode: InodeId,
@@ -417,14 +422,13 @@ fn vacant_slot(
     let layout = OrphanFileLayout::load(volume, tracker.inode)?;
     let context = layout.context();
     let width = superblock.block_size();
-    let mut result = None;
     let mut scratch = memory::repeated_vec(
         0_u8,
         usize::try_from(width.bytes()).map_err(|_| Error::DeviceRange)?,
     )?;
-    layout.visit_blocks(volume, |volume, block| {
+    layout.find_in_blocks(volume, |volume, block| {
         // Tracker edits journal a complete metadata block. Only the epoch's committed
-        // bytes can be reused; check every slot, including blocks after the first vacancy.
+        // bytes can be reused.
         let bytes = if let Some(resident) = volume.device.resident_metadata_block(block, width) {
             resident
         } else {
@@ -444,21 +448,19 @@ fn vacant_slot(
                 empty = Some(index);
             }
         }
-        if let Some(index) = empty
-            && result.is_none()
-        {
-            result = Some(RetainedSlotImage {
-                slot: RetainedSlot {
-                    block,
-                    index,
-                    context,
-                },
-                bytes: memory::copied_slice(bytes)?,
-            });
-        }
-        Ok(())
-    })?;
-    Ok(result)
+        empty
+            .map(|index| {
+                Ok(RetainedSlotImage {
+                    slot: RetainedSlot {
+                        block,
+                        index,
+                        context,
+                    },
+                    bytes: memory::copied_slice(bytes)?,
+                })
+            })
+            .transpose()
+    })
 }
 
 impl MutationResolvePass<'_, '_, '_> {

@@ -651,14 +651,15 @@ impl OrphanFileLayout {
         self.context
     }
 
-    /// Visits complete tracker data in logical order, preserving the direct initialized-run path.
+    /// Offers tracker blocks in logical order until `select` returns a value, preserving the
+    /// direct initialized-run path. Later blocks are neither read nor authenticated.
     /// # Errors
-    /// Returns tracker mapping, allocation, or visitor errors.
-    pub(super) fn visit_blocks(
+    /// Returns tracker mapping, allocation, or selection errors.
+    pub(super) fn find_in_blocks<T>(
         &self,
         volume: &mut EpochReadView<'_, '_>,
-        mut visit: impl FnMut(&mut EpochReadView<'_, '_>, BlockAddress) -> Result<()>,
-    ) -> Result<()> {
+        mut select: impl FnMut(&mut EpochReadView<'_, '_>, BlockAddress) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
         let root = self.inode.extent_root()?;
         if let Some(origin) = exact_initialized_single_root_origin(root, self.blocks)
             && let Some(last) = self
@@ -667,14 +668,18 @@ impl OrphanFileLayout {
                 .and_then(|offset| origin.get().checked_add(offset))
         {
             for block in origin.get()..=last {
-                visit(volume, BlockAddress::new(block))?;
+                if let Some(selected) = select(volume, BlockAddress::new(block))? {
+                    return Ok(Some(selected));
+                }
             }
-            return Ok(());
+            return Ok(None);
         }
         for block in self.mapped_blocks(volume)? {
-            visit(volume, block)?;
+            if let Some(selected) = select(volume, block)? {
+                return Ok(Some(selected));
+            }
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Resolves all initialized tracker data with the ordinary metadata-aware extent walk.

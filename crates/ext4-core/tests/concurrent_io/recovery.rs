@@ -1780,7 +1780,7 @@ fn retained_reclaim_records_its_later_retirement_time() -> Result<()> {
 }
 
 #[test]
-fn repeated_retention_scan_reuses_only_committed_tracker_blocks() -> Result<()> {
+fn repeated_retention_reads_the_tracker_only_up_to_a_vacancy() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let tracker = prepare_writable_retention_fixture(&mut fixture)?;
     let root = DirectoryNodeId::ROOT;
@@ -1790,7 +1790,8 @@ fn repeated_retention_scan_reuses_only_committed_tracker_blocks() -> Result<()> 
     let mut cache = MetadataCache::try_new(&fixture.epoch)?;
     // Discard the first proposed slot insertion before reservation. A second resolution
     // must still find the same vacant slot, with no additional tracker I/O.
-    for expected in [tracker.as_slice(), &[]] {
+    let first = tracker.get(..1).ok_or(Error::DeviceRange)?;
+    for expected in [first, &[]] {
         let mut reads = Vec::new();
         let mut operation = MutationResolveOperation::new(&fixture.profile);
         let mut event = StorageEvent::Admitted;
@@ -1828,6 +1829,50 @@ fn repeated_retention_scan_reuses_only_committed_tracker_blocks() -> Result<()> 
             }
         }
         assert_eq!(reads.as_slice(), expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn retention_passes_full_tracker_blocks_before_it_uses_the_chain() -> Result<()> {
+    /// Entries of a 4 KiB block in front of its magic and checksum.
+    const SLOTS: usize = 1022;
+    let root = DirectoryNodeId::ROOT;
+    let name = Ext4Name::new(b"concurrent-b")?;
+    for full_blocks in [1, 2] {
+        let mut fixture = Fixture::new()?;
+        let offsets = prepare_writable_retention_fixture(&mut fixture)?;
+        let inode = NodeId::File(fixture.b).inode().as_u32();
+        let filesystem_seed = fixture_crc32c(
+            u32::MAX,
+            fixture
+                .disk
+                .filesystem
+                .get(1128..1144)
+                .ok_or(Error::DeviceRange)?,
+        );
+        let (_, seed) =
+            fixture_single_extent(&fixture.disk, NodeId::File(fixture.a), filesystem_seed, 2)?;
+        // Stands for that many other owners of this active session.
+        for offset in offsets.into_iter().take(full_blocks) {
+            let occupied = fixture_tracker_slots(offset, seed, &[u32::MAX; SLOTS])?;
+            fixture_put_tracker_block(&mut fixture.disk, offset, occupied)?;
+        }
+        let origin = fixture.read(|pass| pass.open_retained_link_identity(root, &name))?;
+        let _owner = publish_test_retention(&mut fixture, root, &name, &origin)?;
+        fixture.checkpoint()?;
+        let [first, second] = offsets;
+        let used_chain = full_blocks == offsets.len();
+        assert_eq!(fixture_u32(&fixture.disk.filesystem, first)?, u32::MAX);
+        assert_eq!(
+            fixture_u32(&fixture.disk.filesystem, second)?,
+            if used_chain { u32::MAX } else { inode }
+        );
+        // `s_last_orphan` of the primary superblock.
+        assert_eq!(
+            fixture_u32(&fixture.disk.filesystem, 1024 + 232)?,
+            if used_chain { inode } else { 0 }
+        );
     }
     Ok(())
 }
