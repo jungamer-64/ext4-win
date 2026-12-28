@@ -638,24 +638,7 @@ impl MutationResolvePass<'_, '_, '_> {
             let inode = raw_inode.parse()?;
             pass.require_file_data_mutation(&inode)?;
             let mut tree = pass.mutation.mutable_extent_tree(&inode)?;
-            let block_size = pass.mutation.volume.superblock.block_size();
-            let width =
-                usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?;
-            let blocks = round_up_div(bound.bytes(), u64::from(block_size.bytes()))?;
-            let mut offset = FileOffset::ZERO;
-            while offset.bytes() < bound.bytes() {
-                let logical = offset.logical_block(block_size)?;
-                if matches!(tree.map_logical(logical), BlockMapping::Hole) {
-                    let upcoming = blocks
-                        .checked_sub(logical.as_u64())
-                        .ok_or(Error::ArithmeticOverflow)?;
-                    let physical = pass
-                        .mutation
-                        .allocate_extent_block(&tree, logical, upcoming)?;
-                    tree.insert_uninitialized(logical, physical)?;
-                }
-                offset = offset.checked_add_len(width)?;
-            }
+            pass.reserve_holes(&mut tree, FileOffset::ZERO, bound.bytes())?;
             pass.mutation.stage_extent_tree(&mut raw_inode, tree)?;
             pass.mutation.retire_file_privileges(&mut raw_inode)?;
             raw_inode.touch_metadata(pass.now)?;
@@ -664,6 +647,31 @@ impl MutationResolvePass<'_, '_, '_> {
                 .finish_edit(edit, raw_inode.into())?;
             Ok(())
         })
+    }
+
+    /// Maps every hole that intersects `start..end` to unwritten storage. Mapped blocks keep
+    /// their storage and initialization state.
+    /// # Errors
+    /// Returns range arithmetic, cluster allocation or extent insertion failures.
+    fn reserve_holes(
+        &mut self,
+        tree: &mut MutableExtentTree,
+        start: FileOffset,
+        end: u64,
+    ) -> Result<()> {
+        let block_size = self.mutation.volume.superblock.block_size();
+        let blocks = round_up_div(end, u64::from(block_size.bytes()))?;
+        for block in start.logical_block(block_size)?.as_u64()..blocks {
+            let logical = LogicalBlock::try_from(block)?;
+            if matches!(tree.map_logical(logical), BlockMapping::Hole) {
+                let upcoming = blocks.checked_sub(block).ok_or(Error::ArithmeticOverflow)?;
+                let physical = self
+                    .mutation
+                    .allocate_extent_block(tree, logical, upcoming)?;
+                tree.insert_uninitialized(logical, physical)?;
+            }
+        }
+        Ok(())
     }
 
     /// Sets block-rounded allocated storage while preserving EOF and existing visible payload.
@@ -1432,6 +1440,39 @@ impl MutationResolvePass<'_, '_, '_> {
     /// conversion, zeroing initialized storage and updating privileges, size and timestamps
     /// can also fail.
     pub fn extend_file(&mut self, file: TransactionFile, new_size: FileSize) -> Result<()> {
+        self.extend_file_storage(file, new_size, None)
+    }
+
+    /// Extends a file over the end of `payload_start..new_size` for bytes that the caller writes
+    /// afterwards. The whole new range reads as zeroes until then, also after a crash. Holes in
+    /// the payload range receive unwritten storage, so those writes need no further clusters for
+    /// data; a gap before the payload stays sparse. A file that remains inline needs no storage.
+    ///
+    /// # Errors
+    /// Rejects a payload start at or beyond the new size, and otherwise fails as
+    /// [`Self::extend_file`] does. Denied payload mutation and cluster allocation can also fail.
+    pub fn extend_file_for_payload(
+        &mut self,
+        file: TransactionFile,
+        payload_start: FileOffset,
+        new_size: FileSize,
+    ) -> Result<()> {
+        if payload_start.bytes() >= new_size.bytes() {
+            return Err(Error::InvalidWriteRange);
+        }
+        self.extend_file_storage(file, new_size, Some(payload_start))
+    }
+
+    /// Moves EOF forward and reserves storage from `payload_start` when one is given.
+    /// # Errors
+    /// Propagates size and payload policy, inline conversion, zeroing, allocation and inode
+    /// staging failures.
+    fn extend_file_storage(
+        &mut self,
+        file: TransactionFile,
+        new_size: FileSize,
+        payload_start: Option<FileOffset>,
+    ) -> Result<()> {
         self.edit(|pass| {
             let encoded_size = pass
                 .mutation
@@ -1442,6 +1483,9 @@ impl MutationResolvePass<'_, '_, '_> {
             let (edit, mut raw_inode) = pass.mutation.edit_live_inode(file.inode())?;
             let mut inode = raw_inode.parse()?;
             pass.require_file_size_mutation(&inode)?;
+            if payload_start.is_some() {
+                pass.require_file_data_mutation(&inode)?;
+            }
             if new_size < inode.size() {
                 return Err(Error::InvalidWriteRange);
             }
@@ -1484,13 +1528,17 @@ impl MutationResolvePass<'_, '_, '_> {
                 inode = raw_inode.parse()?;
             }
             if new_size > inode.size() {
-                let tree = pass.mutation.mutable_extent_tree(&inode)?;
+                let mut tree = pass.mutation.mutable_extent_tree(&inode)?;
                 pass.stage_initialized_zeroes(
                     &inode,
                     &tree,
                     FileOffset::from_bytes(inode.size().bytes()),
                     FileOffset::from_bytes(new_size.bytes()),
                 )?;
+                if let Some(start) = payload_start {
+                    pass.reserve_holes(&mut tree, start, new_size.bytes())?;
+                    pass.mutation.stage_extent_tree(&mut raw_inode, tree)?;
+                }
             }
             raw_inode.set_encoded_size(encoded_size)?;
             pass.mutation.retire_file_privileges(&mut raw_inode)?;

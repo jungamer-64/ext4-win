@@ -2304,3 +2304,74 @@ fn check_reinitializing_a_zeroed_block(flags: u32) -> Result<()> {
     }
     Ok(())
 }
+
+/// A payload extension must expose zeroes at once and leave its later writes without allocation.
+#[test]
+fn payload_extension_reserves_only_the_payload_range_and_reads_as_zeroes() -> Result<()> {
+    const BLOCK: u64 = 4096;
+    let mut fixture = Fixture::new()?;
+    let file = fixture.a;
+    let node = NodeId::File(file);
+    // The payload begins inside block 3; blocks 1 and 2 form the gap before it.
+    let start = FileOffset::from_bytes(3 * BLOCK + 100);
+    let end = 5 * BLOCK + 7;
+    fixture.mutate(|pass| {
+        let selected = pass.file(file)?;
+        pass.truncate_file(selected, FileSize::from_bytes(0))?;
+        pass.write_file_range(selected, FileOffset::ZERO, b"head")
+    })?;
+    let before = fixture.read(|pass| pass.load_node_metadata(node))?;
+    for rejected in [end, end + 1] {
+        assert_eq!(
+            fixture.mutate(|pass| {
+                let selected = pass.file(file)?;
+                pass.extend_file_for_payload(
+                    selected,
+                    FileOffset::from_bytes(rejected),
+                    FileSize::from_bytes(end),
+                )
+            }),
+            Err(Error::InvalidWriteRange)
+        );
+    }
+    fixture.mutate(|pass| {
+        let selected = pass.file(file)?;
+        pass.extend_file_for_payload(selected, start, FileSize::from_bytes(end))
+    })?;
+    fixture.remount()?;
+    let extended = fixture.read(|pass| pass.load_node_metadata(node))?;
+    assert_eq!(extended.size().bytes(), end);
+    assert_eq!(
+        extended.allocation_size().bytes(),
+        before.allocation_size().bytes() + 3 * BLOCK
+    );
+    for (block, mapped) in [(0, true), (1, false), (2, false), (3, true), (5, true)] {
+        let run = fixture
+            .read(|pass| pass.node_data_allocation(node, FileOffset::from_bytes(block * BLOCK)))?
+            .ok_or(Error::InvalidExtentTree)?;
+        assert_eq!(run.physical().is_some(), mapped, "block {block}");
+    }
+    let length = usize::try_from(end).map_err(|_| Error::ArithmeticOverflow)?;
+    let mut expected = b"head".to_vec();
+    expected.resize(length, 0);
+    let mut actual = vec![0xff; length];
+    fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut actual))?;
+    assert_eq!(actual, expected);
+
+    let payload = expected
+        .get_mut(usize::try_from(start.bytes()).map_err(|_| Error::ArithmeticOverflow)?..)
+        .ok_or(Error::DeviceRange)?;
+    payload.fill(b'p');
+    let payload = payload.to_vec();
+    fixture.mutate(|pass| {
+        let selected = pass.file(file)?;
+        pass.write_file_range(selected, start, &payload)
+    })?;
+    fixture.remount()?;
+    let written = fixture.read(|pass| pass.load_node_metadata(node))?;
+    assert_eq!(written.size(), extended.size());
+    assert_eq!(written.allocation_size(), extended.allocation_size());
+    fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut actual))?;
+    assert_eq!(actual, expected);
+    Ok(())
+}
