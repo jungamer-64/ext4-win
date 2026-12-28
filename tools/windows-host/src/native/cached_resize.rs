@@ -35,6 +35,7 @@ pub fn verify_cached_resize(path: &Path) -> io::Result<()> {
         verify_growing_writes(&file, path)?;
         verify_small_appends(&file, path)?;
         verify_replaced_appends(path)?;
+        verify_unlinked_appends(path)?;
         for read_shrunk in [true, false] {
             if file.seek_write(&[PAYLOAD; FULL], 0)? != FULL {
                 return Err(io::Error::other("cached resize fixture write was short"));
@@ -213,18 +214,6 @@ fn verify_small_appends(file: &File, path: &Path) -> io::Result<()> {
 /// # Errors
 /// Returns file I/O, close or removal failures, or observable disagreement.
 fn verify_replaced_appends(path: &Path) -> io::Result<()> {
-    /// Appends one byte at a time.
-    /// # Errors
-    /// Returns a failed or short write; `expected` then keeps the bytes already accepted.
-    fn append(file: &File, expected: &mut Vec<u8>, count: usize) -> io::Result<()> {
-        for _ in 0..count {
-            if file.seek_write(&[PAYLOAD], file_length(expected.len())?)? != 1 {
-                return Err(io::Error::other("single byte append was short"));
-            }
-            expected.push(PAYLOAD);
-        }
-        Ok(())
-    }
     let open = |path: &Path| {
         OpenOptions::new()
             .create_new(true)
@@ -238,7 +227,7 @@ fn verify_replaced_appends(path: &Path) -> io::Result<()> {
     let mut replacement_bytes = Vec::new();
     let replacement = open(&replacement_path)?;
     completed(
-        append(&replacement, &mut replacement_bytes, SHRUNK),
+        append_bytes(&replacement, &mut replacement_bytes, SHRUNK),
         close_file(replacement),
     )?;
     let reopened = File::open(&replacement_path)?;
@@ -250,10 +239,10 @@ fn verify_replaced_appends(path: &Path) -> io::Result<()> {
     let replaced = open(&replaced_path)?;
     let result = (|| {
         let mut expected = Vec::new();
-        append(&replaced, &mut expected, REGROWN)?;
+        append_bytes(&replaced, &mut expected, REGROWN)?;
         std::fs::rename(&replacement_path, &replaced_path)?;
         require_bytes(&replaced, &expected)?;
-        append(&replaced, &mut expected, 100)?;
+        append_bytes(&replaced, &mut expected, 100)?;
         require_bytes(&replaced, &expected)
     })();
     completed(result, close_file(replaced))?;
@@ -263,6 +252,57 @@ fn verify_replaced_appends(path: &Path) -> io::Result<()> {
         close_file(successor),
     )?;
     std::fs::remove_file(&replaced_path)
+}
+
+/// Checks that a file whose name goes right after small appends keeps them for its remaining
+/// handle, which can append further, and that closing a deleting handle removes the name.
+///
+/// The fixtures live beside `path`.
+/// # Errors
+/// Returns file I/O, close or removal failures, a surviving name or observable disagreement.
+fn verify_unlinked_appends(path: &Path) -> io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    /// `FILE_FLAG_DELETE_ON_CLOSE`.
+    const DELETE_ON_CLOSE: u32 = 0x0400_0000;
+
+    let path = path.with_extension("unlinked");
+    for flags in [0, DELETE_ON_CLOSE] {
+        let file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .custom_flags(flags)
+            .open(&path)?;
+        let result = (|| {
+            let mut expected = Vec::new();
+            append_bytes(&file, &mut expected, 300)?;
+            if flags == 0 {
+                std::fs::remove_file(&path)?;
+                append_bytes(&file, &mut expected, 100)?;
+            }
+            require_bytes(&file, &expected)
+        })();
+        completed(result, close_file(file))?;
+        if path.try_exists()? {
+            return Err(io::Error::other(
+                "a deleted file with small appends kept its name",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Appends `count` payload bytes one at a time.
+/// # Errors
+/// Returns a failed or short write; `expected` then keeps the bytes already accepted.
+fn append_bytes(file: &File, expected: &mut Vec<u8>, count: usize) -> io::Result<()> {
+    for _ in 0..count {
+        if file.seek_write(&[PAYLOAD], file_length(expected.len())?)? != 1 {
+            return Err(io::Error::other("single byte append was short"));
+        }
+        expected.push(PAYLOAD);
+    }
+    Ok(())
 }
 
 /// Requires `written` payload bytes followed by zeros up to an end of file at `length`.
