@@ -58,7 +58,7 @@ mod contiguous;
 mod file_data;
 mod resolution;
 mod retained;
-pub use file_data::ZeroRangeAllocation;
+pub use file_data::{PayloadExtension, ZeroRangeAllocation};
 use retained::{MutationOutputs, RetainedPublication};
 pub use retained::{
     RetainedLinkIdentity, RetainedNode, RetainedNodeReclaim, RetainedTimeUpdate,

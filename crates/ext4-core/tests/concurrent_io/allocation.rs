@@ -2329,15 +2329,23 @@ fn payload_extension_reserves_only_the_payload_range_and_reads_as_zeroes() -> Re
                     selected,
                     FileOffset::from_bytes(rejected),
                     FileSize::from_bytes(end),
+                    FileAllocationSize::from_bytes(0),
                 )
             }),
             Err(Error::InvalidWriteRange)
         );
     }
-    fixture.mutate(|pass| {
+    let extension = fixture.mutate(|pass| {
         let selected = pass.file(file)?;
-        pass.extend_file_for_payload(selected, start, FileSize::from_bytes(end))
+        pass.extend_file_for_payload(
+            selected,
+            start,
+            FileSize::from_bytes(end),
+            FileAllocationSize::from_bytes(0),
+        )
     })?;
+    assert_eq!(extension.mapped_end().bytes(), 6 * BLOCK);
+    assert!(!extension.reserved());
     fixture.remount()?;
     let extended = fixture.read(|pass| pass.load_node_metadata(node))?;
     assert_eq!(extended.size().bytes(), end);
@@ -2373,5 +2381,111 @@ fn payload_extension_reserves_only_the_payload_range_and_reads_as_zeroes() -> Re
     assert_eq!(written.allocation_size(), extended.allocation_size());
     fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut actual))?;
     assert_eq!(actual, expected);
+    Ok(())
+}
+
+/// A reservation must let the file grow to its end without allocating, read as zeroes until
+/// then, and leave nothing behind once a trim releases the unused part.
+#[test]
+fn payload_reservation_backs_later_growth_until_it_is_trimmed() -> Result<()> {
+    const BLOCK: u64 = 4096;
+    let mut fixture = Fixture::new()?;
+    let file = fixture.a;
+    let node = NodeId::File(file);
+    fixture.mutate(|pass| {
+        let selected = pass.file(file)?;
+        pass.truncate_file(selected, FileSize::from_bytes(0))
+    })?;
+    let extension = fixture.mutate(|pass| {
+        let selected = pass.file(file)?;
+        pass.extend_file_for_payload(
+            selected,
+            FileOffset::ZERO,
+            FileSize::from_bytes(100),
+            FileAllocationSize::from_bytes(4 * BLOCK),
+        )
+    })?;
+    assert!(extension.reserved());
+    let mapped_end = extension.mapped_end();
+    assert_eq!(mapped_end.bytes(), 5 * BLOCK);
+    fixture.remount()?;
+    let reserved = fixture.read(|pass| pass.load_node_metadata(node))?;
+    assert_eq!(reserved.size().bytes(), 100);
+
+    let free = fixture.epoch.geometry().free_cluster_count();
+    let end = 2 * BLOCK + 1;
+    fixture.mutate(|pass| {
+        let selected = pass.file(file)?;
+        pass.extend_file(selected, FileSize::from_bytes(end))
+    })?;
+    let grown = fixture.read(|pass| pass.load_node_metadata(node))?;
+    assert_eq!(grown.allocation_size(), reserved.allocation_size());
+    assert_eq!(fixture.epoch.geometry().free_cluster_count(), free);
+    let mut bytes = vec![0xff; usize::try_from(end).map_err(|_| Error::ArithmeticOverflow)?];
+    fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut bytes))?;
+    assert!(bytes.iter().all(|&byte| byte == 0));
+
+    // Storage that an earlier extension reserved counts as mapped, but not as reserved again.
+    let extension = fixture.mutate(|pass| {
+        let selected = pass.file(file)?;
+        pass.extend_file_for_payload(
+            selected,
+            FileOffset::from_bytes(end),
+            FileSize::from_bytes(end + 1),
+            FileAllocationSize::from_bytes(BLOCK),
+        )
+    })?;
+    assert_eq!(extension.mapped_end(), mapped_end);
+    assert!(!extension.reserved());
+
+    assert!(fixture.mutate(|pass| {
+        let selected = pass.file(file)?;
+        pass.trim_file_allocation(selected)
+    })?);
+    fixture.remount()?;
+    let trimmed = fixture.read(|pass| pass.load_node_metadata(node))?;
+    assert_eq!(trimmed.size().bytes(), end + 1);
+    assert_eq!(
+        trimmed.allocation_size().bytes(),
+        reserved.allocation_size().bytes() - 2 * BLOCK
+    );
+    Ok(())
+}
+
+/// Running out of space ends a reservation, but never the extension that asked for it.
+#[test]
+fn payload_reservation_ends_where_free_space_does() -> Result<()> {
+    const BLOCK: u64 = 4096;
+    let mut fixture = Fixture::new()?;
+    let file = fixture.a;
+    fixture.mutate(|pass| {
+        let selected = pass.file(file)?;
+        pass.truncate_file(selected, FileSize::from_bytes(0))
+    })?;
+    let available = fixture.epoch.geometry().available_cluster_count().as_u64();
+    let extension = fixture.mutate(|pass| {
+        let selected = pass.file(file)?;
+        pass.extend_file_for_payload(
+            selected,
+            FileOffset::ZERO,
+            FileSize::from_bytes(1),
+            FileAllocationSize::from_bytes((available + 16) * BLOCK),
+        )
+    })?;
+    assert!(extension.reserved());
+    assert!(extension.mapped_end().bytes() > BLOCK);
+    assert!(extension.mapped_end().bytes() <= available * BLOCK);
+    fixture.remount()?;
+    assert_eq!(
+        fixture.epoch.geometry().available_cluster_count().as_u64(),
+        0
+    );
+    assert_eq!(
+        fixture
+            .read(|pass| pass.load_node_metadata(NodeId::File(file)))?
+            .size()
+            .bytes(),
+        1
+    );
     Ok(())
 }

@@ -35,6 +35,30 @@ use alloc::vec::Vec;
 
 use super::*;
 
+/// Storage behind the new end of file that [`MutationResolvePass::extend_file_for_payload`]
+/// left mapped.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PayloadExtension {
+    /// End of the storage that continues without a gap from the new end of file on.
+    mapped_end: FileSize,
+    /// Whether the extension itself mapped storage behind the new end of file.
+    reserved: bool,
+}
+
+impl PayloadExtension {
+    /// Returns the greatest size that the file can reach without another allocation.
+    #[must_use]
+    pub const fn mapped_end(self) -> FileSize {
+        self.mapped_end
+    }
+
+    /// Reports whether the extension mapped storage that a trim must release if it stays unused.
+    #[must_use]
+    pub const fn reserved(self) -> bool {
+        self.reserved
+    }
+}
+
 /// Treatment of whole blocks covered by a zero write. Partial blocks retain their mapping.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ZeroRangeAllocation {
@@ -672,6 +696,75 @@ impl MutationResolvePass<'_, '_, '_> {
             }
         }
         Ok(())
+    }
+
+    /// Maps up to `reserve` bytes behind `eof` to unwritten storage for later growth. The
+    /// reservation is optional, so it ends where free space or the representable size does.
+    /// Returns whether it mapped any block.
+    /// # Errors
+    /// Returns range arithmetic, allocation accounting or extent insertion failures.
+    fn reserve_growth(
+        &mut self,
+        tree: &mut MutableExtentTree,
+        eof: FileSize,
+        reserve: FileAllocationSize,
+    ) -> Result<bool> {
+        let superblock = self.mutation.volume.superblock;
+        let end = eof
+            .bytes()
+            .checked_add(reserve.bytes())
+            .ok_or(Error::ArithmeticOverflow)?;
+        if superblock
+            .inode_data_encoding()
+            .encode_file_size(FileSize::from_bytes(end))
+            .is_err()
+        {
+            return Ok(false);
+        }
+        let mut reserved = false;
+        let block_size = u64::from(superblock.block_size().bytes());
+        let blocks = round_up_div(end, block_size)?;
+        for block in round_up_div(eof.bytes(), block_size)?..blocks {
+            let logical = LogicalBlock::try_from(block)?;
+            if !matches!(tree.map_logical(logical), BlockMapping::Hole) {
+                continue;
+            }
+            let upcoming = blocks.checked_sub(block).ok_or(Error::ArithmeticOverflow)?;
+            match self.mutation.allocate_extent_block(tree, logical, upcoming) {
+                Ok(physical) => tree.insert_uninitialized(logical, physical)?,
+                Err(Error::NoSpace) => break,
+                Err(error) => return Err(error),
+            }
+            reserved = true;
+        }
+        Ok(reserved)
+    }
+
+    /// Finds how far mapped storage continues without a gap from `eof` on. Returns `eof` when no
+    /// larger representable size is covered.
+    /// # Errors
+    /// Returns range arithmetic failures.
+    fn mapped_growth_end(&self, tree: &MutableExtentTree, eof: FileSize) -> Result<FileSize> {
+        let superblock = self.mutation.volume.superblock;
+        let block_size = u64::from(superblock.block_size().bytes());
+        let mut mapped = eof
+            .bytes()
+            .checked_div(block_size)
+            .ok_or(Error::InvalidSuperblock)?;
+        for extent in tree.extents() {
+            if extent.logical_start().as_u64() <= mapped {
+                mapped = mapped.max(extent.end_logical());
+            }
+        }
+        let end = mapped
+            .checked_mul(block_size)
+            .map(FileSize::from_bytes)
+            .ok_or(Error::ArithmeticOverflow)?;
+        let representable = superblock
+            .inode_data_encoding()
+            .encode_file_size(end)
+            .is_ok();
+        Ok(if representable { eof.max(end) } else { eof })
     }
 
     /// Sets block-rounded allocated storage while preserving EOF and existing visible payload.
@@ -1440,13 +1533,16 @@ impl MutationResolvePass<'_, '_, '_> {
     /// conversion, zeroing initialized storage and updating privileges, size and timestamps
     /// can also fail.
     pub fn extend_file(&mut self, file: TransactionFile, new_size: FileSize) -> Result<()> {
-        self.extend_file_storage(file, new_size, None)
+        self.extend_file_storage(file, new_size, None).map(|_| ())
     }
 
     /// Extends a file over the end of `payload_start..new_size` for bytes that the caller writes
     /// afterwards. The whole new range reads as zeroes until then, also after a crash. Holes in
     /// the payload range receive unwritten storage, so those writes need no further clusters for
     /// data; a gap before the payload stays sparse. A file that remains inline needs no storage.
+    ///
+    /// Up to `reserve` further bytes receive unwritten storage behind the new end of file, as far
+    /// as space permits. [`Self::trim_file_allocation`] releases what later growth leaves unused.
     ///
     /// # Errors
     /// Rejects a payload start at or beyond the new size, and otherwise fails as
@@ -1456,14 +1552,16 @@ impl MutationResolvePass<'_, '_, '_> {
         file: TransactionFile,
         payload_start: FileOffset,
         new_size: FileSize,
-    ) -> Result<()> {
+        reserve: FileAllocationSize,
+    ) -> Result<PayloadExtension> {
         if payload_start.bytes() >= new_size.bytes() {
             return Err(Error::InvalidWriteRange);
         }
-        self.extend_file_storage(file, new_size, Some(payload_start))
+        self.extend_file_storage(file, new_size, Some((payload_start, reserve)))
     }
 
-    /// Moves EOF forward and reserves storage from `payload_start` when one is given.
+    /// Moves EOF forward. A payload start reserves storage from there, and its companion a
+    /// further reservation behind EOF. Without a payload, reports no storage behind EOF.
     /// # Errors
     /// Propagates size and payload policy, inline conversion, zeroing, allocation and inode
     /// staging failures.
@@ -1471,8 +1569,12 @@ impl MutationResolvePass<'_, '_, '_> {
         &mut self,
         file: TransactionFile,
         new_size: FileSize,
-        payload_start: Option<FileOffset>,
-    ) -> Result<()> {
+        payload: Option<(FileOffset, FileAllocationSize)>,
+    ) -> Result<PayloadExtension> {
+        let mut extension = PayloadExtension {
+            mapped_end: new_size,
+            reserved: false,
+        };
         self.edit(|pass| {
             let encoded_size = pass
                 .mutation
@@ -1483,7 +1585,7 @@ impl MutationResolvePass<'_, '_, '_> {
             let (edit, mut raw_inode) = pass.mutation.edit_live_inode(file.inode())?;
             let mut inode = raw_inode.parse()?;
             pass.require_file_size_mutation(&inode)?;
-            if payload_start.is_some() {
+            if payload.is_some() {
                 pass.require_file_data_mutation(&inode)?;
             }
             if new_size < inode.size() {
@@ -1514,7 +1616,7 @@ impl MutationResolvePass<'_, '_, '_> {
                         pass.mutation
                             .inode_updates
                             .finish_edit(edit, raw_inode.into())?;
-                        return Ok(());
+                        return Ok(extension);
                     }
                     true
                 } else {
@@ -1535,8 +1637,10 @@ impl MutationResolvePass<'_, '_, '_> {
                     FileOffset::from_bytes(inode.size().bytes()),
                     FileOffset::from_bytes(new_size.bytes()),
                 )?;
-                if let Some(start) = payload_start {
+                if let Some((start, reserve)) = payload {
                     pass.reserve_holes(&mut tree, start, new_size.bytes())?;
+                    extension.reserved = pass.reserve_growth(&mut tree, new_size, reserve)?;
+                    extension.mapped_end = pass.mapped_growth_end(&tree, new_size)?;
                     pass.mutation.stage_extent_tree(&mut raw_inode, tree)?;
                 }
             }
@@ -1546,7 +1650,7 @@ impl MutationResolvePass<'_, '_, '_> {
             pass.mutation
                 .inode_updates
                 .finish_edit(edit, raw_inode.into())?;
-            Ok(())
+            Ok(extension)
         })
     }
 
