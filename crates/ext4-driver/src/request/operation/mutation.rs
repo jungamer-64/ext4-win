@@ -4,6 +4,7 @@ use super::*;
 use crate::request::create::CreateQuotaAdmission;
 
 mod accept;
+mod growth;
 mod retained_reclaim;
 pub(crate) use retained_reclaim::prepare_retained_reclaim;
 mod file_range;
@@ -100,6 +101,8 @@ enum PreparedMutationRequest {
     DataWrite {
         /// Stream access is rechecked on every resolution attempt.
         authority: crate::request::file_info::RegularFileDataAuthority,
+        /// Selected again before every resolution that owns no native gate yet.
+        route: crate::request::file_info::WriteRoute,
         /// Input bytes belong to this logical IRP across suspension and conflicts.
         snapshot: crate::request::file_info::WriteSnapshot,
     },
@@ -216,6 +219,7 @@ impl PreparedMutationRequest {
                 )
                 .map(|authority| Self::DataWrite {
                     authority,
+                    route: crate::request::file_info::WriteRoute::Staged,
                     snapshot: crate::request::file_info::WriteSnapshot::new(),
                 })
             }
@@ -588,6 +592,15 @@ enum MutationOperationState {
     CacheWriting {
         /// Cursor and successful byte count fixed before Cache Manager acceptance.
         publication: crate::request::file_info::PreparedWritePublication,
+    },
+    /// The published extension waits for its payload. The worker owns the IRP until it returns.
+    CopyingGrowth {
+        /// Cursor and successful byte count, released only after the cache has the payload.
+        publication: crate::request::file_info::PreparedWritePublication,
+        /// Payload start that a second attempt must keep.
+        start: ext4_core::FileOffset,
+        /// Epoch whose checkpoint the request must also await.
+        checkpoint: Option<ext4_core::EpochSequence>,
     },
     /// A journaled write waits for shared-cache flush and purge.
     CachePurging {
@@ -1265,6 +1278,14 @@ impl MutationRequestOperation {
                 }
             }
             (
+                MutationOperationState::CopyingGrowth {
+                    publication,
+                    start,
+                    checkpoint,
+                },
+                crate::irp::PassiveWorkCompletion::CopyGrowth { owned, result },
+            ) => self.finish_growth_copy(owned, publication, start, checkpoint, result, access),
+            (
                 MutationOperationState::CachePurging {
                     owned,
                     epoch,
@@ -1592,7 +1613,8 @@ impl MutationRequestOperation {
                     event,
                 }
             }
-            MutationOperationState::CacheWriting { .. } => {
+            MutationOperationState::CacheWriting { .. }
+            | MutationOperationState::CopyingGrowth { .. } => {
                 crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()
                     .bugcheck()
             }

@@ -159,6 +159,18 @@ impl MutationRequestOperation {
         }
     }
 
+    /// Admits another mutation of a request whose previous one is already published.
+    /// # Errors
+    /// Returns a revoked or exhausted mutation admission, and keeps the previous one.
+    pub(super) fn readmit(&mut self, access: &mut MountedVolumeAccess<'_>) -> DriverResult<()> {
+        let (ticket, activity) = access.admit_mutation()?;
+        self.ticket = ticket;
+        self._activity = activity;
+        // The new mutation may have to wait for freed clusters again.
+        self.awaited_releases = false;
+        Ok(())
+    }
+
     /// Starts the next bounded paging step only after the preceding one reached its home blocks.
     fn continue_paging(
         mut self: Box<Self>,
@@ -208,18 +220,13 @@ impl MutationRequestOperation {
         } else if let Some(error) = failure {
             return MutationStep::Transition(self.complete_error(owned, error));
         }
-        let (ticket, activity) = match access.admit_mutation() {
-            Ok(admission) => admission,
-            Err(error) => return MutationStep::Transition(self.complete_error(owned, error)),
-        };
+        if let Err(error) = self.readmit(access) {
+            return MutationStep::Transition(self.complete_error(owned, error));
+        }
         let epoch = match access.acquire_epoch() {
             Ok(epoch) => epoch,
             Err(error) => return MutationStep::Transition(self.complete_error(owned, error)),
         };
-        self.ticket = ticket;
-        self._activity = activity;
-        // Each step is a mutation of its own and may have to wait for freed clusters again.
-        self.awaited_releases = false;
         let resolve = MutationResolveOperation::new(access.mounted_profile());
         self.prepare_resolution(
             owned,
@@ -341,18 +348,24 @@ impl MutationRequestOperation {
                 });
             }
         }
-        let reset_node = if self.paging.is_none() {
-            self.pending_existing_create
+        let intent = match &publication.effect {
+            PendingDriverEffect::WriteGrowth(growth) => {
+                crate::state::StreamSizeIntent::CachedGrowth(growth.node)
+            }
+            _ if self.paging.is_none() => self
+                .pending_existing_create
                 .as_ref()
-                .and_then(|pending| pending.reset_target().map(|(node, _)| node))
-        } else {
-            None
+                .and_then(|pending| pending.reset_target())
+                .map_or(crate::state::StreamSizeIntent::Projected, |(node, _)| {
+                    crate::state::StreamSizeIntent::Reset(node)
+                }),
+            _ => crate::state::StreamSizeIntent::Projected,
         };
         let streams = match access.prepare_stream_publication(
             stream_metadata,
             size_changes,
             deletion,
-            reset_node,
+            intent,
             retained_origin,
             || requester_size_exclusion(&mut owned),
         ) {

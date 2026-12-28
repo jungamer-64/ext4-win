@@ -1773,7 +1773,7 @@ impl MountedVolumeAccess<'_> {
         updates: StreamMetadataUpdates,
         sizes: Option<PreparedStreamSizeChanges>,
         deletion: Option<PreparedStreamDeletion>,
-        reset: Option<NodeId>,
+        intent: StreamSizeIntent,
         retained_origin: Option<ext4_core::RetainedLinkIdentity>,
         requester: impl FnOnce() -> DriverResult<Option<NodeId>>,
     ) -> DriverResult<StreamPublicationPreparation> {
@@ -1788,7 +1788,7 @@ impl MountedVolumeAccess<'_> {
             updates,
             sizes,
             deletion,
-            reset,
+            intent,
             retained_origin,
             requester,
         )

@@ -15,6 +15,8 @@ pub(super) enum PendingDriverEffect {
     ExistingCreate,
     /// Write position was fully validated and prepared by resolve.
     Write(crate::request::file_info::PreparedWritePublication),
+    /// The extension is resolved, and its payload enters the cache after publication.
+    WriteGrowth(crate::request::file_info::PreparedWriteGrowth),
     /// Set-information driver state was fully allocated by resolve.
     SetFile(crate::request::file_info::SetFilePublication),
     /// Cleanup deletion notification and target were fully prepared by resolve.
@@ -102,6 +104,7 @@ impl PreparedDriverPublication {
             | PreparedDriverEffect::ReleaseAllocation
             | PreparedDriverEffect::ExistingCreate
             | PreparedDriverEffect::Write(_)
+            | PreparedDriverEffect::WriteGrowth(_)
             | PreparedDriverEffect::SetFile(_)
             | PreparedDriverEffect::Cleanup(_)
             | PreparedDriverEffect::VolumeLabel(_)
@@ -131,6 +134,7 @@ impl PreparedDriverPublication {
             | PreparedDriverEffect::ReleaseAllocation
             | PreparedDriverEffect::ExistingCreate
             | PreparedDriverEffect::Write(_)
+            | PreparedDriverEffect::WriteGrowth(_)
             | PreparedDriverEffect::SetFile(_)
             | PreparedDriverEffect::Cleanup(_)
             | PreparedDriverEffect::VolumeLabel(_)
@@ -153,6 +157,8 @@ pub(super) enum PreparedDriverEffect {
     ExistingCreate,
     /// Checked write cursor and completion.
     Write(crate::request::file_info::PreparedWritePublication),
+    /// Retained cache transfer that completes a published extension.
+    WriteGrowth(crate::request::file_info::PreparedWriteGrowth),
     /// Set-information publication.
     SetFile(crate::request::file_info::SetFilePublication),
     /// Cleanup deletion publication.
@@ -191,6 +197,7 @@ impl PendingDriverPublication {
             | PendingDriverEffect::ReleaseAllocation
             | PendingDriverEffect::PagingStep(_)
             | PendingDriverEffect::Write(_)
+            | PendingDriverEffect::WriteGrowth(_)
             | PendingDriverEffect::Cleanup(_) => Err(DriverError::InternalInvariantViolation),
         }
     }
@@ -214,6 +221,7 @@ impl PendingDriverPublication {
             }
             PendingDriverEffect::ExistingCreate => PreparedDriverEffect::ExistingCreate,
             PendingDriverEffect::Write(publication) => PreparedDriverEffect::Write(publication),
+            PendingDriverEffect::WriteGrowth(growth) => PreparedDriverEffect::WriteGrowth(growth),
             PendingDriverEffect::SetFile(publication) => PreparedDriverEffect::SetFile(publication),
             PendingDriverEffect::Cleanup(publication) => PreparedDriverEffect::Cleanup(publication),
             PendingDriverEffect::VolumeLabel(publication) => {
@@ -243,6 +251,7 @@ impl PreparedDriverEffect {
             Self::Cleanup(publication) => NameChange::Links(publication.link_changes()),
             Self::ExistingCreate
             | Self::Write(_)
+            | Self::WriteGrowth(_)
             | Self::ReleaseAllocation
             | Self::VolumeLabel(_)
             | Self::PagingStep(_)
@@ -263,7 +272,7 @@ impl PreparedDriverEffect {
                 crate::request::file_info::publish_allocation_release(request);
                 TopLevelCompletion::Normal(IrpCompletion::EMPTY)
             }
-            Self::PagingStep(_) => {
+            Self::PagingStep(_) | Self::WriteGrowth(_) => {
                 crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()
                     .bugcheck()
             }
@@ -425,6 +434,17 @@ impl PreparedPublication for MutationRequestOperation {
                         publication_failure,
                     }
                 }
+            }
+            PreparedDriverEffect::WriteGrowth(growth) => {
+                let checkpoint = (durability != ext4_core::MutationCompletionDurability::Accepted)
+                    .then(|| access.current_epoch_sequence());
+                return PublicationOutcome::Published(self.begin_growth_copy(
+                    owned,
+                    growth,
+                    &mut streams,
+                    checkpoint,
+                    publication_failure,
+                ));
             }
             effect => {
                 let completion = effect.publish(owned.request(), access, |access| {

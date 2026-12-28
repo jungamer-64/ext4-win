@@ -213,7 +213,14 @@ fn streams_for(
         reserved.node_metadata_updates(),
         access.volume_geometry().cluster_size(),
     )?;
-    match access.prepare_stream_publication(updates, None, None, None, retained, || Ok(None))? {
+    match access.prepare_stream_publication(
+        updates,
+        None,
+        None,
+        StreamSizeIntent::Projected,
+        retained,
+        || Ok(None),
+    )? {
         StreamPublicationPreparation::Ready(streams) => Ok(streams),
         StreamPublicationPreparation::SizeChange {
             stream,
@@ -235,7 +242,7 @@ fn streams_for(
                 updates,
                 plan.into_prepared()?,
                 deletion,
-                None,
+                StreamSizeIntent::Projected,
                 reserved.retained_origin(),
                 || Ok(None),
             )?
@@ -1879,8 +1886,14 @@ fn unmapped_growth_uses_one_reservation_and_is_published_when_accepted() -> Driv
                 reserved.node_metadata_updates(),
                 access.volume_geometry().cluster_size(),
             )?;
-            let StreamPublicationPreparation::Ready(streams) =
-                access.prepare_stream_publication(updates, None, None, None, None, || Ok(None))?
+            let StreamPublicationPreparation::Ready(streams) = access.prepare_stream_publication(
+                updates,
+                None,
+                None,
+                StreamSizeIntent::Projected,
+                None,
+                || Ok(None),
+            )?
             else {
                 return Err(DriverError::InternalInvariantViolation);
             };
@@ -1894,6 +1907,74 @@ fn unmapped_growth_uses_one_reservation_and_is_published_when_accepted() -> Driv
                 let mut data = [0_u8; 6];
                 pass.read_file(file, FileOffset::ZERO, &mut data)?;
                 assert_eq!(&data, b"abcdef");
+                Ok(())
+            })
+        })
+    })
+}
+
+/// A growth whose bytes follow through the cache publishes its size over unwritten storage and
+/// keeps other owners out until the copy ends.
+#[test]
+fn cached_growth_stays_exclusive_from_publication_until_its_copy_ends() -> DriverResult<()> {
+    with_fixture(|actor, disk| {
+        actor.with_access(|access| {
+            let file = create(access, disk, &Ext4Name::new(b"cached-growth")?, b"abc")?;
+            let node = NodeId::File(file);
+            let opened = open_recipient(access, disk, node)?;
+            let (ticket, _activity) = access.admit_mutation()?;
+            let (resolved, ()) = resolve(access, disk, ticket, |pass, _actor| {
+                let target = pass.file(file)?;
+                pass.extend_file_for_payload(
+                    target,
+                    FileOffset::from_bytes(5),
+                    ext4_core::FileSize::from_bytes(8),
+                )
+            })?;
+            let slot = access.reserve_epoch_publication()?;
+            let intent = access.grant_intent(ticket);
+            let reserved = access.reserve_mutation(resolved, intent)?;
+            let updates = StreamMetadataUpdates::try_new(
+                reserved.node_metadata_updates(),
+                access.volume_geometry().cluster_size(),
+            )?;
+            let StreamPublicationPreparation::Ready(mut streams) = access
+                .prepare_stream_publication(
+                    updates,
+                    None,
+                    None,
+                    StreamSizeIntent::CachedGrowth(node),
+                    None,
+                    || Ok(None),
+                )?
+            else {
+                return Err(DriverError::InternalInvariantViolation);
+            };
+            let (written, lease) = write_data(access, disk, reserved, &streams)?;
+            assert_eq!(opened.stream().stream_sizes()?.file_size(), 3);
+            assert!(matches!(
+                access.accept_mutation(
+                    written,
+                    lease,
+                    slot,
+                    &mut streams,
+                    NameChange::Invalidate
+                )?,
+                MutationAcceptance::Accepted(StreamProjectionOutcome::Complete)
+            ));
+            let copy = streams.take_growth(node)?;
+            assert!(streams.take_growth(node).is_err());
+            drop(streams);
+            assert_eq!(opened.stream().stream_sizes()?.file_size(), 8);
+            assert!(!opened.stream().stream_context.try_complete_empty_purge()?);
+            drop(copy);
+            assert!(opened.stream().stream_context.try_complete_empty_purge()?);
+            settle(access, disk)?;
+            // The bytes that a crash would keep from the cache read as zeroes.
+            read(access, disk, |pass, _actor| {
+                let mut data = [0xff_u8; 8];
+                pass.read_file(file, FileOffset::ZERO, &mut data)?;
+                assert_eq!(&data, b"abc\0\0\0\0\0");
                 Ok(())
             })
         })

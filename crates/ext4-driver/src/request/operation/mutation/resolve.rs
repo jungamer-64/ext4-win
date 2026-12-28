@@ -153,6 +153,21 @@ impl MutationRequestOperation {
         }
     }
 
+    /// Selects the driver publication that belongs to one resolved write.
+    fn resolved_write(
+        resolution: crate::request::file_info::WriteResolution,
+    ) -> DriverResolveDisposition {
+        use crate::request::file_info::WriteResolution;
+        let effect = match resolution {
+            WriteResolution::Complete(completion) => {
+                return DriverResolveDisposition::Complete(TopLevelCompletion::Normal(completion));
+            }
+            WriteResolution::Mutation(publication) => PendingDriverEffect::Write(publication),
+            WriteResolution::Growth(growth) => PendingDriverEffect::WriteGrowth(growth),
+        };
+        DriverResolveDisposition::Mutation(PendingDriverPublication::new(effect))
+    }
+
     /// Runs the concrete driver mutation surface inside one restart-local core pass.
     /// # Errors
     ///
@@ -174,12 +189,14 @@ impl MutationRequestOperation {
         }
         if let PreparedMutationRequest::DataWrite {
             authority,
+            route,
             snapshot,
         } = request
             && let Some(resolution) = crate::request::file_info::try_retained_write(
                 owned.request(),
                 mutation,
                 authority,
+                *route,
                 snapshot,
                 operations,
             )?
@@ -187,16 +204,7 @@ impl MutationRequestOperation {
             // Zero-link I/O has no namespace watch target and already applied the exact CCB
             // time policy in its private inode postimage. The linked metadata paths cannot
             // preserve its times or rediscover its obsolete name.
-            return Ok(match resolution {
-                crate::request::file_info::WriteResolution::Complete(completion) => {
-                    DriverResolveDisposition::Complete(TopLevelCompletion::Normal(completion))
-                }
-                crate::request::file_info::WriteResolution::Mutation(publication) => {
-                    DriverResolveDisposition::Mutation(PendingDriverPublication::new(
-                        PendingDriverEffect::Write(publication),
-                    ))
-                }
-            });
+            return Ok(Self::resolved_write(resolution));
         }
         let preservation = match request {
             PreparedMutationRequest::DataWrite {
@@ -268,24 +276,17 @@ impl MutationRequestOperation {
             }
             PreparedMutationRequest::DataWrite {
                 authority,
+                route,
                 snapshot,
-            } => {
-                match crate::request::file_info::write(
-                    owned.request(),
-                    mutation,
-                    authority,
-                    snapshot,
-                )? {
-                    crate::request::file_info::WriteResolution::Complete(completion) => Ok(
-                        DriverResolveDisposition::Complete(TopLevelCompletion::Normal(completion)),
-                    ),
-                    crate::request::file_info::WriteResolution::Mutation(publication) => {
-                        Ok(DriverResolveDisposition::Mutation(
-                            PendingDriverPublication::new(PendingDriverEffect::Write(publication)),
-                        ))
-                    }
-                }
-            }
+            } => crate::request::file_info::write(
+                owned.request(),
+                mutation,
+                authority,
+                *route,
+                snapshot,
+                operations,
+            )
+            .map(Self::resolved_write),
             PreparedMutationRequest::SetInformation(mapping) => {
                 match crate::request::file_info::set(
                     owned.request(),
@@ -548,11 +549,14 @@ impl MutationRequestOperation {
         } = attempt;
         if size_changes.is_none()
             && deletion.is_none()
-            && let PreparedMutationRequest::DataWrite { authority, .. } = &self.request
+            && let PreparedMutationRequest::DataWrite {
+                authority, route, ..
+            } = &mut self.request
         {
             let plan = match crate::request::file_info::prepare_write_cache_plan(
                 owned.request(),
                 authority,
+                *route,
                 access,
             ) {
                 Ok(plan) => plan,
@@ -560,6 +564,10 @@ impl MutationRequestOperation {
                     return MutationStep::Transition(self.complete_error(owned, error));
                 }
             };
+            *route = route.replan(matches!(
+                plan,
+                crate::request::file_info::WriteCachePlan::CachedGrowth
+            ));
             match plan {
                 crate::request::file_info::WriteCachePlan::Cached {
                     file_object,
@@ -584,7 +592,8 @@ impl MutationRequestOperation {
                         suspended: self,
                     });
                 }
-                crate::request::file_info::WriteCachePlan::Direct => {}
+                crate::request::file_info::WriteCachePlan::CachedGrowth
+                | crate::request::file_info::WriteCachePlan::Direct => {}
             }
         }
         if matches!(self.request, PreparedMutationRequest::SetInformation(_)) {
@@ -1172,6 +1181,16 @@ impl MutationRequestOperation {
                         None,
                         CreateAbortContinuation::Restart,
                     ));
+                }
+                Err(DriverError::PlanRevalidationRequired)
+                    if matches!(self.request, PreparedMutationRequest::DataWrite { .. }) =>
+                {
+                    // The end of file or the last name changed after the cache plan. Gates
+                    // prepared for that plan would suppress the next one.
+                    drop(pass);
+                    drop(size_changes);
+                    drop(deletion);
+                    return self.restart_resolution(owned, None, None, operations);
                 }
                 Err(error) => {
                     drop(pass);

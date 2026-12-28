@@ -185,8 +185,14 @@ impl RetainedReclaimOperation {
             access.volume_geometry().cluster_size(),
         )?;
         reserved.discard_node_metadata_updates();
-        let StreamPublicationPreparation::Ready(streams) =
-            access.prepare_stream_publication(metadata, None, None, None, None, || Ok(None))?
+        let StreamPublicationPreparation::Ready(streams) = access.prepare_stream_publication(
+            metadata,
+            None,
+            None,
+            crate::state::StreamSizeIntent::Projected,
+            None,
+            || Ok(None),
+        )?
         else {
             // A quiescent detached stream cannot require a new native size-change worker.
             return Err(DriverError::InternalInvariantViolation);

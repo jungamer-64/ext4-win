@@ -8,7 +8,7 @@ use super::{
 use crate::kernel::{
     fatal::KernelWideInconsistency,
     status::{DriverError, DriverResult},
-    stream::{SizeProjection, StreamMetadataPublication, StreamSizes},
+    stream::{GrowthPayload, SizeProjection, StreamMetadataPublication, StreamSizes},
 };
 use crate::memory::DriverVec;
 use core::ptr::NonNull;
@@ -51,11 +51,34 @@ impl StreamPublicationLease {
     }
 }
 
+/// What the resolving operation does to a stream beyond its projected final sizes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StreamSizeIntent {
+    /// The final sizes describe every native effect.
+    Projected,
+    /// An existing-file create discards this file's previous contents.
+    Reset(NodeId),
+    /// A write extends this file and copies its bytes into the cache after publication.
+    CachedGrowth(NodeId),
+}
+
+impl StreamSizeIntent {
+    /// The one stream that the operation singles out.
+    const fn node(self) -> Option<NodeId> {
+        match self {
+            Self::Projected => None,
+            Self::Reset(node) | Self::CachedGrowth(node) => Some(node),
+        }
+    }
+}
+
 /// Native work required by a final stream projection, independent of whether EOF changes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum StreamSizeChangeKind {
     /// Only changed cache dimensions require admission.
     Resize,
+    /// Growth whose payload enters the cache after publication. Cached pages stay valid.
+    Extend,
     /// A reset also excludes executable images and checks truncation at unchanged EOF.
     Reset,
 }
@@ -66,14 +89,27 @@ impl StreamSizeChangeKind {
         node: NodeId,
         current: StreamSizes,
         target: StreamSizes,
-        reset: Option<NodeId>,
+        intent: StreamSizeIntent,
     ) -> Option<Self> {
-        if reset == Some(node) {
+        if intent == StreamSizeIntent::Reset(node) {
             Some(Self::Reset)
-        } else if !current.same_cache_dimensions(target) {
-            Some(Self::Resize)
-        } else {
+        } else if current.same_cache_dimensions(target) {
             None
+        } else if intent == StreamSizeIntent::CachedGrowth(node)
+            && target.file_size() > current.file_size()
+        {
+            Some(Self::Extend)
+        } else {
+            Some(Self::Resize)
+        }
+    }
+
+    /// Where a growing stream's bytes go, or `None` for a gate that is more than a growth.
+    const fn growth_payload(self) -> Option<GrowthPayload> {
+        match self {
+            Self::Resize => Some(GrowthPayload::Device),
+            Self::Extend => Some(GrowthPayload::Cached),
+            Self::Reset => None,
         }
     }
 
@@ -81,6 +117,7 @@ impl StreamSizeChangeKind {
     fn operation(self, sizes: StreamSizes) -> crate::kernel::section::SectionMutationOperation {
         match self {
             Self::Resize => crate::kernel::section::SectionMutationOperation::Resize(sizes),
+            Self::Extend => crate::kernel::section::SectionMutationOperation::Extend,
             Self::Reset => crate::kernel::section::SectionMutationOperation::Reset(sizes),
         }
     }
@@ -105,10 +142,10 @@ fn select_size_gate(
     node: NodeId,
     current: StreamSizes,
     target: StreamSizes,
-    reset: Option<NodeId>,
+    intent: StreamSizeIntent,
     requester: Option<NodeId>,
 ) -> DriverResult<Option<(StreamSizeChangeKind, SizeGatePreparation)>> {
-    let Some(kind) = StreamSizeChangeKind::select(node, current, target, reset) else {
+    let Some(kind) = StreamSizeChangeKind::select(node, current, target, intent) else {
         return Ok(None);
     };
     if requester != Some(node) {
@@ -158,7 +195,7 @@ impl StreamSizeChangeLease {
         section: crate::kernel::section::SealedSectionMutation,
     ) -> PreparedStreamSizeChange {
         PreparedStreamSizeChange {
-            exclusion: SizeChangeExclusion::Sealed { _permit: section },
+            exclusion: SizeChangeExclusion::Sealed { permit: section },
             stream: self.stream,
             node: self.node,
             target_sizes: self.target_sizes,
@@ -256,6 +293,37 @@ impl PreparedStreamSizeChanges {
     }
 }
 
+/// Exclusion of one published extension whose payload has not reached the cache yet.
+///
+/// Ordinary owners stay out until it is dropped, so no request observes the new range early.
+#[derive(Debug)]
+pub(crate) struct StreamGrowthCopy {
+    /// Unique section authority, released before the stream lease. Paging is admissible.
+    section: crate::kernel::section::SectionPreparation,
+    /// Keeps the extended stream live through the native copy.
+    stream: StreamCacheLease,
+}
+
+impl StreamGrowthCopy {
+    /// Copies the captured payload through the FILE_OBJECT that `file` retains.
+    /// # Errors
+    /// Rejects a mismatched request, file or stream. Cache setup, media admission and the native
+    /// copy can also fail, after which the extended range still reads as zeroes.
+    pub(crate) fn execute(
+        &self,
+        file: &super::FileObjectCacheLease,
+        request: crate::irp::PendingIrpLease<'_>,
+        offset: i64,
+        length: usize,
+    ) -> DriverResult<()> {
+        let transfer = file.write_transfer(request, length)?;
+        self.stream
+            .stream()
+            .stream_context
+            .copy_growth(&self.section, offset, transfer)
+    }
+}
+
 /// Metadata and the exact gates admitted for it before acceptance.
 #[derive(Debug)]
 pub(crate) struct PreparedStreamPublication {
@@ -275,6 +343,29 @@ impl PreparedStreamPublication {
         self.retained
             .as_ref()
             .map(ReservedRetainedRecipient::origin)
+    }
+
+    /// Keeps the exclusion of this published extension for the copy of its payload.
+    /// # Errors
+    /// Returns an invariant violation if no sealed growth gate covers the node.
+    pub(crate) fn take_growth(&mut self, node: NodeId) -> DriverResult<StreamGrowthCopy> {
+        let change = self
+            .size_changes
+            .as_mut()
+            .and_then(|changes| {
+                let index = changes.prepared.iter().position(|change| {
+                    change.node == node && change.kind == StreamSizeChangeKind::Extend
+                })?;
+                changes.prepared.swap_remove(index)
+            })
+            .ok_or(DriverError::InternalInvariantViolation)?;
+        let SizeChangeExclusion::Sealed { permit } = change.exclusion else {
+            return Err(DriverError::InternalInvariantViolation);
+        };
+        Ok(StreamGrowthCopy {
+            section: permit.unseal()?,
+            stream: change.stream,
+        })
     }
 
     /// Moves the unique reservation to the actor publication consumer.
@@ -306,7 +397,7 @@ enum SizeChangeExclusion {
     /// Unique section release authority retained through size publication.
     Sealed {
         /// Released when the gate ends, before the stream retention lease.
-        _permit: crate::kernel::section::SealedSectionMutation,
+        permit: crate::kernel::section::SealedSectionMutation,
     },
     /// The synchronous paging end-of-file requester owns the main resource until its IRP
     /// completes, and the operation retains that IRP beyond this gate. Its own ownership
@@ -336,11 +427,13 @@ impl PreparedStreamSizeChange {
         self.stream.retained.owner
     }
 
-    /// Returns whether this gate protects the exact final stream projection.
+    /// Returns whether this gate protects the final stream projection. A growth gate performed no
+    /// work for one particular size, so it covers every growth of its stream.
     fn matches(&self, node: NodeId, target_sizes: StreamSizes, kind: StreamSizeChangeKind) -> bool {
         self.node == node
-            && self.target_sizes.same_cache_dimensions(target_sizes)
             && self.kind == kind
+            && (kind == StreamSizeChangeKind::Extend
+                || self.target_sizes.same_cache_dimensions(target_sizes))
     }
 }
 
@@ -471,7 +564,7 @@ fn size_gate_capacity(
 }
 
 impl FileControlBlockLedger {
-    /// Preallocates every live regular-file gate implied by the final size projection and reset intent.
+    /// Preallocates every live regular-file gate implied by the final size projection and intent.
     ///
     /// Directory and symbolic-link metadata publications do not participate in mapped data-file
     /// truncation. A regular-file FCB that is not currently resident needs no native gate; future
@@ -490,10 +583,10 @@ impl FileControlBlockLedger {
         &self,
         updates: &StreamMetadataUpdates,
         deletion: Option<NodeId>,
-        reset: Option<NodeId>,
+        intent: StreamSizeIntent,
         requester: Option<NodeId>,
     ) -> DriverResult<StreamSizeChangePlan> {
-        if let Some(node) = reset
+        if let Some(node) = intent.node()
             && (!matches!(node, NodeId::File(_))
                 || deletion == Some(node)
                 || !updates.nodes.iter().any(|update| update.node() == node))
@@ -501,7 +594,9 @@ impl FileControlBlockLedger {
             return Err(DriverError::InternalInvariantViolation);
         }
         if let Some(node) = requester
-            && (!matches!(node, NodeId::File(_)) || deletion == Some(node) || reset == Some(node))
+            && (!matches!(node, NodeId::File(_))
+                || deletion == Some(node)
+                || intent.node() == Some(node))
         {
             return Err(DriverError::InternalInvariantViolation);
         }
@@ -554,7 +649,7 @@ impl FileControlBlockLedger {
                     update.node(),
                     current,
                     update.sizes(),
-                    reset,
+                    intent,
                     requester,
                 ) {
                     Ok(Some(gate)) => gate,
@@ -630,7 +725,7 @@ impl FileControlBlockLedger {
         updates: StreamMetadataUpdates,
         mut sizes: Option<PreparedStreamSizeChanges>,
         deletion: Option<PreparedStreamDeletion>,
-        reset: Option<NodeId>,
+        intent: StreamSizeIntent,
         retained_origin: Option<ext4_core::RetainedLinkIdentity>,
         requester: impl FnOnce() -> DriverResult<Option<NodeId>>,
     ) -> DriverResult<StreamPublicationPreparation> {
@@ -642,19 +737,24 @@ impl FileControlBlockLedger {
         }
         let deletion_node = deletion.as_ref().map(PreparedStreamDeletion::node);
         if let Some(prepared) = sizes.as_ref()
-            && !self.prepared_stream_size_changes_match(&updates, prepared, deletion_node, reset)?
+            && !self.prepared_stream_size_changes_match(
+                &updates,
+                prepared,
+                deletion_node,
+                intent,
+            )?
         {
             drop(sizes.take());
         }
         if sizes.is_none() {
             let mut plan =
-                self.prepare_stream_size_changes(&updates, deletion_node, reset, requester()?)?;
+                self.prepare_stream_size_changes(&updates, deletion_node, intent, requester()?)?;
             // The ledger lock has been released. Preserve the plan's acquisition order
             // even if a later stream needs worker reentry and a fresh resolution.
             while let Some(lease) = plan.next() {
                 let context = &lease.stream.stream().stream_context;
-                if lease.kind == StreamSizeChangeKind::Resize
-                    && let Some(section) = context.try_seal_unmapped_growth(lease.target_sizes)?
+                if let Some(payload) = lease.kind.growth_payload()
+                    && let Some(section) = context.try_seal_growth(lease.target_sizes, payload)?
                 {
                     plan.record_completion(lease.sealed(section))?;
                     continue;
@@ -697,7 +797,7 @@ impl FileControlBlockLedger {
         updates: &StreamMetadataUpdates,
         prepared: &PreparedStreamSizeChanges,
         deletion: Option<NodeId>,
-        reset: Option<NodeId>,
+        intent: StreamSizeIntent,
     ) -> DriverResult<bool> {
         if prepared
             .prepared
@@ -722,7 +822,7 @@ impl FileControlBlockLedger {
             }
             .stream_sizes()?;
             let Some(kind) =
-                StreamSizeChangeKind::select(update.node(), current, update.sizes(), reset)
+                StreamSizeChangeKind::select(update.node(), current, update.sizes(), intent)
             else {
                 continue;
             };
@@ -943,39 +1043,58 @@ mod size_gate_tests {
         let (small, large) = (sizes(4_096)?, sizes(65_536)?);
         // Selection depends only on stream identity; the plan restricts gates to regular files.
         let node = NodeId::Directory(DirectoryNodeId::ROOT);
+        let projected = StreamSizeIntent::Projected;
         assert_eq!(
-            select_size_gate(node, small, small, None, Some(node)),
+            select_size_gate(node, small, small, projected, Some(node)),
             Ok(None)
         );
         assert_eq!(
-            select_size_gate(node, small, large, None, Some(node)),
+            select_size_gate(node, small, large, projected, Some(node)),
             Ok(Some((
                 StreamSizeChangeKind::Resize,
                 SizeGatePreparation::Requester
             )))
         );
         assert_eq!(
-            select_size_gate(node, large, small, None, Some(node)),
+            select_size_gate(node, large, small, projected, Some(node)),
             Err(DriverError::InternalInvariantViolation)
         );
         assert_eq!(
-            select_size_gate(node, small, small, Some(node), Some(node)),
+            select_size_gate(
+                node,
+                small,
+                small,
+                StreamSizeIntent::Reset(node),
+                Some(node)
+            ),
             Err(DriverError::InternalInvariantViolation)
         );
         for target in [small, large] {
             assert_eq!(
-                select_size_gate(node, large, target, None, None),
+                select_size_gate(node, large, target, projected, None),
                 Ok((target != large)
                     .then_some((StreamSizeChangeKind::Resize, SizeGatePreparation::Driver)))
             );
         }
         assert_eq!(
-            select_size_gate(node, small, small, Some(node), None),
+            select_size_gate(node, small, small, StreamSizeIntent::Reset(node), None),
             Ok(Some((
                 StreamSizeChangeKind::Reset,
                 SizeGatePreparation::Driver
             )))
         );
+        // Only the growing direction keeps cached pages valid.
+        let growth = StreamSizeIntent::CachedGrowth(node);
+        for (current, target, kind) in [
+            (small, large, Some(StreamSizeChangeKind::Extend)),
+            (large, small, Some(StreamSizeChangeKind::Resize)),
+            (large, large, None),
+        ] {
+            assert_eq!(
+                select_size_gate(node, current, target, growth, None),
+                Ok(kind.map(|kind| (kind, SizeGatePreparation::Driver)))
+            );
+        }
         Ok(())
     }
 }

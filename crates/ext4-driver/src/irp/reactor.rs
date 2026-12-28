@@ -1912,12 +1912,20 @@ impl CompletionReactor {
                     transition =
                         match self.with_mounted_access(|access| publication.publish(access)) {
                             PublicationOutcome::Published(next) => {
-                                // Retirement releases the same authority for a finished operation.
-                                if !matches!(
-                                    next,
-                                    OperationTransition::Complete(_) | OperationTransition::Retired
-                                ) {
-                                    self.release_published_authority(index);
+                                match &next {
+                                    // Retirement releases the same authority for a finished
+                                    // operation.
+                                    OperationTransition::Complete(_)
+                                    | OperationTransition::Retired => {}
+                                    // The worker still uses the handle, whose cleanup must follow.
+                                    OperationTransition::SubmitPassiveWork { .. } => {
+                                        self.release_published_intent(index);
+                                    }
+                                    _ => {
+                                        self.release_published_intent(index);
+                                        self.release_handle_lane(index);
+                                        self.grant_all_handle_turns();
+                                    }
                                 }
                                 next
                             }
@@ -1976,13 +1984,11 @@ impl CompletionReactor {
 
     /// Lets other requests use what a published mutation protected, while the mutation itself
     /// still waits for durability.
-    fn release_published_authority(&self, index: usize) {
+    fn release_published_intent(&self, index: usize) {
         self.release_intent(index);
         self.retire_cancel_slot(index);
-        self.release_handle_lane(index);
         self.grant_available_intents();
         self.grant_all_available_waits();
-        self.grant_all_handle_turns();
     }
 
     /// Ends the charge only when no continuation or lower completion retains this slot.

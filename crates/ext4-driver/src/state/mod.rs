@@ -89,9 +89,9 @@ pub(crate) use file_control_block_ledger::{
     PagingStreamLease, PreparedFileReplacement, PreparedStreamCacheDrain, PreparedStreamDeletion,
     PreparedStreamPublication, PreparedStreamRelocation, PreparedStreamSizeChange,
     PreparedStreamSizeChanges, PreparedStreamWriteOpen, RegularFileBacking, RetainedStreamLoan,
-    StreamCacheLease, StreamDeletionLease, StreamFreezeLease, StreamPublicationPreparation,
-    StreamRelocationLease, StreamSizeChangeLease, StreamSizeChangePlan, StreamWriteOpenLease,
-    VolumeLockStreamDrainLease,
+    StreamCacheLease, StreamDeletionLease, StreamFreezeLease, StreamGrowthCopy,
+    StreamPublicationPreparation, StreamRelocationLease, StreamSizeChangeLease,
+    StreamSizeChangePlan, StreamSizeIntent, StreamWriteOpenLease, VolumeLockStreamDrainLease,
 };
 use file_control_block_ledger::{FileControlBlockLedger, FileControlBlockShareCheck};
 use file_object_shares::{DeleteSharing, FileObjectShares, HandleRelease};

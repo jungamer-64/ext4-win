@@ -284,6 +284,7 @@ mod tests {
         }
         for request in [
             PreparedMutationRequest::DataWrite {
+                route: crate::request::file_info::WriteRoute::Staged,
                 authority: crate::request::file_info::RegularFileDataAuthority::Handle,
                 snapshot: crate::request::file_info::WriteSnapshot::new(),
             },

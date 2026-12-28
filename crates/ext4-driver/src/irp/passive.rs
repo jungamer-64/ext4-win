@@ -14,7 +14,7 @@ use crate::kernel::status::{DriverError, DriverResult};
 use crate::state::{
     CompletedVolumeLockStreamDrain, FileObjectCacheLease, PreparedStreamDeletion,
     PreparedStreamSizeChange, PreparedStreamWriteOpen, StreamCacheLease, StreamDeletionLease,
-    StreamSizeChangeLease, StreamWriteOpenLease, VolumeLockStreamDrainLease,
+    StreamGrowthCopy, StreamSizeChangeLease, StreamWriteOpenLease, VolumeLockStreamDrainLease,
 };
 
 #[cfg(not(test))]
@@ -102,6 +102,19 @@ pub(crate) enum PassiveWork {
         length: usize,
         /// Remaining native admission attempts, retained through media verification.
         native_admission: super::scheduler::NativeAdmissionBudget,
+    },
+    /// Copy the payload of one published extension into Cache Manager.
+    CopyGrowth {
+        /// Keeps other owners out of the new range. Drops before the leases it depends on.
+        exclusion: StreamGrowthCopy,
+        /// Stream retained independently from the handle CCB.
+        file_object: FileObjectCacheLease,
+        /// Sole completion owner retains the captured input through worker execution.
+        owned: super::OwnedIrp,
+        /// Signed Windows byte offset validated before the extension was published.
+        offset: i64,
+        /// Exact accepted byte count on success.
+        length: usize,
     },
     /// Flush every dirty cached page for one stream.
     Flush {
@@ -226,6 +239,13 @@ pub(crate) enum PassiveWorkCompletion {
         /// Acceptance outcome; failure does not publish a successful byte count.
         result: DriverResult<()>,
     },
+    /// Copy status of a published extension.
+    CopyGrowth {
+        /// Completion authority returned only after native buffer access ends.
+        owned: super::OwnedIrp,
+        /// Failure leaves the extension in place without its bytes.
+        result: DriverResult<()>,
+    },
     /// Dirty-page flush status.
     Flush(DriverResult<()>),
     /// Native references were released or prevented a detached stream drain.
@@ -322,6 +342,7 @@ impl PassiveWork {
             | Self::Mdl { .. }
             | Self::Read { .. }
             | Self::Write { .. }
+            | Self::CopyGrowth { .. }
             | Self::Flush { .. }
             | Self::DrainRetained(_)
             | Self::CloseWriteback { .. }
@@ -412,6 +433,16 @@ impl PassiveWork {
             oplock,
             cache,
             owned,
+        }
+    }
+
+    /// Selects the system queue. Workers that wait for a section exclusion can occupy every
+    /// thread of the delayed queue, and only this copy releases the exclusion they wait for.
+    #[cfg(not(test))]
+    const fn queue_type(&self) -> wdk_sys::WORK_QUEUE_TYPE {
+        match self {
+            Self::CopyGrowth { .. } => wdk_sys::_WORK_QUEUE_TYPE::CriticalWorkQueue,
+            _ => wdk_sys::_WORK_QUEUE_TYPE::DelayedWorkQueue,
         }
     }
 
@@ -520,6 +551,18 @@ impl PassiveWork {
                 }
                 PassiveWorkCompletion::Write { owned, result }
             }
+            Self::CopyGrowth {
+                exclusion,
+                file_object,
+                mut owned,
+                offset,
+                length,
+            } => {
+                let result = exclusion.execute(&file_object, owned.request(), offset, length);
+                // Readers of the new range need not wait for the actor to complete the request.
+                drop(exclusion);
+                PassiveWorkCompletion::CopyGrowth { owned, result }
+            }
             Self::Flush { stream } => PassiveWorkCompletion::Flush(stream.flush()),
             Self::DrainRetained(mut streams) => PassiveWorkCompletion::DrainRetained((|| {
                 while let Some(stream) = streams.pop() {
@@ -600,6 +643,10 @@ impl PassiveWork {
                 owned,
                 result: Err(error),
             },
+            Self::CopyGrowth { owned, .. } => PassiveWorkCompletion::CopyGrowth {
+                owned,
+                result: Err(error),
+            },
             Self::DrainRetained(_) => PassiveWorkCompletion::DrainRetained(Err(error)),
             Self::Flush { .. } => PassiveWorkCompletion::Flush(Err(error)),
             Self::CloseWriteback { .. } => PassiveWorkCompletion::CloseWriteback(Err(error)),
@@ -628,6 +675,7 @@ impl PassiveWork {
             | Self::NotifyVolume { .. }
             | Self::CloseExternalJournal(_)
             | Self::Write { .. }
+            | Self::CopyGrowth { .. }
             | Self::Mdl { .. }
             | Self::ReleaseHandle { .. }) => super::reactor::CompletionEvent::PassiveCompleted(
                 work.failed(DriverError::from(ext4_core::Error::OperationCancelled)),
@@ -811,10 +859,6 @@ impl PassiveWorkEnvelope {
     }
 
     /// Consumes ordinary work before submission; finalization reserves are non-cancellable.
-    #[expect(
-        clippy::boxed_local,
-        reason = "consume the prepared work allocation in place so its worker lifetime is released without copying the entire envelope onto the kernel stack"
-    )]
     pub(super) fn cancel_before_queue(
         mut envelope: Box<Self>,
     ) -> (PassiveWork, PassiveContinuation) {
@@ -840,6 +884,10 @@ impl PassiveWorkEnvelope {
         else {
             KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
         };
+        let PassiveState::Prepared(_, work) = &envelope.state else {
+            KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
+        };
+        let queue_type = work.queue_type();
         let work_item = work_item.0;
         let raw = Box::into_raw(envelope);
         unsafe {
@@ -847,7 +895,7 @@ impl PassiveWorkEnvelope {
             ffi::IoQueueWorkItem(
                 work_item.as_ptr(),
                 Some(passive_work_item),
-                wdk_sys::_WORK_QUEUE_TYPE::DelayedWorkQueue,
+                queue_type,
                 raw.cast::<c_void>(),
             );
         }

@@ -16,7 +16,7 @@ use super::ffi::ext4win_stream_get_sizes;
 use super::paging_file::PagingFileReservation;
 use super::section::{
     PurgeFailurePolicy, ScanSectionChange, SealedSectionMutation, SectionMutationOperation,
-    SectionSynchronization,
+    SectionPreparation, SectionSynchronization,
 };
 #[cfg(test)]
 use super::storage_admission::MediaState;
@@ -206,6 +206,15 @@ impl StreamMetadata {
 /// committed, so no journaled metadata change has to accompany the data.
 pub(super) const fn cached_write_ready(cached_writable_data: u32, attributes: u32) -> bool {
     cached_writable_data != 0 && attributes & wdk_sys::FILE_ATTRIBUTE_ARCHIVE != 0
+}
+
+/// Where the bytes of a growing stream enter it, which decides whether cached pages stay valid.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum GrowthPayload {
+    /// The device receives them, or the extension carries none. Cached pages must leave first.
+    Device,
+    /// The cache receives them after the new end of file is published.
+    Cached,
 }
 
 /// Thread that brings the Cache Manager to a changed native stream size.
@@ -1545,6 +1554,114 @@ impl NodeStream {
         Err(DriverError::NotSupported)
     }
 
+    /// Copies the payload of a published extension while `exclusion` still keeps every ordinary
+    /// owner out, so no request observes the new range before its bytes are in the cache.
+    ///
+    /// The Cache Manager admitted the write before the extension was resolved. Paging must be
+    /// admissible, because a copy that starts or ends inside a page faults that page in.
+    /// # Errors
+    ///
+    /// Rejects an exclusion of another stream and a range beyond the published end of file. Cache
+    /// setup, media admission and the native copy can also fail. Host tests do not copy.
+    #[cfg_attr(
+        not(test),
+        expect(
+            unsafe_code,
+            reason = "the exclusion owner acquires the main resource directly and copies the sealed requestor mapping through the SEH-protected boundary"
+        )
+    )]
+    pub(crate) fn copy_growth(
+        &self,
+        exclusion: &SectionPreparation,
+        _offset: i64,
+        transfer: crate::irp::CacheWriteTransfer<'_>,
+    ) -> DriverResult<()> {
+        if !exclusion.excludes(self.sections.get()) {
+            return Err(DriverError::InternalInvariantViolation);
+        }
+        let _length =
+            u32::try_from(transfer.length()).map_err(|_| DriverError::InvalidBufferSize)?;
+        let _input = transfer
+            .address()
+            .ok_or(DriverError::InternalInvariantViolation)?;
+        #[cfg(not(test))]
+        {
+            self.trace.record(
+                OperationalPath::CachedWrite,
+                STATUS_SUCCESS,
+                OperationalOutcome::Selected,
+            );
+            let result = (|| {
+                let _main = unsafe {
+                    // SAFETY: This passive worker owns no stream resource. Ordinary admission
+                    // would wait for the exclusion that it holds itself.
+                    self.main_resource()?.acquire_exclusive()
+                }
+                .map_err(|_| DriverError::InternalInvariantViolation)?;
+                self.ensure_cache_admission(true)?;
+                super::cache_transfer::validate_copy_range(
+                    _offset,
+                    _length,
+                    self.sizes()?.file_size(),
+                )?;
+                cache_status(unsafe {
+                    // SAFETY: The cache lease retains this exact stream and FILE_OBJECT, and this
+                    // thread owns MainResource exclusively through the SEH-protected Cc entry.
+                    ext4win_stream_cache_map_initialize(
+                        self.header.as_ptr(),
+                        transfer.file_object().as_ptr(),
+                    )
+                })?;
+                self.sections
+                    .get()
+                    .accept_cached_write(super::time::current_windows_ticks());
+                cache_status(unsafe {
+                    // SAFETY: The sealed transfer retains its readable mapping and file; the end
+                    // of file cannot change under MainResource, and C owns SEH status capture.
+                    ext4win_cc_copy_write(
+                        transfer.file_object().as_ptr(),
+                        _offset,
+                        _length,
+                        _input.as_ptr().cast(),
+                    )
+                })
+            })();
+            self.trace
+                .record_result(OperationalPath::CachedWrite, &result);
+            result
+        }
+        #[cfg(test)]
+        Err(DriverError::NotSupported)
+    }
+
+    /// Asks the Cache Manager once, without waiting, whether it accepts `length` more dirty bytes.
+    /// The reactor may ask, because the answer needs neither paging nor a stream resource.
+    #[cfg_attr(
+        not(test),
+        expect(
+            unsafe_code,
+            reason = "the active request retains the FILE_OBJECT that CcCanIWrite observes"
+        )
+    )]
+    pub(crate) fn admits_growth_copy(
+        &self,
+        _file_object: crate::irp::ActiveFileObject<'_>,
+        _length: u32,
+    ) -> bool {
+        #[cfg(not(test))]
+        {
+            ensure_passive().is_ok()
+                && unsafe {
+                    // SAFETY: The active request retains this FILE_OBJECT and its stream, and the
+                    // passive caller holds no filesystem resource.
+                    super::cache_transfer::WriteAdmission::new(false)
+                        .accepted(_file_object.as_ptr(), _length)
+                }
+        }
+        #[cfg(test)]
+        false
+    }
+
     /// Establishes a private cache map before taking the ordinary transfer resource.
     ///
     /// Sizes that Cc has not observed are projected first. A pending shrink can wait here for a
@@ -1695,8 +1812,9 @@ impl NodeStream {
         Err(DriverError::NotSupported)
     }
 
-    /// An unmapped extension needs neither truncation checks nor Cc writeback. Seal it
-    /// without suspending the actor, so the resolved mutation and its intent stay current.
+    /// An extension needs neither truncation checks nor Cc writeback once no cached page can
+    /// become stale. Seal it without suspending the actor, so the resolved mutation and its
+    /// intent stay current.
     /// Any contention releases the preparation before the caller can submit passive work.
     /// # Errors
     /// Propagates storage revocation, a malformed stream or failure to retain or seal the gate.
@@ -1707,9 +1825,10 @@ impl NodeStream {
             reason = "the reactor borrows the retained FCB's native resources in main-then-paging order for one nonblocking section preparation"
         )
     )]
-    pub(crate) fn try_seal_unmapped_growth(
+    pub(crate) fn try_seal_growth(
         &self,
         target: StreamSizes,
+        payload: GrowthPayload,
     ) -> DriverResult<Option<SealedSectionMutation>> {
         #[cfg(not(test))]
         if ensure_passive().is_err() {
@@ -1728,10 +1847,11 @@ impl NodeStream {
         };
         #[cfg(not(test))]
         self.ensure_storage()?;
-        if self.paging.get().is_special()
-            || self.sections.get().scans_active()
-            || target.file_size() <= self.sizes()?.file_size()
-        {
+        if self.paging.get().is_special() || target.file_size() <= self.sizes()?.file_size() {
+            return Ok(None);
+        }
+        let coherent = payload == GrowthPayload::Cached && self.cached_growth_is_coherent();
+        if !coherent && self.sections.get().scans_active() {
             return Ok(None);
         }
         #[cfg(not(test))]
@@ -1746,7 +1866,7 @@ impl NodeStream {
         let resident = self.section_residency() != 0;
         #[cfg(test)]
         let resident = self.may_have_native_residency()?;
-        if resident {
+        if resident && !coherent {
             return Ok(None);
         }
         self.trace.record(
@@ -1758,6 +1878,14 @@ impl NodeStream {
         self.trace
             .record_result(OperationalPath::MappedSection, &sealed);
         sealed.map(Some)
+    }
+
+    /// Whether every cached page holds zeroes beyond the end of file, so that growth alone
+    /// cannot expose stale bytes. Only a mapped writer or an MDL holder can store others there:
+    /// a shrink purges every page before its size is published, even if the Cache Manager
+    /// observes that size later, and paging reads zero the rest of the last page.
+    fn cached_growth_is_coherent(&self) -> bool {
+        !self.sections.get().page_writer_admitted()
     }
 
     /// Acquires one operation-specific, uniquely owned section gate through committed publication.
@@ -1840,6 +1968,11 @@ impl NodeStream {
                         }
                         self.purge_sections(MAPPED_SECTION_CONFLICT)?;
                     }
+                    SectionMutationOperation::Extend => {
+                        if !self.cached_growth_is_coherent() {
+                            self.purge_sections(MAPPED_SECTION_CONFLICT)?;
+                        }
+                    }
                     SectionMutationOperation::Delete(check) => {
                         if !self.flush_image(wdk_sys::_MMFLUSH_TYPE::MmFlushForDelete)? {
                             return Err(DriverError::CannotDelete);
@@ -1891,7 +2024,8 @@ impl NodeStream {
                     SectionMutationOperation::Delete(check) => {
                         let _validated = check;
                     }
-                    SectionMutationOperation::WriteOpen
+                    SectionMutationOperation::Extend
+                    | SectionMutationOperation::WriteOpen
                     | SectionMutationOperation::Relocate
                     | SectionMutationOperation::Freeze => {}
                 }
@@ -2898,8 +3032,8 @@ mod tests {
     }
 
     #[test]
-    fn growth_seals_only_an_idle_unmapped_stream_and_releases_on_deferral() -> DriverResult<()> {
-        use super::ScanSectionChange;
+    fn growth_seals_only_an_idle_coherent_stream_and_releases_on_deferral() -> DriverResult<()> {
+        use super::{GrowthPayload, ScanSectionChange};
         let sizes = |bytes| {
             StreamSizes::try_from_ext4(
                 FileSize::from_bytes(bytes),
@@ -2910,20 +3044,45 @@ mod tests {
         let mut stream =
             NodeStream::try_new_staged_node(sizes(16)?, OperationalTrace::host_test())?;
         let target = sizes(17)?;
-        assert!(stream.try_seal_unmapped_growth(sizes(15)?)?.is_none());
+        assert!(
+            stream
+                .try_seal_growth(sizes(15)?, GrowthPayload::Cached)?
+                .is_none()
+        );
         stream.change_scan_section(ScanSectionChange::Enable)?;
-        assert!(stream.try_seal_unmapped_growth(target)?.is_none());
+        assert!(
+            stream
+                .try_seal_growth(target, GrowthPayload::Device)?
+                .is_none()
+        );
         stream.change_scan_section(ScanSectionChange::Disable)?;
         let mut data = 0_u8;
         stream.native.section_objects.get_mut().DataSectionObject =
             core::ptr::from_mut(&mut data).cast();
-        assert!(stream.try_seal_unmapped_growth(target)?.is_none());
+        assert!(
+            stream
+                .try_seal_growth(target, GrowthPayload::Device)?
+                .is_none()
+        );
+        // Bytes that enter the cache after publication leave its pages valid, until a mapped
+        // writer can have changed the part of a page beyond the end of file.
+        for (page_writer, sealed) in [(false, true), (true, false)] {
+            if page_writer {
+                stream.sections.get().admit_page_writer();
+            }
+            let permit = stream.try_seal_growth(target, GrowthPayload::Cached)?;
+            assert_eq!(permit.is_some(), sealed);
+        }
         stream.native.section_objects.get_mut().DataSectionObject = core::ptr::null_mut();
 
         let permit = stream
-            .try_seal_unmapped_growth(target)?
+            .try_seal_growth(target, GrowthPayload::Device)?
             .ok_or(DriverError::InternalInvariantViolation)?;
-        assert!(stream.try_seal_unmapped_growth(target)?.is_none());
+        assert!(
+            stream
+                .try_seal_growth(target, GrowthPayload::Device)?
+                .is_none()
+        );
         assert!(!stream.try_complete_empty_purge()?);
         drop(permit);
         assert!(stream.try_complete_empty_purge()?);

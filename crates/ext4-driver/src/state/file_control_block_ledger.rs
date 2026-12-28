@@ -13,8 +13,8 @@ pub(crate) use retained::{RegularFileBacking, ReservedRetainedRecipient, Retaine
 mod sections;
 pub(crate) use sections::{
     PreparedStreamDeletion, PreparedStreamPublication, PreparedStreamSizeChange,
-    PreparedStreamSizeChanges, PreparedStreamWriteOpen, StreamDeletionLease,
-    StreamPublicationPreparation, StreamSizeChangeLease, StreamSizeChangePlan,
+    PreparedStreamSizeChanges, PreparedStreamWriteOpen, StreamDeletionLease, StreamGrowthCopy,
+    StreamPublicationPreparation, StreamSizeChangeLease, StreamSizeChangePlan, StreamSizeIntent,
     StreamWriteOpenLease,
 };
 
@@ -744,14 +744,41 @@ impl FileObjectCacheLease {
         length: usize,
         retrying: bool,
     ) -> DriverResult<()> {
-        let transfer = request.cache_write_transfer(length)?;
-        if transfer.file_object() != self.file_object.as_non_null() {
-            return Err(DriverError::InternalInvariantViolation);
-        }
+        let transfer = self.write_transfer(request, length)?;
         self.stream
             .stream()
             .stream_context
             .cached_write(offset, transfer, retrying)
+    }
+
+    /// Binds a captured write prefix to the FILE_OBJECT that this lease retains.
+    /// # Errors
+    /// Rejects a request of another kind or FILE_OBJECT and a prefix beyond its captured length.
+    fn write_transfer<'owner>(
+        &self,
+        request: crate::irp::PendingIrpLease<'owner>,
+        length: usize,
+    ) -> DriverResult<crate::irp::CacheWriteTransfer<'owner>> {
+        let transfer = request.cache_write_transfer(length)?;
+        if transfer.file_object() != self.file_object.as_non_null() {
+            return Err(DriverError::InternalInvariantViolation);
+        }
+        Ok(transfer)
+    }
+
+    /// Asks the Cache Manager, without waiting, whether it accepts `length` more dirty bytes from
+    /// the active request that retains this FILE_OBJECT.
+    pub(crate) fn admits_growth_copy(
+        &self,
+        file_object: ActiveFileObject<'_>,
+        length: u32,
+    ) -> bool {
+        file_object.address() == self.file_object
+            && self
+                .stream
+                .stream()
+                .stream_context
+                .admits_growth_copy(file_object, length)
     }
 
     /// Releases this FILE_OBJECT's private cache map.

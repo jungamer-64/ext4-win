@@ -108,10 +108,77 @@ pub(crate) enum WriteCachePlan {
         /// Infallible cursor and byte-count publication prepared before cache acceptance.
         publication: PreparedWritePublication,
     },
-    /// Direct, write-through, append, or extending I/O first establishes cache coherency.
+    /// The mutation only extends the file. The cache receives the bytes after its publication.
+    CachedGrowth,
+    /// Direct, write-through or uncacheable extending I/O first establishes cache coherency.
     PurgeBeforeDirect(PassiveWork),
     /// Paging writeback or a coherent handle can enter the journal path directly.
     Direct,
+}
+
+/// How the bytes of one write reach its file, selected before each resolution.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum WriteRoute {
+    /// The resolved mutation carries the bytes.
+    Staged,
+    /// The mutation extends the file over unwritten storage. The bytes follow through the cache.
+    CachedGrowth,
+    /// This request already published its extension, but the cache did not take the bytes. They
+    /// still belong at this offset, wherever the end of file has moved since.
+    Extended(FileOffset),
+}
+
+impl WriteRoute {
+    /// Replaces a request-relative start once an earlier attempt has fixed it.
+    const fn bind_start(self, selected: SelectedWriteStart) -> SelectedWriteStart {
+        match self {
+            Self::Staged | Self::CachedGrowth => selected,
+            Self::Extended(start) => SelectedWriteStart::Absolute(start),
+        }
+    }
+
+    /// Records whether the next resolution stages the bytes, keeping an already fixed start.
+    pub(crate) const fn replan(self, growth: bool) -> Self {
+        match self {
+            Self::Extended(_) => self,
+            Self::Staged | Self::CachedGrowth if growth => Self::CachedGrowth,
+            Self::Staged | Self::CachedGrowth => Self::Staged,
+        }
+    }
+}
+
+/// Bytes that a longer write must not leave in the cache. At this size one device transfer costs
+/// less than a second copy, and the Cache Manager's dirty-page budget stays free for writes that
+/// profit from it.
+const CACHED_GROWTH_LIMIT: usize = 1 << 20;
+
+/// Whether this handle write can extend its file first and let the cache accept the bytes later.
+///
+/// Writeback can split an unwritten extent and allocate an extent block for it. Internal quotas
+/// charge that block, and an already acknowledged write could no longer report a refusal. A file
+/// without a name keeps its private inode postimage, which has no separate extension step.
+/// # Errors
+/// Returns a malformed stream identity.
+fn admits_cached_growth(
+    file_object: crate::irp::ActiveFileObject<'_>,
+    opened: &OpenedRegularFile<'_>,
+    file_cache: &FileObjectCacheLease,
+    length: usize,
+    access: &MountedVolumeAccess<'_>,
+) -> DriverResult<bool> {
+    if length == 0
+        || length >= CACHED_GROWTH_LIMIT
+        || access.mounted_profile().has_internal_quotas()
+        || opened.file_control_block().is_paging_file()
+        || matches!(
+            access.regular_file_backing(opened.file_control_block())?,
+            RegularFileBacking::Retained(_)
+        )
+    {
+        return Ok(false);
+    }
+    let length = u32::try_from(length).map_err(|_| DriverError::InvalidBufferSize)?;
+    Ok(file_cache.admits_growth_copy(file_object, length))
 }
 
 /// Captures the exact stream authority required by one regular-file data IRP.
@@ -229,6 +296,7 @@ pub(crate) fn finish_cached_read(
 pub(crate) fn prepare_write_cache_plan(
     mut request: PendingIrpLease<'_>,
     authority: &RegularFileDataAuthority,
+    route: WriteRoute,
     access: &MountedVolumeAccess<'_>,
 ) -> DriverResult<WriteCachePlan> {
     if matches!(authority, RegularFileDataAuthority::Paging(_)) {
@@ -244,11 +312,11 @@ pub(crate) fn prepare_write_cache_plan(
         }
         let file_object = active.current_stack()?.file_object()?;
         let opened = OpenedRegularFile::decode(file_object)?;
-        let selected = select_write_start(
+        let selected = route.bind_start(select_write_start(
             opened.write_access(),
             DataIoKind::Handle,
             stack.starting_point(),
-        )?;
+        )?);
         let eof = u64::try_from(opened.file_control_block().stream_sizes()?.file_size())
             .map_err(|_| DriverError::InternalInvariantViolation)?;
         let start = match selected {
@@ -274,13 +342,19 @@ pub(crate) fn prepare_write_cache_plan(
         let file_cache = access.acquire_file_object_cache_lease(file_object)?;
         let end = range.start().checked_add_len(range.length())?.bytes();
         let write_through = file_object.flags() & wdk_sys::FO_WRITE_THROUGH != 0;
-        if matches!(selected, SelectedWriteStart::EndOfFile)
-            || matches!(mode, DataTransferMode::Direct(_))
-            || write_through
-            || opened.timestamp_policy().requires_journaled_write()
-            || !opened.file_control_block().cached_write_ready()
-            || end > eof
+        let cacheable = !matches!(mode, DataTransferMode::Direct(_))
+            && !write_through
+            && !opened.timestamp_policy().requires_journaled_write()
+            && opened.file_control_block().cached_write_ready();
+        let within_eof = end <= eof && !matches!(selected, SelectedWriteStart::EndOfFile);
+        if cacheable
+            && !within_eof
+            && !matches!(route, WriteRoute::Extended(_))
+            && admits_cached_growth(file_object, &opened, &file_cache, range.length(), access)?
         {
+            return Ok(WriteCachePlan::CachedGrowth);
+        }
+        if !cacheable || !within_eof {
             let policy = active.purge_failure_policy()?;
             return Ok(match file_cache.into_stream().pending_direct_purge()? {
                 Some(stream) => {
@@ -546,6 +620,23 @@ pub(crate) struct PreparedWritePublication {
     position: PreparedFilePositionPublication,
 }
 
+/// One resolved extension and the retained cache transfer that completes its write.
+#[derive(Debug)]
+pub(crate) struct PreparedWriteGrowth {
+    /// Stream and FILE_OBJECT that receive the bytes.
+    pub(crate) file_object: FileObjectCacheLease,
+    /// Regular file that the mutation extends.
+    pub(crate) node: NodeId,
+    /// First byte of the payload.
+    pub(crate) start: FileOffset,
+    /// The same position in the Cache Manager's signed representation.
+    pub(crate) offset: i64,
+    /// Complete payload length.
+    pub(crate) length: usize,
+    /// Cursor and byte count, published only after the cache accepted every byte.
+    pub(crate) publication: PreparedWritePublication,
+}
+
 /// Result of one restartable write resolve pass.
 #[derive(Debug)]
 pub(crate) enum WriteResolution {
@@ -553,6 +644,8 @@ pub(crate) enum WriteResolution {
     Complete(IrpCompletion),
     /// Non-empty write staged data and metadata for journal commit.
     Mutation(PreparedWritePublication),
+    /// Non-empty write staged only its extension.
+    Growth(PreparedWriteGrowth),
 }
 
 impl PreparedWritePublication {
@@ -644,10 +737,12 @@ pub(crate) fn read(
 /// ordinary writer. A retained refusal never becomes linked-path fallback.
 /// # Errors
 /// Returns mode, identity, access, buffer, bounds or lock failure before metadata or data effects.
+/// A file that lost its name after a cached extension was planned needs another plan.
 pub(crate) fn try_retained_write(
     mut request: PendingIrpLease<'_>,
     mutation: &mut DriverMutationPass<'_, '_, '_>,
     authority: &RegularFileDataAuthority,
+    route: WriteRoute,
     snapshot: &mut WriteSnapshot,
     access: &MountedVolumeAccess<'_>,
 ) -> DriverResult<Option<WriteResolution>> {
@@ -669,11 +764,18 @@ pub(crate) fn try_retained_write(
                 else {
                     return Ok(None);
                 };
+                if route == WriteRoute::CachedGrowth {
+                    return Err(DriverError::PlanRevalidationRequired);
+                }
                 let mode =
                     transfer_mode(opened.data_transfer_mode(), cache_policy, active.device())?;
-                let anchor =
-                    select_write_start(opened.write_access(), kind, stack.starting_point())?
-                        .bind_current_position(|| opened.current_file_position())?;
+                let anchor = route
+                    .bind_start(select_write_start(
+                        opened.write_access(),
+                        kind,
+                        stack.starting_point(),
+                    )?)
+                    .bind_current_position(|| opened.current_file_position())?;
                 let start = match anchor {
                     WriteRangeAnchor::Fixed(offset) => offset,
                     WriteRangeAnchor::LatestEndOfFile => FileOffset::from_bytes(eof(stream)?),
@@ -1242,17 +1344,21 @@ fn read_regular_file_direct(
     IrpCompletion::from_usize(bytes_read)
 }
 
-/// Writes a regular file from bounded snapshots of the pending write IRP's input mapping.
+/// Writes a regular file from bounded snapshots of the pending write IRP's input mapping, or
+/// stages only the extension that a planned cache copy fills later.
 /// # Errors
 ///
 /// Rejects a mismatched capture or file identity. Handle writes check access, alignment
 /// and locks; paging writes clip to EOF. File selection, snapshot allocation, window
-/// copies, mutation staging and preparing a position update can fail.
+/// copies, mutation staging and preparing a position update can fail. A planned extension that
+/// no longer crosses EOF requires plan revalidation.
 pub(crate) fn write(
     mut request: PendingIrpLease<'_>,
     mutation: &mut DriverMutationPass<'_, '_, '_>,
     authority: &RegularFileDataAuthority,
+    route: WriteRoute,
     snapshot: &mut WriteSnapshot,
+    access: &MountedVolumeAccess<'_>,
 ) -> DriverResult<WriteResolution> {
     let stack = request.prepared_write()?.stack();
     let cache_policy = request.prepared_write()?.cache_policy();
@@ -1266,8 +1372,11 @@ pub(crate) fn write(
                     return Err(DriverError::InternalInvariantViolation);
                 }
                 let opened_file = OpenedRegularFile::decode(file_object)?;
-                let selected_start =
-                    select_write_start(opened_file.write_access(), kind, stack.starting_point())?;
+                let selected_start = route.bind_start(select_write_start(
+                    opened_file.write_access(),
+                    kind,
+                    stack.starting_point(),
+                )?);
                 let anchor =
                     selected_start.bind_current_position(|| opened_file.current_file_position())?;
                 Ok::<_, DriverError>((
@@ -1359,7 +1468,15 @@ pub(crate) fn write(
         return Ok(WriteResolution::Complete(IrpCompletion::EMPTY));
     }
 
-    let bytes_written = {
+    let bytes_written = if route == WriteRoute::CachedGrowth {
+        let end = range.start().checked_add_len(range.length())?.bytes();
+        if end <= regular_file_size(mutation, file_id)?.bytes() {
+            return Err(DriverError::PlanRevalidationRequired);
+        }
+        let file = mutation.file(file_id)?;
+        mutation.extend_file_for_payload(file, range.start(), FileSize::from_bytes(end))?;
+        range.length()
+    } else {
         let total =
             NonZeroUsize::new(range.length()).ok_or(DriverError::InternalInvariantViolation)?;
         let file = mutation.file(file_id)?;
@@ -1411,8 +1528,47 @@ pub(crate) fn write(
         })?,
         RegularFileDataAuthority::Paging(_) => PreparedFilePositionPublication::Unchanged,
     };
-    Ok(WriteResolution::Mutation(PreparedWritePublication {
+    let publication = PreparedWritePublication {
         completion: IrpCompletion::from_usize(bytes_written)?,
         position,
+    };
+    if route != WriteRoute::CachedGrowth {
+        return Ok(WriteResolution::Mutation(publication));
+    }
+    Ok(WriteResolution::Growth(PreparedWriteGrowth {
+        file_object: request.with_active(|active| {
+            access.acquire_file_object_cache_lease(active.current_stack()?.file_object()?)
+        })?,
+        node,
+        start: range.start(),
+        offset: i64::try_from(range.start().bytes()).map_err(|_| DriverError::InvalidParameter)?,
+        length: range.length(),
+        publication,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// # Panics
+    /// A write whose extension is already published must keep its offset and stage its bytes.
+    #[test]
+    fn a_published_extension_fixes_the_start_and_stages_the_bytes() {
+        let start = FileOffset::from_bytes(7);
+        let published = WriteRoute::Extended(start);
+        for growth in [true, false] {
+            assert_eq!(published.replan(growth), published);
+        }
+        assert_eq!(WriteRoute::Staged.replan(true), WriteRoute::CachedGrowth);
+        assert_eq!(WriteRoute::CachedGrowth.replan(false), WriteRoute::Staged);
+        assert!(matches!(
+            published.bind_start(SelectedWriteStart::EndOfFile),
+            SelectedWriteStart::Absolute(bound) if bound == start
+        ));
+        assert!(matches!(
+            WriteRoute::CachedGrowth.bind_start(SelectedWriteStart::EndOfFile),
+            SelectedWriteStart::EndOfFile
+        ));
+    }
 }

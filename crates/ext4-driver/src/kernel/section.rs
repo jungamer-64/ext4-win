@@ -167,6 +167,11 @@ impl SectionSynchronization {
         self.page_writer.store(true, Ordering::Release);
     }
 
+    /// Whether a page of this stream can hold bytes that no request described to this driver.
+    pub(super) fn page_writer_admitted(&self) -> bool {
+        self.page_writer.load(Ordering::Acquire)
+    }
+
     /// The caller holds MainResource exclusively and has completed every dirty page's writeback,
     /// so the recorded time no longer describes data that can still reach the disk.
     pub(super) fn retire_cached_write(&self) {
@@ -177,7 +182,7 @@ impl SectionSynchronization {
     /// itself can date it.
     pub(super) fn cached_write_time(&self) -> Option<i64> {
         let ticks = self.cached_write.load(Ordering::Acquire);
-        (ticks != 0 && !self.page_writer.load(Ordering::Acquire)).then_some(ticks)
+        (ticks != 0 && !self.page_writer_admitted()).then_some(ticks)
     }
 
     /// Native resource acquisition checks this on both sides of a potentially blocking call.
@@ -207,11 +212,32 @@ impl SectionSynchronization {
             .is_ok()
     }
 
+    /// Admits paging again after a sealed publication while ordinary owners stay excluded. A
+    /// registered ordinary waiter wakes with the paging waiters, finds the phase still closed and
+    /// registers again.
+    fn try_unseal(&self) -> bool {
+        let Ok(previous) = self
+            .admission
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |word| {
+                (SectionPhase::decode(word) == SectionPhase::Sealed)
+                    .then_some(SectionPhase::PREPARING)
+            })
+        else {
+            return false;
+        };
+        self.notify_registered(previous);
+        true
+    }
+
     /// The swap either consumes a registration or precedes its predicate recheck. In the
     /// former case the notification lock orders the wake after the registering callback's
     /// reset, even if the callback hasn't entered the native wait yet.
     fn release(&self) {
-        let previous = self.admission.swap(SectionPhase::IDLE, Ordering::AcqRel);
+        self.notify_registered(self.admission.swap(SectionPhase::IDLE, Ordering::AcqRel));
+    }
+
+    /// Wakes every waiter whose registration the caller's transition consumed from `previous`.
+    fn notify_registered(&self, previous: u8) {
         if previous & SectionPhase::WAKE != 0 {
             self.notifications.with(|()| {
                 self.ordinary.publish(true);
@@ -345,13 +371,19 @@ impl Drop for MutationOwnership {
     }
 }
 
-/// Paging remains admissible while native Cc/MM preparation runs.
+/// Paging remains admissible while its owner runs native Cc/MM work, either to prepare a
+/// mutation or to complete a published one.
 #[derive(Debug)]
-pub(super) struct SectionPreparation {
+pub(crate) struct SectionPreparation {
     /// Unique release authority moves across sealing without being duplicated.
     ownership: MutationOwnership,
 }
 impl SectionPreparation {
+    /// Whether this authority keeps ordinary owners out of the stream that `state` synchronizes.
+    pub(super) fn excludes(&self, state: &SectionSynchronization) -> bool {
+        core::ptr::eq(self.ownership.state.get(), state)
+    }
+
     /// Seals admission while the native caller retains both main and paging exclusion.
     /// # Errors
     /// Returns an invariant violation if this unique preparation lost its phase.
@@ -379,6 +411,8 @@ pub(crate) enum DeletionCheck {
 pub(crate) enum SectionMutationOperation {
     /// Exact validated final cache dimensions select truncation and purge requirements.
     Resize(super::stream::StreamSizes),
+    /// Growth whose new bytes enter the cache only after publication, so cached pages stay valid.
+    Extend,
     /// An existing-file reset combines write-open image exclusion with final EOF/cache preparation.
     Reset(super::stream::StreamSizes),
     /// MM preflight for the selected deletion protocol.
@@ -395,6 +429,20 @@ pub(crate) enum SectionMutationOperation {
 pub(crate) struct SealedSectionMutation {
     /// Unique release authority moves across sealing without being duplicated.
     ownership: MutationOwnership,
+}
+impl SealedSectionMutation {
+    /// Ends the paging exclusion once the sealed change is published, and keeps every ordinary
+    /// owner out until the returned authority is dropped.
+    /// # Errors
+    /// Returns an invariant violation if this unique permit lost its phase.
+    pub(crate) fn unseal(self) -> DriverResult<SectionPreparation> {
+        if !self.ownership.state.get().try_unseal() {
+            return Err(DriverError::InternalInvariantViolation);
+        }
+        Ok(SectionPreparation {
+            ownership: self.ownership,
+        })
+    }
 }
 impl core::fmt::Debug for SealedSectionMutation {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -876,6 +924,43 @@ mod tests {
                 .map_err(|_| DriverError::InternalInvariantViolation)?;
             assert_eq!(phase, SectionPhase::Idle);
             Ok::<_, DriverError>(())
+        })
+    }
+
+    #[test]
+    fn unsealing_admits_paging_and_keeps_ordinary_waiters_until_release() -> DriverResult<()> {
+        let owner = SectionSynchronization::try_new()?;
+        let sealed = SectionSynchronization::begin(&owner)?.seal()?;
+        let (paging, ordinary) = (owner.try_acquire()?, owner.try_acquire()?);
+        std::thread::scope(|scope| {
+            let (paging_done, paging_result) = std::sync::mpsc::channel();
+            let (ordinary_done, ordinary_result) = std::sync::mpsc::channel();
+            let paging_worker = scope.spawn(move || {
+                paging.get().wait(SectionAdmission::Paging);
+                paging_done.send(())
+            });
+            let ordinary_worker = scope.spawn(move || {
+                ordinary.get().wait(SectionAdmission::Ordinary);
+                ordinary_done.send(())
+            });
+            let blocked = paging_result.recv_timeout(core::time::Duration::from_millis(50));
+            let reopened = sealed.unseal();
+            let resumed = paging_result.recv_timeout(core::time::Duration::from_secs(2));
+            let excluded = ordinary_result.recv_timeout(core::time::Duration::from_millis(50));
+            // Even on assertion failure, release and join before reporting it.
+            drop(reopened?);
+            for worker in [paging_worker, ordinary_worker] {
+                worker
+                    .join()
+                    .map_err(|_| DriverError::InternalInvariantViolation)?
+                    .map_err(|_| DriverError::InternalInvariantViolation)?;
+            }
+            assert_eq!(blocked, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+            assert_eq!(resumed, Ok(()));
+            assert_eq!(excluded, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+            assert_eq!(ordinary_result.recv(), Ok(()));
+            assert!(owner.get().idle());
+            Ok(())
         })
     }
 

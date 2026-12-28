@@ -395,8 +395,13 @@ exits with status 1 when a request fails or is not implemented.
 A change succeeds once it has joined the running journal transaction and later
 requests observe it. That success does not promise durability: a crash can lose
 recent successful changes. Recovery restores the metadata of whole transactions
-only, and file data is written before the metadata that makes it reachable is
-committed. Data overwritten in place is not atomic across a crash.
+only. Data overwritten in place is not atomic across a crash.
+
+A crash never exposes the previous contents of allocated storage. Storage that
+becomes readable is either written before the metadata that makes it reachable is
+committed, or committed as unwritten until its data arrives. Buffered writes that
+extend a file take the second way, so after a crash the file can have its new size
+while the range that was not written back reads as zeroes.
 
 The [journal schedule](crates/ext4-driver/src/state/volume_runtime/journal.rs)
 bounds how long a change stays uncommitted when no caller waits for it. Success
