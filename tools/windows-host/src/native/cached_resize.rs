@@ -16,8 +16,9 @@ const REGROWN: usize = 7_000;
 /// Written fixture byte, distinct from the zeros that an extension must expose.
 const PAYLOAD: u8 = 0x5a;
 
-/// Checks that writes extend a cached file with exactly their bytes, that shrinking a cached file to an unaligned length keeps its prefix and that later
-/// growth exposes zeros instead of the removed bytes.
+/// Checks that writes extend a cached file with exactly their bytes, that shrinking a cached
+/// file to an unaligned length keeps its prefix and that later growth exposes zeros instead of
+/// the removed bytes.
 ///
 /// The fixture is created at `path`, which must not exist; the caller owns its later cleanup,
 /// including after failure. One handle stays open throughout, so its cache map observes every
@@ -32,6 +33,8 @@ pub fn verify_cached_resize(path: &Path) -> io::Result<()> {
         .open(path)?;
     let result = (|| {
         verify_growing_writes(&file, path)?;
+        verify_small_appends(&file, path)?;
+        verify_replaced_appends(path)?;
         for read_shrunk in [true, false] {
             if file.seek_write(&[PAYLOAD; FULL], 0)? != FULL {
                 return Err(io::Error::other("cached resize fixture write was short"));
@@ -128,6 +131,138 @@ fn verify_growing_writes(file: &File, path: &Path) -> io::Result<()> {
     let result = completed(result, close_file(appender));
     completed(result, close_file(reader))?;
     file.set_len(0)
+}
+
+/// Checks long runs of small appends, which can precede the inode, and leaves the file empty.
+///
+/// Every record is seen at once by an independent handle through its size.
+/// Metadata changes, flushes, shrinks and overwrites interrupt the runs at positions that share
+/// no divisor with the page size.
+/// # Errors
+/// Returns file I/O or close failures, or observable disagreement.
+fn verify_small_appends(file: &File, path: &Path) -> io::Result<()> {
+    /// Enough bytes to leave the first pages and any storage reserved behind them.
+    const RECORDS: usize = 6_000;
+    /// Records between two interruptions.
+    const RUN: usize = 397;
+
+    let reader = File::open(path)?;
+    let appender = OpenOptions::new().append(true).open(path)?;
+    let result = (|| {
+        let mut expected = Vec::new();
+        for (record, length) in (0..RECORDS).zip((1..98).cycle()) {
+            let fill = u8::try_from(record % 251).map_err(io::Error::other)?;
+            let payload = vec![fill; length];
+            let written = if record % 5 == 0 {
+                io::Write::write(&mut &appender, &payload)?
+            } else {
+                file.seek_write(&payload, file_length(expected.len())?)?
+            };
+            if written != payload.len() {
+                return Err(io::Error::other(format!("append {record} was short")));
+            }
+            expected.extend_from_slice(&payload);
+            if reader.metadata()?.len() != file_length(expected.len())? {
+                return Err(io::Error::other(format!("append {record} was not visible")));
+            }
+            if record % RUN != 0 {
+                continue;
+            }
+            match record / RUN % 5 {
+                0 => file.sync_all()?,
+                1 => {
+                    let time = std::time::UNIX_EPOCH
+                        .checked_add(core::time::Duration::from_secs(1_000_000_000))
+                        .ok_or_else(|| io::Error::other("fixture time overflow"))?;
+                    file.set_modified(time)?;
+                    if reader.metadata()?.modified()? != time {
+                        return Err(io::Error::other("append time replaced an assigned time"));
+                    }
+                }
+                2 => {
+                    expected.truncate(expected.len().div_ceil(7).saturating_mul(6));
+                    file.set_len(file_length(expected.len())?)?;
+                }
+                3 => {
+                    let start = expected.len() / 2;
+                    let tail = expected
+                        .get_mut(start..)
+                        .ok_or_else(|| io::Error::other("overwrite start left the fixture"))?;
+                    tail.fill(PAYLOAD);
+                    let length = tail.len();
+                    if file.seek_write(tail, file_length(start)?)? != length {
+                        return Err(io::Error::other("overwrite before appends was short"));
+                    }
+                }
+                _ => {}
+            }
+            require_bytes(&reader, &expected)?;
+        }
+        require_bytes(file, &expected)?;
+        require_bytes(&reader, &expected)
+    })();
+    let result = completed(result, close_file(appender));
+    completed(result, close_file(reader))?;
+    file.set_len(0)
+}
+
+/// Checks that appended bytes survive the last close, and that a replaced file keeps them for
+/// its remaining handle, which can append further.
+///
+/// Both fixtures live beside `path` and are removed again.
+/// # Errors
+/// Returns file I/O, close or removal failures, or observable disagreement.
+fn verify_replaced_appends(path: &Path) -> io::Result<()> {
+    /// Appends one byte at a time.
+    /// # Errors
+    /// Returns a failed or short write; `expected` then keeps the bytes already accepted.
+    fn append(file: &File, expected: &mut Vec<u8>, count: usize) -> io::Result<()> {
+        for _ in 0..count {
+            if file.seek_write(&[PAYLOAD], file_length(expected.len())?)? != 1 {
+                return Err(io::Error::other("single byte append was short"));
+            }
+            expected.push(PAYLOAD);
+        }
+        Ok(())
+    }
+    let open = |path: &Path| {
+        OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(path)
+    };
+    let replaced_path = path.with_extension("replaced");
+    let replacement_path = path.with_extension("replacement");
+
+    let mut replacement_bytes = Vec::new();
+    let replacement = open(&replacement_path)?;
+    completed(
+        append(&replacement, &mut replacement_bytes, SHRUNK),
+        close_file(replacement),
+    )?;
+    let reopened = File::open(&replacement_path)?;
+    completed(
+        require_bytes(&reopened, &replacement_bytes),
+        close_file(reopened),
+    )?;
+
+    let replaced = open(&replaced_path)?;
+    let result = (|| {
+        let mut expected = Vec::new();
+        append(&replaced, &mut expected, REGROWN)?;
+        std::fs::rename(&replacement_path, &replaced_path)?;
+        require_bytes(&replaced, &expected)?;
+        append(&replaced, &mut expected, 100)?;
+        require_bytes(&replaced, &expected)
+    })();
+    completed(result, close_file(replaced))?;
+    let successor = File::open(&replaced_path)?;
+    completed(
+        require_bytes(&successor, &replacement_bytes),
+        close_file(successor),
+    )?;
+    std::fs::remove_file(&replaced_path)
 }
 
 /// Requires `written` payload bytes followed by zeros up to an end of file at `length`.
