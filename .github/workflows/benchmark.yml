@@ -71,7 +71,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "WSL provisioning failed with exit code $LASTEXITCODE" }
 
       - name: Measure clean and unchanged builds on NTFS, through ext4win and through WSL
-        timeout-minutes: 250
+        timeout-minutes: 300
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path target -Force | Out-Null
