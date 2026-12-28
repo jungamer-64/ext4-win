@@ -1382,6 +1382,42 @@ fn replacing_an_open_file_transfers_only_its_name() -> Result<()> {
     Ok(())
 }
 
+/// A growth staged before the final link goes belongs to the retained stream.
+#[test]
+fn retention_keeps_the_size_that_its_own_pass_staged() -> Result<()> {
+    let parent = DirectoryNodeId::ROOT;
+    let source = Ext4Name::new(b"concurrent-a")?;
+    let target = Ext4Name::new(b"concurrent-b")?;
+    for replace in [false, true] {
+        let mut fixture = Fixture::new()?;
+        let inode = fixture.b;
+        let owner = publish_with_retention(&mut fixture, |pass| {
+            let root = pass.directory(parent)?;
+            let origin = pass.open_retained_link_identity(parent, &target)?;
+            let file = pass.file(inode)?;
+            pass.extend_file(file, FileSize::from_bytes(3))?;
+            if replace {
+                let destination = NamespaceDestination::Retain {
+                    existing_name: &target,
+                    origin,
+                    write_attribute: None,
+                };
+                pass.rename_child(root, &source, root, &target, destination)
+            } else {
+                pass.retain_final_link(root, &target, &origin, None)
+            }
+        })?;
+        fixture.checkpoint()?;
+        require_retained_tail(&mut fixture, &owner, 0, *b"b\0\0")?;
+        let reclaim = owner
+            .into_reclaim(&fixture.coordinator)
+            .map_err(|(error, _)| error)?;
+        finish_reclaim(&mut fixture, &reclaim)?;
+        fixture.remount()?;
+    }
+    Ok(())
+}
+
 #[test]
 fn ordinary_receiver_refuses_retention_before_writes_and_releases_commit_grant() -> Result<()> {
     let mut fixture = Fixture::new()?;

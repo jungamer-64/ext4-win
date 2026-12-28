@@ -466,7 +466,8 @@ impl MutationResolvePass<'_, '_, '_> {
     /// The supplied current name must still denote the previously opened allocation.
     /// Only publishing the resulting durable mutation yields a RetainedNode.
     /// An active orphan file takes priority over the fallback chain. A single journal
-    /// commit publishes the directory edit, zero link count and recovery pointer.
+    /// commit publishes the directory edit, zero link count and recovery pointer, together with
+    /// what this pass already staged for the inode.
     /// # Errors
     /// Rejects the root, a nonempty directory, a write attribute for a node without file data,
     /// an unsupported inode, foreign mount, changed incarnation or name, non-final link,
@@ -495,9 +496,7 @@ impl MutationResolvePass<'_, '_, '_> {
             if write_attribute.is_some() && !matches!(expected.node, NodeId::File(_)) {
                 return Err(Error::UnsupportedInodeMutation);
             }
-            if pass.mutation.retained_node.is_some()
-                || pass.mutation.inode_updates.find(inode).is_some()
-            {
+            if pass.mutation.retained_node.is_some() {
                 return Err(Error::InvalidInode);
             }
             let (edit, record) = pass.mutation.edit_live_inode(inode)?;
