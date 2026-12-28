@@ -102,9 +102,13 @@ enum Launch {
 }
 
 /// Settings of every measured build. rustc's incremental cache fails without file locks, which
-/// the WSL share cannot promise.
-const BUILD_ENVIRONMENT: [(&str, &str); 2] =
-    [("CARGO_NET_OFFLINE", "true"), ("CARGO_INCREMENTAL", "0")];
+/// the WSL share cannot promise. Godot colors the progress lines that become the receipt when
+/// the host sets `CI`, even into a pipe.
+const BUILD_ENVIRONMENT: [(&str, &str); 3] = [
+    ("CARGO_NET_OFFLINE", "true"),
+    ("CARGO_INCREMENTAL", "0"),
+    ("NO_COLOR", "1"),
+];
 
 /// Operating system whose build tools perform a run.
 pub(super) enum Tools {
