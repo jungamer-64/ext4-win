@@ -19,6 +19,7 @@ pub(crate) use readonly::verify_ro_interop;
 
 mod crash;
 mod debugfs;
+mod fast_commit;
 mod htree;
 mod image;
 mod journal_fixtures;
@@ -94,6 +95,7 @@ pub(crate) fn verify_journal_interop(repository_root: &Path) -> TaskResult<()> {
         },
     ];
     let verification = (|| -> TaskResult<()> {
+        fast_commit::verify_recovery(linux, &temporary_root)?;
         quota::verify_quota_mutation(linux, &temporary_root)?;
         inode::verify_inode_contracts(linux, &temporary_root)?;
         orphan::verify_orphan_recovery(linux, &temporary_root)?;

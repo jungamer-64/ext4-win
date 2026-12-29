@@ -103,6 +103,23 @@ struct TransactionExtentSource<'source, 'device> {
     block_size: BlockSize,
 }
 
+impl StagedBlocks {
+    fn load_tree(
+        &self,
+        volume: &mut EpochReadView<'_, '_>,
+        inode: &Inode,
+    ) -> Result<MutableExtentTree> {
+        let context = volume.extent_tree_context(inode);
+        let block_size = volume.superblock.block_size();
+        let mut source = TransactionExtentSource {
+            device: &mut volume.device,
+            staged: self,
+            block_size,
+        };
+        MutableExtentTree::load_inode_tree(inode.extent_root()?, block_size, &mut source, context)
+    }
+}
+
 impl crate::disk_format::extent::ExtentNodeReader for TransactionExtentSource<'_, '_> {
     fn read_extent_bytes(&mut self, offset: ByteOffset, out: &mut [u8]) -> Result<()> {
         self.device.read_metadata_exact_at(offset, out)?;
@@ -1209,14 +1226,7 @@ impl MetadataMutation<'_, '_> {
     /// Returns an error when the inode does not expose a supported extent root or its extent tree
     /// cannot be loaded.
     fn mutable_extent_tree(&mut self, inode: &Inode) -> Result<MutableExtentTree> {
-        let context = self.volume.extent_tree_context(inode);
-        let block_size = self.volume.superblock.block_size();
-        let mut source = TransactionExtentSource {
-            device: &mut self.volume.device,
-            staged: &self.extent_updates,
-            block_size,
-        };
-        MutableExtentTree::load_inode_tree(inode.extent_root()?, block_size, &mut source, context)
+        self.extent_updates.load_tree(&mut self.volume, inode)
     }
 
     /// Stages an updated extent tree and adjusts its metadata block ownership.

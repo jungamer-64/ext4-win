@@ -1,0 +1,155 @@
+use super::debugfs::{debugfs_request_output, debugfs_require_file, verify_internal_e2fsck_clean};
+use super::mutation::mutation_file_metadata;
+use super::*;
+
+const PAYLOAD: &[u8] = b"ordered file data";
+
+fn format_image(linux: LinuxEnvironment, image: &Path) -> TaskResult<()> {
+    File::create(image)?.set_len(64 * 1024 * 1024)?;
+    let mut command = linux.command("mke2fs");
+    command.args([
+        "-q",
+        "-F",
+        "-t",
+        "ext4",
+        "-b",
+        "4096",
+        "-O",
+        "fast_commit,metadata_csum,64bit,^metadata_csum_seed",
+        "-E",
+        "lazy_itable_init=0,lazy_journal_init=0",
+        "-J",
+        "size=4",
+        &linux.tool_path(image)?,
+    ]);
+    run_checked(command, "format fast commit filesystem")
+}
+
+fn require_log(linux: LinuxEnvironment, image: &Path) -> TaskResult<()> {
+    let dump = debugfs_request_output(linux, image, "logdump -a")?;
+    for tag in ["HEAD", "CREAT_DENTRY", "ADD_RANGE", "INODE", "TAIL"] {
+        if !dump.contains(&format!("tag {tag},")) {
+            return Err(io::Error::other(format!("missing fast commit {tag} in {dump}")).into());
+        }
+    }
+    Ok(())
+}
+
+fn stage_core_log(image: &Path) -> TaskResult<()> {
+    let mut storage = FileStorageAdapter::open_internal(image)?;
+    let mounted = mount_internal_core(
+        &mut storage,
+        ext4_core::MountAccess::ReadWrite,
+        ext4_core::DeviceWriteAccess::Writable,
+    )?;
+    let (profile, mut epoch, mut coordinator, _mmp) = (*mounted).into_parts();
+    for name in [b"anchor".as_slice(), b"payload"] {
+        let ticket = coordinator.admit_mutation().map_err(core_task_error)?;
+        let (prepared, ()) = prepare_core_mutation(
+            &mut storage,
+            &profile,
+            &epoch,
+            &mut coordinator,
+            ticket,
+            |pass| {
+                let root = pass.directory(ext4_core::DirectoryNodeId::ROOT)?;
+                let node = pass.create_file(
+                    root,
+                    &ext4_core::Ext4Name::new(name)?,
+                    mutation_file_metadata()?,
+                )?;
+                let file = pass.file(node.id())?;
+                pass.write_file_range(file, ext4_core::FileOffset::ZERO, PAYLOAD)
+            },
+        )?;
+        let prepared =
+            prepared.ok_or_else(|| io::Error::other("missing fast commit fixture mutation"))?;
+        epoch = accept_prepared_mutation(&mut storage, &mut coordinator, &epoch, prepared)?.epoch;
+        commit_core_epoch(&mut storage, &mut coordinator, &epoch)?;
+    }
+    Ok(())
+}
+
+pub(super) fn verify_recovery(linux: LinuxEnvironment, root: &Path) -> TaskResult<()> {
+    let image = root.join("fast-commit.img");
+    let replay = root.join("fast-commit-replay.img");
+    format_image(linux, &image)?;
+    stage_core_log(&image)?;
+    require_log(linux, &image)?;
+    fs::copy(&image, &replay)?;
+    let mut checker = linux.command("e2fsck");
+    checker.args(["-E", "journal_only", "-y", &linux.tool_path(&replay)?]);
+    run_checked(checker, "independent fast commit recovery")?;
+    drive_core_mount_and_clean_close(&image)?;
+    for (path, label) in [
+        (&image, "core-fast-commit"),
+        (&replay, "e2fsck-fast-commit"),
+    ] {
+        debugfs_require_file(linux, root, path, "/payload", PAYLOAD, 1, label)?;
+        verify_internal_e2fsck_clean(linux, path, label)?;
+    }
+    Ok(())
+}
+
+pub(super) fn verify_kernel(linux: LinuxEnvironment, root: &Path) -> TaskResult<()> {
+    use super::readonly::with_loop_mount;
+    use ext4_core::DeviceWriteAccess::Writable;
+
+    let image = root.join("kernel-fast.img");
+    let snapshot = root.join("kernel-snapshot.img");
+    let directory = root.join("fast-mount");
+    let payload = root.join("fast-data");
+    fs::write(&payload, PAYLOAD)?;
+    format_image(linux, &image)?;
+    stage_core_log(&image)?;
+    require_log(linux, &image)?;
+    let recovered = with_loop_mount(linux, &image, &directory, Writable, "rw", |mount| {
+        let mut cat = linux.command("cat");
+        cat.arg(format!("{mount}/payload"));
+        Ok(run_checked_output(cat, "kernel fast commit recovery")?.stdout)
+    })?;
+    if recovered.as_deref() != Some(PAYLOAD) {
+        return Err(io::Error::other("kernel failed to recover the committed file").into());
+    }
+    verify_internal_e2fsck_clean(linux, &image, "kernel recovery of fast commit")?;
+
+    format_image(linux, &image)?;
+    with_loop_mount(
+        linux,
+        &image,
+        &directory,
+        Writable,
+        "rw,commit=600",
+        |mount| {
+            let mut seed = linux.command("touch");
+            seed.arg(format!("{mount}/anchor"));
+            run_checked(seed, "create kernel transaction")?;
+            let mut sync = linux.command("sync");
+            sync.args(["-f", mount]);
+            run_checked(sync, "commit kernel transaction")?;
+            let mut write = linux.command("dd");
+            write.args([
+                format!("if={}", linux.tool_path(&payload)?),
+                format!("of={mount}/payload"),
+                "conv=fsync".to_owned(),
+            ]);
+            run_checked(write, "synchronous kernel file creation")?;
+            let mut copy = linux.command("cp");
+            copy.args([linux.tool_path(&image)?, linux.tool_path(&snapshot)?]);
+            run_checked(copy, "capture mounted fast commit image")
+        },
+    )?
+    .ok_or_else(|| io::Error::other("kernel rejected fast commit fixture"))?;
+    require_log(linux, &snapshot)?;
+    drive_core_mount_and_clean_close(&snapshot)?;
+    debugfs_require_file(
+        linux,
+        root,
+        &snapshot,
+        "/payload",
+        PAYLOAD,
+        1,
+        "linux-fast-commit",
+    )?;
+    verify_internal_e2fsck_clean(linux, &snapshot, "core recovery of kernel fast commit")
+}

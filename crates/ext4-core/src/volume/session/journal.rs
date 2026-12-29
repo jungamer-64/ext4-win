@@ -257,9 +257,11 @@ impl JournalState {
                             || matches!(self.running.deltas, DeltaBatch::Records(_)))
                     {
                         let merged = homes.with_installed(images)?;
-                        if let Some(prepared) =
-                            journal.append_deltas(&self.running.deltas, merged.len())?
-                        {
+                        if let Some(prepared) = journal.append_deltas(
+                            homes.iter(),
+                            &self.running.deltas,
+                            merged.len(),
+                        )? {
                             return self.start_commit(prepared, merged, self.accepted, current);
                         }
                         if journal.has_deltas() && journal.fits_replacement(merged.len())? {

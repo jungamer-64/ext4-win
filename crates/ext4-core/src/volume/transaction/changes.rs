@@ -47,7 +47,7 @@ impl MetadataMutation<'_, '_> {
     /// The original extent tree comes from the committed epoch, never the staged overlay.
     /// # Errors
     /// Original metadata reads can suspend, and corrupt trees or allocation failure abort resolution.
-    pub(super) fn commit_changes(&mut self) -> Result<DeltaBatch> {
+    pub(super) fn commit_changes(&mut self, now: Ext4Timestamp) -> Result<DeltaBatch> {
         let sb = self.volume.superblock;
         if !sb.features().contains(crate::FilesystemFeature::FastCommit)
             || self.inode_updates.len() == 0
@@ -74,6 +74,12 @@ impl MetadataMutation<'_, '_> {
                 };
                 // Replay needs the child's kind and generation before inserting the name.
                 batch.inode(binding.child, prefix(inode)?)?;
+                let created = inode.parse()?;
+                if created.kind() == InodeKind::File && created.flags().has_extent_tree() {
+                    // The name can be linked only once the new inode has its mapping.
+                    let tree = self.extent_updates.load_tree(&mut self.volume, &created)?;
+                    mappings(&mut batch, binding.child, &[], tree.extents())?;
+                }
             }
             batch.binding(
                 binding.change,
@@ -122,46 +128,49 @@ impl MetadataMutation<'_, '_> {
                 }
                 None
             } else {
-                let prior = self.volume.read_live_inode_record(id)?;
+                let mut prior = self.volume.read_live_inode_record(id)?;
+                if inode.kind() == InodeKind::Directory {
+                    // Directory bindings are replayed by name. Restoring a raw parent
+                    // over that operation can undo the directory state it established.
+                    prior.touch_contents(now)?;
+                    if self.bindings.iter().any(|entry| entry.parent == id)
+                        && prior.raw().bytes() == live.raw().bytes()
+                    {
+                        continue;
+                    }
+                    return Ok(DeltaBatch::Full);
+                }
                 let before = prior.parse()?;
                 if before.flags() != inode.flags()
                     || before.kind() != inode.kind()
                     || prior.raw().generation()? != live.raw().generation()?
                     || prior.xattr_block()? != live.xattr_block()?
                     || prior.inline_xattr_region()? != live.inline_xattr_region()?
-                    || (inode.kind() == InodeKind::Directory && before.storage() != inode.storage())
                 {
                     return Ok(DeltaBatch::Full);
                 }
                 Some(before)
             };
-            batch.inode(id, prefix(live)?)?;
             if inode.kind() == InodeKind::File {
                 if !inode.flags().has_extent_tree() {
                     return Ok(DeltaBatch::Full);
                 }
-                if base
-                    .as_ref()
-                    .is_some_and(|before| before.storage() == inode.storage())
-                    && self.extent_updates.images().is_empty()
+                if let Some(before) = base
+                    && (before.storage() != inode.storage()
+                        || !self.extent_updates.images().is_empty())
                 {
-                    continue;
+                    let context = self.volume.extent_tree_context(&before);
+                    let prior = MutableExtentTree::load_inode_tree(
+                        before.extent_root()?,
+                        sb.block_size(),
+                        &mut self.volume.device,
+                        context,
+                    )?;
+                    let next = self.extent_updates.load_tree(&mut self.volume, &inode)?;
+                    mappings(&mut batch, id, prior.extents(), next.extents())?;
                 }
-                let prior = match base {
-                    None => MutableExtentTree::from_extents(Vec::new())?,
-                    Some(before) => {
-                        let context = self.volume.extent_tree_context(&before);
-                        MutableExtentTree::load_inode_tree(
-                            before.extent_root()?,
-                            sb.block_size(),
-                            &mut self.volume.device,
-                            context,
-                        )?
-                    }
-                };
-                let next = self.mutable_extent_tree(&inode)?;
-                mappings(&mut batch, id, prior.extents(), next.extents())?;
             }
+            batch.inode(id, prefix(live)?)?;
         }
         Ok(batch)
     }

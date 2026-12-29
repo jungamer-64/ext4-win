@@ -349,8 +349,12 @@ impl StorageRequestSequence<JournalPayloadDurability> {
         // The payload barrier also covers ordered data that shares its device. A separate log
         // cannot, so the filesystem device needs its own barrier first.
         if prepared.journal_target == crate::StorageTarget::ExternalJournal {
+            let ordered = requests
+                .iter()
+                .take_while(|request| request.target() == crate::StorageTarget::Filesystem)
+                .count();
             requests.try_insert(
-                0,
+                ordered,
                 crate::StorageRequest::Flush {
                     target: crate::StorageTarget::Filesystem,
                 },

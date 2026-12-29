@@ -5,7 +5,7 @@ use super::{NamespaceChange, Tag, Tlv};
 use crate::disk_format::extent::{Extent, write_extent_entry};
 use crate::disk_format::inode::InodeId;
 use crate::disk_format::journal::{
-    LoggedJournal, PlannedStorageWrite, PreparedJournalCommit, PreparedLoggedJournal,
+    LoggedJournal, PlannedStorageWrite, Postimage, PreparedJournalCommit, PreparedLoggedJournal,
 };
 use crate::memory::{self, FallibleVec};
 use crate::{Error, Result};
@@ -166,8 +166,9 @@ impl LoggedJournal {
     /// cover every pending home, including the ones only the earlier tails describe.
     /// # Errors
     /// Invalid coordinates, corrupt operands or allocation failure precede all device effects.
-    pub(crate) fn append_deltas(
+    pub(crate) fn append_deltas<'image, Image: Postimage + 'image>(
         &self,
+        base: impl Iterator<Item = &'image Image>,
         batch: &DeltaBatch,
         homes: usize,
     ) -> Result<Option<PreparedJournalCommit>> {
@@ -190,7 +191,14 @@ impl LoggedJournal {
         let tid = self.data.cursor.sequence.get().to_le_bytes();
         let target = self.data.location.storage_target();
         let mut blocks = self.delta_blocks;
-        let mut precommit = Vec::new();
+        // Replayers may cache inode tables while opening the journal. Install
+        // the durable base before exposing a delta that patches the same table.
+        // The full log still protects the base and no releases are retired.
+        let mut precommit = if self.has_deltas() {
+            Vec::new()
+        } else {
+            self.home_writes(base)?
+        };
         let mut crc = 0;
         let mut position = 0;
         loop {

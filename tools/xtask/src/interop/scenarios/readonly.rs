@@ -114,6 +114,51 @@ fn le_u32_at(bytes: &[u8], offset: usize) -> TaskResult<u32> {
     Ok(u32::from_le_bytes(field.try_into()?))
 }
 
+/// A rejected mount is an observation. Once accepted, the loop must stay
+/// attached until a successful unmount, including when observation fails.
+pub(super) fn with_loop_mount<T>(
+    linux: LinuxEnvironment,
+    image: &Path,
+    directory: &Path,
+    access: DeviceWriteAccess,
+    options: &str,
+    observe: impl FnOnce(&str) -> TaskResult<T>,
+) -> TaskResult<Option<T>> {
+    fs::create_dir(directory)?;
+    let directory_path = linux.tool_path(directory)?;
+    let mut attach = linux.command("losetup");
+    attach.args(["--find", "--show"]);
+    if access == DeviceWriteAccess::ReadOnly {
+        attach.arg("--read-only");
+    }
+    attach.arg(linux.tool_path(image)?);
+    let device = String::from_utf8(run_checked_output(attach, "oracle loop attach")?.stdout)?
+        .trim()
+        .to_owned();
+    if !is_loop_device_path(&device) {
+        return Err(io::Error::other("invalid owned loop identity").into());
+    }
+    let mut mount = linux.command("mount");
+    mount.args(["-t", "ext4", "-o", options, &device, &directory_path]);
+    let result = match mount.output() {
+        Ok(output) if output.status.success() => {
+            let result = observe(&directory_path);
+            let mut unmount = linux.command("umount");
+            unmount.arg(&directory_path);
+            run_checked(
+                unmount,
+                &format!("oracle unmount; retained device {device}"),
+            )?;
+            result.map(Some)
+        }
+        Ok(_) => Ok(None),
+        Err(error) => Err(error.into()),
+    };
+    let observed = combine_verification_and_cleanup(result, detach_loop_device(linux, &device))?;
+    fs::remove_dir(directory)?;
+    Ok(observed)
+}
+
 /// Native mount acceptance and namespace/content on a verifier-owned loop device.
 /// # Errors
 /// Preserves loop, mount observation and mandatory unmount/detach failures.
@@ -124,63 +169,20 @@ fn native_observation(
     recovery: ReadOnlyRecovery,
     access: DeviceWriteAccess,
 ) -> TaskResult<Option<Observation>> {
-    fs::create_dir(directory)?;
-    let mut attach = linux.command("losetup");
-    attach.args(["--find", "--show"]);
-    if access == DeviceWriteAccess::ReadOnly {
-        attach.arg("--read-only");
-    }
-    attach.arg(linux.tool_path(image)?);
-    let device = String::from_utf8(run_checked_output(attach, "RO oracle loop attach")?.stdout)?
-        .trim()
-        .to_owned();
-    if !is_loop_device_path(&device) {
-        return Err(io::Error::other("invalid owned loop identity").into());
-    }
-    let directory_path = linux.tool_path(directory)?;
-    let mut mount = linux.command("mount");
-    mount.args([
-        "-t",
-        "ext4",
-        "-o",
-        if recovery == ReadOnlyRecovery::NoLoad {
-            "ro,noload"
-        } else {
-            "ro"
-        },
-        &device,
-        &directory_path,
-    ]);
-    let accepted = match mount.output() {
-        Ok(output) => output.status.success(),
-        Err(error) => {
-            let cleanup = detach_loop_device(linux, &device);
-            return combine_verification_and_cleanup(Err(error.into()), cleanup);
-        }
-    };
-    let result = if accepted {
-        let read = (|| -> TaskResult<Vec<u8>> {
-            let mut cat = linux.command("cat");
-            cat.arg(format!("{directory_path}/payload"));
-            let payload = run_checked_output(cat, "RO kernel payload")?.stdout;
-            let mut absent = linux.command("test");
-            absent.args(["!", "-e", &format!("{directory_path}/victim")]);
-            run_checked(absent, "RO kernel orphan namespace")?;
-            Ok(payload)
-        })();
-        let mut unmount = linux.command("umount");
-        unmount.arg(&directory_path);
-        // A failed unmount retains the image and exact loop identity in the diagnostic.
-        run_checked(
-            unmount,
-            &format!("RO oracle unmount; retained device {device}"),
-        )?;
-        read.map(Some)
+    let options = if recovery == ReadOnlyRecovery::NoLoad {
+        "ro,noload"
     } else {
-        Ok(None)
+        "ro"
     };
-    let payload = combine_verification_and_cleanup(result, detach_loop_device(linux, &device))?;
-    fs::remove_dir(directory)?;
+    let payload = with_loop_mount(linux, image, directory, access, options, |directory_path| {
+        let mut cat = linux.command("cat");
+        cat.arg(format!("{directory_path}/payload"));
+        let payload = run_checked_output(cat, "RO kernel payload")?.stdout;
+        let mut absent = linux.command("test");
+        absent.args(["!", "-e", &format!("{directory_path}/victim")]);
+        run_checked(absent, "RO kernel orphan namespace")?;
+        Ok(payload)
+    })?;
     payload
         .map(|payload| {
             let mut file = File::open(image)?;
@@ -563,6 +565,7 @@ pub(crate) fn verify_ro_interop(repository_root: &Path) -> TaskResult<()> {
     linux.require_loop_device_authority()?;
     let root = create_task_directory(repository_root, "ro-interop")?;
     let verification = (|| -> TaskResult<()> {
+        super::fast_commit::verify_kernel(linux, &root)?;
         verify_quota_observation(linux, &root)?;
         let payload = root.join("payload.bin");
         fs::write(&payload, PAYLOAD)?;

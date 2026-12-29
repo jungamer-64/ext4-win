@@ -55,7 +55,7 @@ impl MetadataMutation<'_, '_> {
             publication.require_reclaim_predecessor(coordinator)?;
         }
         self.stage_quota_usage(now)?;
-        let deltas = self.commit_changes()?;
+        let deltas = self.commit_changes(now)?;
         let mut journal_blocks = self
             .metadata_images(super::images::ImagePurpose::Mutation(now))?
             .into_blocks();

@@ -586,6 +586,22 @@ impl LoggedJournal {
         if self.has_deltas() {
             return Err(Error::JournalCorrupt);
         }
+        let retirement = if self.data.location.storage_target() == StorageTarget::Filesystem {
+            JournalRetirement::Retain(PreparedReplayableJournal(self.data.try_clone()?))
+        } else {
+            let (write, successor) = self.data.prepare_retirement(self.data.cursor)?;
+            JournalRetirement::Clear { write, successor }
+        };
+        Ok(PreparedJournalCheckpoint {
+            home_writes: self.home_writes(images)?,
+            retirement,
+        })
+    }
+
+    pub(super) fn home_writes<'image, Image: Postimage + 'image>(
+        &self,
+        images: impl Iterator<Item = &'image Image>,
+    ) -> Result<Vec<StorageRequest>> {
         let size = self.data.geometry.block_size;
         let mut homes = Vec::new();
         for image in images {
@@ -594,16 +610,7 @@ impl LoggedJournal {
                 bytes: memory::copied_slice(image.bytes())?,
             })?;
         }
-        let retirement = if self.data.location.storage_target() == StorageTarget::Filesystem {
-            JournalRetirement::Retain(PreparedReplayableJournal(self.data.try_clone()?))
-        } else {
-            let (write, successor) = self.data.prepare_retirement(self.data.cursor)?;
-            JournalRetirement::Clear { write, successor }
-        };
-        Ok(PreparedJournalCheckpoint {
-            home_writes: home_requests(size, homes)?,
-            retirement,
-        })
+        home_requests(size, homes)
     }
 }
 
