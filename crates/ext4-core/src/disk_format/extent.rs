@@ -1654,7 +1654,7 @@ fn write_header(raw: &mut [u8], entries: usize, max_entries: usize, depth: u16) 
 ///
 /// Returns an error when the entry would exceed `raw` or the physical block address cannot be split
 /// into ext4 low/high fields.
-fn write_extent_entry(raw: &mut [u8], offset: usize, extent: Extent) -> Result<()> {
+pub(super) fn write_extent_entry(raw: &mut [u8], offset: usize, extent: Extent) -> Result<()> {
     let end = offset
         .checked_add(EXTENT_ENTRY_SIZE)
         .ok_or(Error::ArithmeticOverflow)?;

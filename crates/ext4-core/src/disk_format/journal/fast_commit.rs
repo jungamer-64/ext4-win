@@ -16,46 +16,71 @@ use crate::memory::FallibleVec;
 use crate::{Error, Result};
 use alloc::vec::Vec;
 
+mod write;
+pub(crate) use write::DeltaBatch;
+
 /// Context-free wire interpretation, independent of inode allocation and mutation permission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u16)]
 enum Tag {
     /// Logical-to-physical extent assignment, wire opcode 1.
-    AddRange,
+    AddRange = 1,
     /// Logical interval removal, wire opcode 2.
-    RemoveRange,
+    RemoveRange = 2,
     /// New inode and namespace initialization, wire opcode 3.
-    Create,
+    Create = 3,
     /// Existing inode binding without a link-count increment, wire opcode 4.
-    Link,
+    Link = 4,
     /// Conditional binding removal, wire opcode 5.
-    Unlink,
+    Unlink = 5,
     /// Inode metadata prefix whose extent root is interpreted separately, wire opcode 6.
-    Inode,
+    Inode = 6,
     /// Block-filling bytes included in the running checksum, wire opcode 7.
-    Padding,
+    Padding = 7,
     /// Commit TID and checksum followed by excluded padding, wire opcode 8.
-    Tail,
+    Tail = 8,
     /// Required feature mask and full-journal TID, wire opcode 9.
-    Head,
+    Head = 9,
 }
 impl Tag {
     /// The fixed opcode and value-length contract is shared by authentication and decoding.
     /// # Errors
     /// Rejects unknown opcodes and structurally invalid values before any payload interpretation.
     fn parse(raw: u16, length: usize) -> Result<Self> {
-        let tag = match raw {
-            1 if length == 16 => Self::AddRange,
-            2 if length == 12 => Self::RemoveRange,
-            3 if (9..=263).contains(&length) => Self::Create,
-            4 if (9..=263).contains(&length) => Self::Link,
-            5 if (9..=263).contains(&length) => Self::Unlink,
-            6 if length >= 132 => Self::Inode,
-            7 => Self::Padding,
-            8 if length >= 8 => Self::Tail,
-            9 if length == 8 => Self::Head,
-            _ => return Err(Error::JournalCorrupt),
+        let candidates = [
+            Self::AddRange,
+            Self::RemoveRange,
+            Self::Create,
+            Self::Link,
+            Self::Unlink,
+            Self::Inode,
+            Self::Padding,
+            Self::Tail,
+            Self::Head,
+        ];
+        let tag = candidates
+            .into_iter()
+            .find(|tag| tag.code() == raw)
+            .ok_or(Error::JournalCorrupt)?;
+        let valid = match tag {
+            Self::AddRange => length == 16,
+            Self::RemoveRange => length == 12,
+            Self::Create | Self::Link | Self::Unlink => (9..=263).contains(&length),
+            Self::Inode => length >= 132,
+            Self::Padding => true,
+            Self::Tail => length >= 8,
+            Self::Head => length == 8,
         };
-        Ok(tag)
+        valid.then_some(tag).ok_or(Error::JournalCorrupt)
+    }
+
+    /// Discriminants are the little-endian tag numbers, shared with the writer.
+    #[expect(
+        clippy::as_conversions,
+        reason = "Tag has a u16 representation with explicit ext4 wire discriminants"
+    )]
+    const fn code(self) -> u16 {
+        self as u16
     }
     /// Framing and padding do not count toward semantic replay allocation.
     const fn is_delta(self) -> bool {

@@ -60,10 +60,13 @@ impl JournalData {
             precommit: log.precommit,
             commit_write: log.commit_write,
             journal_target: self.location.storage_target(),
-            logged: PreparedLoggedJournal(Self {
-                superblock,
-                cursor: log.next_cursor,
-                ..base
+            logged: PreparedLoggedJournal(LoggedJournal {
+                data: Self {
+                    superblock,
+                    cursor: log.next_cursor,
+                    ..base
+                },
+                delta_blocks: 0,
             }),
         })
     }
@@ -351,6 +354,15 @@ impl JournalData {
         Ok(JournalCapacity {
             descriptor_tags: self.descriptor_tag_capacity()?,
             usable_blocks,
+            delta_bytes: match self.geometry.fast_commits()? {
+                Some(area) => usize::try_from(
+                    area.end
+                        .saturating_sub(area.first)
+                        .saturating_mul(self.geometry.block_size.bytes()),
+                )
+                .map_err(|_| Error::ArithmeticOverflow)?,
+                None => 0,
+            },
             shared_images: usize::try_from(by_size.min(by_ring))
                 .map_err(|_| Error::ArithmeticOverflow)?,
         })
@@ -461,6 +473,11 @@ impl JournalCapacity {
         self.credits(payloads).map(|_| ())
     }
 
+    /// Upper bound before TLV alignment, framing and already occupied blocks.
+    pub(crate) const fn delta_bytes(self) -> usize {
+        self.delta_bytes
+    }
+
     /// Images that one transaction may gather from several mutations.
     pub(crate) const fn shared_transaction_images(self) -> usize {
         self.shared_images
@@ -481,7 +498,7 @@ impl JournalCapacity {
     }
 }
 
-impl Journal<Logged> {
+impl LoggedJournal {
     /// Bounds the recovery work after a crash, including descriptors and commit records.
     const REPLAY_BYTES: u32 = 16 * 1024 * 1024;
 
@@ -509,6 +526,39 @@ impl Journal<Logged> {
             .map(Some)
     }
 
+    /// A delta must be replaced by a full record before any home can be overwritten.
+    pub(crate) const fn has_deltas(&self) -> bool {
+        self.delta_blocks != 0
+    }
+
+    /// Every delta suffix reserves room for a full replacement behind its durable base.
+    /// # Errors
+    /// Rejects a malformed ring or descriptor geometry.
+    pub(crate) fn fits_replacement(&self, count: usize) -> Result<bool> {
+        match self
+            .data
+            .journal_credits(count, self.data.geometry.block_size)
+        {
+            Ok(credits) => Ok(credits.total <= self.remaining_blocks()?),
+            Err(Error::TransactionTooLarge) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Commits all postimages protected by the current delta TID, leaving its base
+    /// reachable until this new ordinary commit record is durable.
+    /// # Errors
+    /// Rejects a lost reservation or a failed serialization before any I/O.
+    pub(crate) fn replace_deltas(
+        &self,
+        images: &[impl Postimage],
+    ) -> Result<PreparedJournalCommit> {
+        if !self.has_deltas() || !self.fits_replacement(images.len())? {
+            return Err(Error::JournalCorrupt);
+        }
+        self.data.prepare_logged_commit(images, ReplayTail::Keep)
+    }
+
     /// Only the live ring interval counts toward replay. An append must leave one unused block
     /// after its commit record, so that recovery can observe the end of the log.
     /// # Errors
@@ -533,6 +583,9 @@ impl Journal<Logged> {
         &self,
         images: impl Iterator<Item = &'image Image>,
     ) -> Result<PreparedJournalCheckpoint> {
+        if self.has_deltas() {
+            return Err(Error::JournalCorrupt);
+        }
         let size = self.data.geometry.block_size;
         let mut homes = Vec::new();
         for image in images {

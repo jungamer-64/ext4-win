@@ -287,6 +287,8 @@ pub(crate) struct JournalCapacity {
     usable_blocks: u32,
     /// Images that one transaction may gather from several mutations.
     shared_images: usize,
+    /// Unpadded records beyond the reservation cannot be useful to any commit.
+    delta_bytes: usize,
 }
 
 /// Transaction checksum profile selected by validated JBD2 features.
@@ -675,6 +677,33 @@ impl Journal<Checkpointed> {
             data: self.data.try_clone()?,
             state: PhantomData,
         })
+    }
+
+    /// A clean journal can omit the feature bit even when ext4 reserves a suffix.
+    /// Repartition only after recovery has consumed the original ring.
+    /// # Errors
+    /// Rejects reservations that would consume the ring or a live replay origin.
+    pub(crate) fn reserve_fast_commits(&mut self) -> Result<()> {
+        let data = &mut self.data;
+        if data.geometry.fast_commits()?.is_some() {
+            return Ok(());
+        }
+        let sb = &mut data.superblock;
+        if sb.version != JournalSuperblockVersion::V2 || sb.start() != 0 {
+            return Err(Error::UnsupportedJournal);
+        }
+        sb.incompat |= JBD2_FEATURE_INCOMPAT_FAST_COMMIT;
+        let geometry = JournalGeometry::from_superblock(
+            sb,
+            data.geometry.block_size,
+            data.geometry.backing().0,
+            data.geometry.ring.first,
+        )?;
+        if data.cursor.head >= geometry.ring.maxlen {
+            data.cursor.head = geometry.ring.first;
+        }
+        data.geometry = geometry;
+        Ok(())
     }
 
     /// Prepares the first transaction after a checkpoint.

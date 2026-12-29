@@ -160,6 +160,14 @@ impl JournalSuperblock {
         put_be_u32(&mut block, disk_offset(0x18), sequence.get())?;
         put_be_u32(&mut block, disk_offset(0x1C), start)?;
         if self.version == JournalSuperblockVersion::V2 {
+            // A clean journal advertises no delta replay obligation. The mounted
+            // geometry still reserves the area for its next dirty interval.
+            let incompat = if start == 0 {
+                self.incompat & !JBD2_FEATURE_INCOMPAT_FAST_COMMIT
+            } else {
+                self.incompat
+            };
+            put_be_u32(&mut block, disk_offset(0x28), incompat)?;
             put_be_u32(&mut block, disk_offset(0x58), head)?;
         }
         if self.has_superblock_checksum() {

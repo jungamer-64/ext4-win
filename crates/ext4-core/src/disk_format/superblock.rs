@@ -1524,9 +1524,10 @@ impl FeatureSet {
             Error::UnsupportedReadOnlyFeature => Error::UnsupportedWriteFeature,
             error => error,
         })?;
-        if compat & COMPAT_FAST_COMMIT != 0
+        if compat & COMPAT_FAST_COMMIT != 0 && compat & COMPAT_HAS_JOURNAL == 0
             || compat
                 & !(COMPAT_HAS_JOURNAL
+                    | COMPAT_FAST_COMMIT
                     | COMPAT_EXT_ATTR
                     | COMPAT_RESIZE_INODE
                     | COMPAT_DIR_INDEX
