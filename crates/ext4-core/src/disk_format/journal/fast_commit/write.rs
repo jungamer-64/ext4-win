@@ -199,6 +199,7 @@ impl LoggedJournal {
         } else {
             self.home_writes(base)?
         };
+        let mut activation = None;
         let mut crc = 0;
         let mut position = 0;
         loop {
@@ -231,9 +232,9 @@ impl LoggedJournal {
                 out = rest;
                 position = record.end;
             }
-            // A sector prefix must never publish the tag without the matching TID and CRC.
             let used = width.checked_sub(out.len()).ok_or(Error::JournalCorrupt)?;
-            if position == records.len() && out.len() >= 12 && used % 512 <= 500 {
+            let last = position == records.len() && out.len() >= 12;
+            if last {
                 suffix(out, Tag::Tail)?;
                 memory::copy_exact(out.get_mut(4..8).ok_or(Error::JournalCorrupt)?, &tid)?;
                 let covered = used.checked_add(8).ok_or(Error::ArithmeticOverflow)?;
@@ -244,9 +245,31 @@ impl LoggedJournal {
                     rest.get_mut(..4).ok_or(Error::JournalCorrupt)?,
                     &crc32c(crc, prefix).to_le_bytes(),
                 )?;
+            } else {
+                suffix(out, Tag::Padding)?;
+                crc = crc32c(crc, &block);
+            }
+            // A reused area can still contain complete tails of another TID.
+            // For a frame spanning sectors, first persist the entire frame with
+            // its leading TLV disabled. The commit then changes only the first
+            // sector, so no torn prefix can authenticate a mixture of frames.
+            let write = PlannedStorageWrite::new(target, offset, block);
+            if activation.is_some() {
+                precommit.try_push(write.into_request())?;
+            } else {
+                if !last || used > 512 - 12 {
+                    let mut inactive = memory::copied_slice(&write.bytes)?;
+                    inactive.get_mut(..2).ok_or(Error::JournalCorrupt)?.fill(0);
+                    precommit.try_push(
+                        PlannedStorageWrite::new(target, offset, inactive).into_request(),
+                    )?;
+                }
+                activation = Some(write);
+            }
+            if last {
                 return Ok(Some(PreparedJournalCommit {
                     precommit,
-                    commit_write: PlannedStorageWrite::new(target, offset, block),
+                    commit_write: activation.ok_or(Error::JournalCorrupt)?,
                     journal_target: target,
                     logged: PreparedLoggedJournal(Self {
                         data: self.data.try_clone()?,
@@ -254,9 +277,6 @@ impl LoggedJournal {
                     }),
                 }));
             }
-            suffix(out, Tag::Padding)?;
-            crc = crc32c(crc, &block);
-            precommit.try_push(PlannedStorageWrite::new(target, offset, block).into_request())?;
         }
     }
 }

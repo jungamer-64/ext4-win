@@ -882,3 +882,67 @@ fn a_mixed_batch_replaces_all_fast_commits_before_retiring_a_name() -> Result<()
     assert_eq!(recovered(durable, &reader)?, next);
     Ok(())
 }
+
+/// # Errors
+/// Every partial transfer into a reused area must still admit a recovery mount.
+#[test]
+fn a_multiblock_fast_commit_cannot_splice_an_old_tail() -> Result<()> {
+    let (mut fixture, _, first) = fast_volume(false, 8)?;
+    create(&mut fixture, b"initial", b"base")?;
+    fixture.commit()?;
+    for name in [b"previous", b"obsolete"] {
+        create(&mut fixture, name, b"old")?;
+        fixture.commit()?;
+    }
+    fixture.checkpoint()?;
+    create(&mut fixture, b"anchor", b"base")?;
+    fixture.commit()?;
+    let second = first.checked_add(BLOCK).ok_or(Error::DeviceRange)?;
+    let prior = copy_media(&fixture.disk);
+    assert_ne!(fixture_u32(&prior.journal, second)?, 0);
+    let file = create(&mut fixture, &slot_name(0), &[0x35; BLOCK])?;
+    for _ in 0..26 {
+        fixture.edit(|pass| {
+            let file = pass.file(file)?;
+            pass.write_file_range(file, FileOffset::ZERO, &[0x42; BLOCK])
+        })?;
+    }
+    let reader = Fixture::new()?;
+    let expected = [Some(0x42), None, None, None, None];
+    let transaction = fixture.start_commit()?;
+    let mut observer = CrashObserver {
+        disk: &mut fixture.disk,
+        stable: copy_media(&prior),
+    };
+    let mut before = |disk| {
+        assert_eq!(recovered(disk, &reader)?, Contents::default());
+        Ok(())
+    };
+    let payload = observer.sequence(transaction, &mut before)?;
+    let record = observer.transfer(payload.submit(), &mut before)?;
+    let (request, _) = record.submit();
+    let StorageRequest::Write {
+        target: StorageTarget::ExternalJournal,
+        offset,
+        buffer,
+    } = request
+    else {
+        return Err(Error::DeviceIo);
+    };
+    let start = usize::try_from(offset.get()).map_err(|_| Error::DeviceRange)?;
+    assert_ne!(
+        observer.stable.journal.get(second..),
+        prior.journal.get(second..)
+    );
+    before(copy_media(&observer.stable))?;
+    for length in (512..=buffer.len()).step_by(512) {
+        let mut cut = copy_media(&observer.stable);
+        put(
+            &mut cut.journal,
+            start,
+            buffer.get(..length).ok_or(Error::DeviceRange)?,
+        )?;
+        assert_eq!(recovered(cut, &reader)?, expected);
+    }
+    Ok(())
+}
