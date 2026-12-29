@@ -1634,6 +1634,16 @@ fn commit_core_epoch<S: HostStorage>(
     else {
         return Err(io::Error::other("accepted mutations did not start a commit").into());
     };
+    publish_log(storage, coordinator, payload)
+}
+
+/// # Errors
+/// A failed commit transfer or barrier leaves the coordinator unpublished.
+fn publish_log<S: HostStorage>(
+    storage: &mut S,
+    coordinator: &mut ext4_core::MutationCoordinatorState,
+    payload: ext4_core::StorageRequestSequence<ext4_core::JournalPayloadDurability>,
+) -> TaskResult<()> {
     let payloads = complete_storage_sequence(storage, payload)?;
     let commit_record = complete_file_transfer(storage, payloads.submit())?;
     let commit_durability = complete_file_transfer(storage, commit_record.submit())?;
@@ -1654,32 +1664,44 @@ fn checkpoint_core_epoch<S: HostStorage>(
     coordinator: &mut ext4_core::MutationCoordinatorState,
     epoch: &ext4_core::CommittedEpoch,
 ) -> TaskResult<ext4_core::CommittedEpoch> {
-    if !coordinator.has_reached(ext4_core::JournalGoal::Committed(epoch.sequence())) {
-        commit_core_epoch(storage, coordinator, epoch)?;
+    let goal = ext4_core::JournalGoal::Checkpointed(epoch.sequence());
+    let mut published = None;
+    loop {
+        let current = published.as_ref().unwrap_or(epoch);
+        let sequence = match coordinator
+            .advance_journal(goal, current)
+            .map_err(core_task_error)?
+        {
+            ext4_core::JournalWork::Commit(payload) => {
+                publish_log(storage, coordinator, payload)?;
+                continue;
+            }
+            ext4_core::JournalWork::Checkpoint(sequence) => sequence,
+            ext4_core::JournalWork::Reached => {
+                return published
+                    .ok_or_else(|| io::Error::other("expected a pending checkpoint").into());
+            }
+            ext4_core::JournalWork::Busy => {
+                return Err(io::Error::other("unexpected concurrent verifier checkpoint").into());
+            }
+        };
+        let home = complete_storage_sequence(storage, sequence)?;
+        let publication = match complete_file_transfer(storage, home.submit())? {
+            ext4_core::HomeBlockCompletion::Checkpointed(publication) => publication,
+            ext4_core::HomeBlockCompletion::Retire(clean_record) => {
+                let clean_durability = complete_file_transfer(storage, clean_record.submit())?;
+                let (request, pending) = clean_durability.submit();
+                pending
+                    .complete(complete_file_request(storage, request)?)
+                    .map_err(core_task_error)?
+            }
+        };
+        published = Some(
+            publication
+                .publish(coordinator, current)
+                .map_err(|(error, _publication)| core_task_error(error))?,
+        );
     }
-    let ext4_core::JournalWork::Checkpoint(sequence) = coordinator
-        .advance_journal(
-            ext4_core::JournalGoal::Checkpointed(epoch.sequence()),
-            epoch,
-        )
-        .map_err(core_task_error)?
-    else {
-        return Err(io::Error::other("committed mutations did not start a checkpoint").into());
-    };
-    let home = complete_storage_sequence(storage, sequence)?;
-    let publication = match complete_file_transfer(storage, home.submit())? {
-        ext4_core::HomeBlockCompletion::Checkpointed(publication) => publication,
-        ext4_core::HomeBlockCompletion::Retire(clean_record) => {
-            let clean_durability = complete_file_transfer(storage, clean_record.submit())?;
-            let (request, pending) = clean_durability.submit();
-            pending
-                .complete(complete_file_request(storage, request)?)
-                .map_err(core_task_error)?
-        }
-    };
-    Ok(publication
-        .publish(coordinator, epoch)
-        .map_err(|(error, _publication)| core_task_error(error))?)
 }
 
 /// Executes one typed mutation against a mounted image and cleanly closes the volume.

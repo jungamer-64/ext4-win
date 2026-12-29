@@ -104,6 +104,9 @@ struct TransactionExtentSource<'source, 'device> {
 }
 
 impl StagedBlocks {
+    /// Read the mutation's mapping even when it has outgrown the on-disk root.
+    /// # Errors
+    /// Propagates malformed nodes and missing or failed reads of unmodified branches.
     fn load_tree(
         &self,
         volume: &mut EpochReadView<'_, '_>,

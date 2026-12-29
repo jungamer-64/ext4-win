@@ -116,6 +116,9 @@ fn le_u32_at(bytes: &[u8], offset: usize) -> TaskResult<u32> {
 
 /// A rejected mount is an observation. Once accepted, the loop must stay
 /// attached until a successful unmount, including when observation fails.
+/// # Errors
+/// Propagates setup, observation and cleanup failures, retaining a busy loop
+/// device with its mount point when unmount fails.
 pub(super) fn with_loop_mount<T>(
     linux: LinuxEnvironment,
     image: &Path,

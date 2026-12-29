@@ -779,3 +779,106 @@ fn fast_commit_tails_survive_repeated_sync_and_full_replacement() -> Result<()> 
     }
     Ok(())
 }
+
+/// # Errors
+/// Propagates failed admissions and any replay that cannot open the committed range.
+#[test]
+fn synchronous_range_updates_and_truncation_survive_a_checkpoint_cut() -> Result<()> {
+    let (mut fixture, sb, first) = fast_volume(true, 8)?;
+    let file = create(&mut fixture, &slot_name(0), &[0x71; BLOCK])?;
+    fixture.commit()?;
+    let ticket = fixture.coordinator.admit_mutation()?;
+    let (resolved, ()) = fixture.disk.resolve_change(
+        &fixture.profile,
+        &fixture.epoch,
+        &fixture.coordinator,
+        ticket,
+        &mut PlainCrypto,
+        |pass| {
+            let file = pass.file(file)?;
+            pass.write_file_range(file, FileOffset::from_bytes(4096), &[0x28; BLOCK])
+        },
+    )?;
+    assert_eq!(
+        resolved.write_through_durability(),
+        MutationCompletionDurability::Committed
+    );
+    let reserved = fixture.reserve(resolved)?;
+    fixture.accept(reserved, None)?;
+    fixture.commit()?;
+    let tid = be32(
+        fixture
+            .disk
+            .filesystem
+            .get(sb..)
+            .ok_or(Error::DeviceRange)?,
+        0x18,
+    )?
+    .wrapping_add(1);
+    let tags = |fixture: &Fixture, offset| {
+        committed_tags(
+            fixture
+                .disk
+                .filesystem
+                .get(offset..)
+                .and_then(|s| s.get(..BLOCK))
+                .ok_or(Error::DeviceRange)?,
+            tid,
+        )
+    };
+    assert!(tags(&fixture, first)?.contains(&1));
+    let mut replay = Fixture::new()?;
+    replay.disk = copy_media(&fixture.disk);
+    replay.remount()?;
+    let mut data = [0; BLOCK];
+    assert_eq!(
+        replay.read(|pass| pass.read_file(file, FileOffset::from_bytes(4096), &mut data))?,
+        ReadBytes::from_usize(BLOCK)
+    );
+    assert_eq!(data, [0x28; BLOCK]);
+    fixture.edit(|pass| {
+        let file = pass.file(file)?;
+        pass.truncate_file(file, FileSize::from_bytes(4096))
+    })?;
+    fixture.commit()?;
+    let second = first.checked_add(BLOCK).ok_or(Error::DeviceRange)?;
+    assert!(tags(&fixture, second)?.contains(&2));
+    let stable = copy_media(&fixture.disk);
+    let expected = [Some(0x71), None, None, None, None];
+    let reader = Fixture::new()?;
+    let goal = JournalGoal::Checkpointed(fixture.epoch.sequence());
+    let stable = reach_observing(&mut fixture, goal, stable, &mut |disk| {
+        assert_eq!(recovered(disk, &reader)?, expected);
+        Ok(())
+    })?;
+    assert_eq!(recovered(stable, &reader)?, expected);
+    Ok(())
+}
+
+/// # Errors
+/// Propagates namespace changes and recovery failures at the full replacement boundary.
+#[test]
+fn a_mixed_batch_replaces_all_fast_commits_before_retiring_a_name() -> Result<()> {
+    let (mut fixture, _, first) = fast_volume(false, 8)?;
+    create(&mut fixture, b"anchor", b"base")?;
+    fixture.commit()?;
+    create(&mut fixture, &slot_name(0), &[1; BLOCK])?;
+    fixture.commit()?;
+    let stable = copy_media(&fixture.disk);
+    unlink(&mut fixture, &slot_name(0))?;
+    create(&mut fixture, &slot_name(1), &[2; BLOCK])?;
+    fixture.edit(|pass| pass.set_volume_label(Ext4VolumeLabel::new(b"label")?))?;
+    let old = [Some(1), None, None, None, None];
+    let next = [None, Some(2), None, None, None];
+    let reader = Fixture::new()?;
+    let goal = JournalGoal::Committed(fixture.epoch.sequence());
+    let durable = reach_observing(&mut fixture, goal, stable, &mut |disk| {
+        let seen = recovered(disk, &reader)?;
+        assert!(seen == old || seen == next);
+        Ok(())
+    })?;
+    let second = first.checked_add(BLOCK).ok_or(Error::DeviceRange)?;
+    assert_eq!(fixture_u32(&durable.journal, second)?, 0);
+    assert_eq!(recovered(durable, &reader)?, next);
+    Ok(())
+}

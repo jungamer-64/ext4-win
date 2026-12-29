@@ -4,6 +4,8 @@ use super::*;
 
 const PAYLOAD: &[u8] = b"ordered file data";
 
+/// # Errors
+/// Propagates creation and formatting failures for the internal journal image.
 fn format_image(linux: LinuxEnvironment, image: &Path) -> TaskResult<()> {
     File::create(image)?.set_len(64 * 1024 * 1024)?;
     let mut command = linux.command("mke2fs");
@@ -25,6 +27,8 @@ fn format_image(linux: LinuxEnvironment, image: &Path) -> TaskResult<()> {
     run_checked(command, "format fast commit filesystem")
 }
 
+/// # Errors
+/// Rejects a successful file observation with no independent evidence of a delta.
 fn require_log(linux: LinuxEnvironment, image: &Path) -> TaskResult<()> {
     let dump = debugfs_request_output(linux, image, "logdump -a")?;
     for tag in ["HEAD", "CREAT_DENTRY", "ADD_RANGE", "INODE", "TAIL"] {
@@ -35,6 +39,9 @@ fn require_log(linux: LinuxEnvironment, image: &Path) -> TaskResult<()> {
     Ok(())
 }
 
+/// Leaves a full base and two synchronous changes without clean close.
+/// # Errors
+/// Propagates mount, mutation, ordered data and transaction failures.
 fn stage_core_log(image: &Path) -> TaskResult<()> {
     let mut storage = FileStorageAdapter::open_internal(image)?;
     let mounted = mount_internal_core(
@@ -43,7 +50,7 @@ fn stage_core_log(image: &Path) -> TaskResult<()> {
         ext4_core::DeviceWriteAccess::Writable,
     )?;
     let (profile, mut epoch, mut coordinator, _mmp) = (*mounted).into_parts();
-    for name in [b"anchor".as_slice(), b"payload"] {
+    for name in [Some(b"anchor".as_slice()), Some(b"payload"), None] {
         let ticket = coordinator.admit_mutation().map_err(core_task_error)?;
         let (prepared, ()) = prepare_core_mutation(
             &mut storage,
@@ -52,6 +59,14 @@ fn stage_core_log(image: &Path) -> TaskResult<()> {
             &mut coordinator,
             ticket,
             |pass| {
+                let Some(name) = name else {
+                    let (_, id) = super::mutation::mutation_root_file(
+                        pass,
+                        &ext4_core::Ext4Name::new(b"payload")?,
+                    )?;
+                    let file = pass.file(id)?;
+                    return pass.write_file_range(file, ext4_core::FileOffset::ZERO, PAYLOAD);
+                };
                 let root = pass.directory(ext4_core::DirectoryNodeId::ROOT)?;
                 let node = pass.create_file(
                     root,
@@ -59,7 +74,7 @@ fn stage_core_log(image: &Path) -> TaskResult<()> {
                     mutation_file_metadata()?,
                 )?;
                 let file = pass.file(node.id())?;
-                pass.write_file_range(file, ext4_core::FileOffset::ZERO, PAYLOAD)
+                pass.write_file_range(file, ext4_core::FileOffset::ZERO, b"seed")
             },
         )?;
         let prepared =
@@ -70,12 +85,18 @@ fn stage_core_log(image: &Path) -> TaskResult<()> {
     Ok(())
 }
 
+/// # Errors
+/// Fails on missing tails, divergent file bytes or inconsistent allocation after replay.
 pub(super) fn verify_recovery(linux: LinuxEnvironment, root: &Path) -> TaskResult<()> {
     let image = root.join("fast-commit.img");
     let replay = root.join("fast-commit-replay.img");
     format_image(linux, &image)?;
     stage_core_log(&image)?;
     require_log(linux, &image)?;
+    let dump = debugfs_request_output(linux, &image, "logdump -a")?;
+    if dump.matches("tag TAIL,").count() != 2 {
+        return Err(io::Error::other(format!("expected two sync boundaries in {dump}")).into());
+    }
     fs::copy(&image, &replay)?;
     let mut checker = linux.command("e2fsck");
     checker.args(["-E", "journal_only", "-y", &linux.tool_path(&replay)?]);
@@ -91,6 +112,9 @@ pub(super) fn verify_recovery(linux: LinuxEnvironment, root: &Path) -> TaskResul
     Ok(())
 }
 
+/// # Errors
+/// Requires a Linux mount of the core log and a recoverable snapshot taken
+/// between file fsync and unmount of the kernel-produced log.
 pub(super) fn verify_kernel(linux: LinuxEnvironment, root: &Path) -> TaskResult<()> {
     use super::readonly::with_loop_mount;
     use ext4_core::DeviceWriteAccess::Writable;

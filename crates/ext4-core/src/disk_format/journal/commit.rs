@@ -598,6 +598,9 @@ impl LoggedJournal {
         })
     }
 
+    /// Builds filesystem transfers without advancing the replay origin.
+    /// # Errors
+    /// Rejects unaddressable home blocks or insufficient space for the coalesced buffers.
     pub(super) fn home_writes<'image, Image: Postimage + 'image>(
         &self,
         images: impl Iterator<Item = &'image Image>,
