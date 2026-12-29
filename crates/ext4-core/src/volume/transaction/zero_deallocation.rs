@@ -18,6 +18,8 @@ pub enum MutationCompletionDurability {
     /// The running transaction holds the change. Until its commit, a crash can undo the change
     /// together with every later one.
     Accepted,
+    /// Ordered data and the replay record must both survive a loss of power.
+    Committed,
     /// Committed physical payload images must reach home storage and its durability barrier.
     HomeCheckpoint,
 }
@@ -27,6 +29,22 @@ impl ResolvedMutation {
     #[must_use]
     pub const fn completion_durability(&self) -> MutationCompletionDurability {
         self.completion_durability
+    }
+
+    /// A synchronous file write can complete against the log when its effects
+    /// can be replayed from ordered data and metadata alone. A full transaction
+    /// covering this same epoch satisfies the guarantee if the batch fills up.
+    #[must_use]
+    pub fn write_through_durability(&self) -> MutationCompletionDurability {
+        match &self.deltas {
+            crate::disk_format::journal::fast_commit::DeltaBatch::Records(records)
+                if !records.is_empty()
+                    && self.completion_durability == MutationCompletionDurability::Accepted =>
+            {
+                MutationCompletionDurability::Committed
+            }
+            _ => MutationCompletionDurability::HomeCheckpoint,
+        }
     }
 }
 

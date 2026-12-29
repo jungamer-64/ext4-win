@@ -66,13 +66,15 @@ impl AcceptanceObligations {
     pub(super) fn for_attempt(
         minimum: ext4_core::MutationCompletionDurability,
         through: DriverResult<bool>,
+        synchronous: ext4_core::MutationCompletionDurability,
         paging: bool,
         crossings: crate::memory::DriverVec<ext4_core::UserQuotaEvent>,
     ) -> Self {
-        let durability = if !paging && matches!(through, Ok(false)) {
-            minimum
-        } else {
-            ext4_core::MutationCompletionDurability::HomeCheckpoint
+        use ext4_core::MutationCompletionDurability::{Accepted, Committed, HomeCheckpoint};
+        let durability = match (paging, through, minimum, synchronous) {
+            (false, Ok(false), _, _) => minimum,
+            (false, Ok(true), Accepted, Committed) => Committed,
+            _ => HomeCheckpoint,
         };
         Self {
             durability,
@@ -386,7 +388,7 @@ impl PreparedPublication for MutationRequestOperation {
             }
         };
         let acknowledgment = match effect {
-            PreparedDriverEffect::PagingStep(storage) => CheckpointAcknowledgment::Paging {
+            PreparedDriverEffect::PagingStep(storage) => DurabilityAcknowledgment::Paging {
                 owned,
                 storage: Some(storage),
                 publication_failure,
@@ -396,14 +398,14 @@ impl PreparedPublication for MutationRequestOperation {
                     publication.publish_namespace(access);
                     self.paging = Some(paging);
                     self.paging_create = Some(PreparedDriverEffect::Create(publication));
-                    CheckpointAcknowledgment::Paging {
+                    DurabilityAcknowledgment::Paging {
                         owned,
                         storage: None,
                         publication_failure,
                     }
                 } else {
                     let completion = TopLevelCompletion::Create((*publication).publish(access));
-                    CheckpointAcknowledgment::Terminal {
+                    DurabilityAcknowledgment::Terminal {
                         owned,
                         completion,
                         publication_failure,
@@ -418,7 +420,7 @@ impl PreparedPublication for MutationRequestOperation {
                 {
                     self.paging = Some(paging);
                     self.paging_create = Some(PreparedDriverEffect::ExistingCreate);
-                    CheckpointAcknowledgment::Paging {
+                    DurabilityAcknowledgment::Paging {
                         owned,
                         storage: None,
                         publication_failure,
@@ -431,7 +433,7 @@ impl PreparedPublication for MutationRequestOperation {
                             access,
                         ),
                     );
-                    CheckpointAcknowledgment::Terminal {
+                    DurabilityAcknowledgment::Terminal {
                         owned,
                         completion,
                         publication_failure,
@@ -457,7 +459,7 @@ impl PreparedPublication for MutationRequestOperation {
                         access,
                     )
                 });
-                CheckpointAcknowledgment::Terminal {
+                DurabilityAcknowledgment::Terminal {
                     owned,
                     completion,
                     publication_failure,
@@ -486,7 +488,7 @@ impl PreparedPublication for MutationRequestOperation {
         PublicationOutcome::Published(match (durability, acknowledgment) {
             (
                 ext4_core::MutationCompletionDurability::Accepted,
-                CheckpointAcknowledgment::Terminal {
+                DurabilityAcknowledgment::Terminal {
                     owned,
                     completion,
                     publication_failure,
@@ -497,11 +499,17 @@ impl PreparedPublication for MutationRequestOperation {
                 publication_failure,
             )),
             (_, acknowledgment) => {
-                self.state = MutationOperationState::AwaitingCheckpoint(acknowledgment);
+                let epoch = access.current_epoch_sequence();
+                let goal = match (&acknowledgment, durability) {
+                    (
+                        DurabilityAcknowledgment::Terminal { .. },
+                        ext4_core::MutationCompletionDurability::Committed,
+                    ) => JournalGoal::Committed(epoch),
+                    _ => JournalGoal::Checkpointed(epoch),
+                };
+                self.state = MutationOperationState::AwaitingDurability(acknowledgment);
                 OperationTransition::Wait {
-                    condition: WaitCondition::Barrier(Barrier::Journal(JournalGoal::Checkpointed(
-                        access.current_epoch_sequence(),
-                    ))),
+                    condition: WaitCondition::Barrier(Barrier::Journal(goal)),
                     suspended: self,
                 }
             }
@@ -517,11 +525,12 @@ mod tests {
     /// An early acknowledgement requires both filesystem and Windows admission.
     #[test]
     fn request_barriers_can_only_strengthen_the_resolved_minimum() {
-        use ext4_core::MutationCompletionDurability::{Accepted, HomeCheckpoint};
+        use ext4_core::MutationCompletionDurability::{Accepted, Committed, HomeCheckpoint};
         let barrier = |minimum, through, paging| {
             AcceptanceObligations::for_attempt(
                 minimum,
                 through,
+                Committed,
                 paging,
                 crate::memory::DriverVec::new(),
             )
@@ -529,7 +538,9 @@ mod tests {
         };
         assert_eq!(barrier(Accepted, Ok(false), false), Accepted);
         assert_eq!(barrier(HomeCheckpoint, Ok(false), false), HomeCheckpoint);
-        assert_eq!(barrier(Accepted, Ok(true), false), HomeCheckpoint);
+        assert_eq!(barrier(Accepted, Ok(true), false), Committed);
+        assert_eq!(barrier(HomeCheckpoint, Ok(true), false), HomeCheckpoint);
+        assert_eq!(barrier(Accepted, Ok(true), true), HomeCheckpoint);
         assert_eq!(barrier(Accepted, Ok(false), true), HomeCheckpoint);
         assert_eq!(
             barrier(Accepted, Err(DriverError::InvalidDeviceRequest), false),
@@ -550,7 +561,13 @@ mod tests {
         let attempt = |through, event| {
             let mut crossings = crate::memory::DriverVec::new();
             assert!(crossings.try_push(event).is_ok());
-            AcceptanceObligations::for_attempt(Accepted, Ok(through), false, crossings)
+            AcceptanceObligations::for_attempt(
+                Accepted,
+                Ok(through),
+                HomeCheckpoint,
+                false,
+                crossings,
+            )
         };
         let earlier = Threshold(Ext4Uid::from_u32(41));
         let kept = Limit(Ext4Uid::from_u32(42));

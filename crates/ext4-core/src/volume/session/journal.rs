@@ -253,7 +253,8 @@ impl JournalState {
                         );
                     }
                     if matches!(goal, JournalGoal::Committed(_))
-                        && (journal.has_deltas() || matches!(self.running.deltas, DeltaBatch::Records(_)))
+                        && (journal.has_deltas()
+                            || matches!(self.running.deltas, DeltaBatch::Records(_)))
                     {
                         let merged = homes.with_installed(images)?;
                         if let Some(prepared) =

@@ -119,18 +119,18 @@ impl MutationRequestOperation {
     /// A paging setup does not count that mutation as initialized progress.
     pub(super) fn fail_acknowledgment(
         mut self: Box<Self>,
-        acknowledgment: CheckpointAcknowledgment,
+        acknowledgment: DurabilityAcknowledgment,
         error: DriverError,
     ) -> OperationTransition {
         match acknowledgment {
-            CheckpointAcknowledgment::Terminal {
+            DurabilityAcknowledgment::Terminal {
                 owned, completion, ..
             } => OperationTransition::Complete(self.prepare_committed_acknowledgment(
                 owned,
                 completion,
                 Some(error),
             )),
-            CheckpointAcknowledgment::Paging { owned, .. } => {
+            DurabilityAcknowledgment::Paging { owned, .. } => {
                 self.checkpoint_uncertain = true;
                 self.complete_error(owned, error)
             }
@@ -140,18 +140,18 @@ impl MutationRequestOperation {
     /// Resumes a request after the home blocks of its accepted mutation became durable.
     pub(super) fn advance_acknowledgment(
         self: Box<Self>,
-        acknowledgment: CheckpointAcknowledgment,
+        acknowledgment: DurabilityAcknowledgment,
         access: &mut MountedVolumeAccess<'_>,
     ) -> MutationStep {
         match acknowledgment {
-            CheckpointAcknowledgment::Terminal {
+            DurabilityAcknowledgment::Terminal {
                 owned,
                 completion,
                 publication_failure,
             } => MutationStep::Transition(OperationTransition::Complete(
                 self.prepare_committed_acknowledgment(owned, completion, publication_failure),
             )),
-            CheckpointAcknowledgment::Paging {
+            DurabilityAcknowledgment::Paging {
                 owned,
                 storage,
                 publication_failure,

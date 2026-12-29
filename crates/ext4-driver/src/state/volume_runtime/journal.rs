@@ -188,6 +188,13 @@ impl VolumeRuntime {
     }
 
     /// Goal that covers every change accepted so far.
+    fn fast_commit_enabled(&self) -> bool {
+        self.epochs
+            .current()
+            .features()
+            .contains(ext4_core::FilesystemFeature::FastCommit)
+    }
+
     fn checkpoint_everything(&self) -> JournalGoal {
         JournalGoal::Checkpointed(self.epochs.current().sequence())
     }
@@ -215,6 +222,11 @@ impl VolumeRuntime {
             demand.add(goal);
         }
         let everything = self.checkpoint_everything();
+        // Repeated synchronous writes must not indefinitely postpone the full
+        // commit which retires a fast-commit suffix.
+        if due && self.fast_commit_enabled() {
+            return Some(everything);
+        }
         demand
             .goal()
             .or(draining.then_some(everything))
@@ -241,7 +253,9 @@ impl VolumeRuntime {
         let work = self
             .coordinator
             .advance_journal(goal, self.epochs.current())?;
-        if self.has_reached(JournalGoal::Sealed(self.epochs.current().sequence())) {
+        if !self.fast_commit_enabled()
+            && self.has_reached(JournalGoal::Sealed(self.epochs.current().sequence()))
+        {
             self.journal.disarm();
         }
         Ok(work)

@@ -84,7 +84,7 @@ impl MutationRequestOperation {
             ));
         };
         self.state =
-            MutationOperationState::AwaitingCheckpoint(CheckpointAcknowledgment::Terminal {
+            MutationOperationState::AwaitingDurability(DurabilityAcknowledgment::Terminal {
                 owned,
                 completion,
                 publication_failure: None,

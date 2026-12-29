@@ -1263,17 +1263,22 @@ impl MutationRequestOperation {
                     }
                     Ok(stack.file_object()?.flags() & wdk_sys::FO_WRITE_THROUGH != 0)
                 });
-                let obligations = AcceptanceObligations::for_attempt(
-                    resolved.completion_durability(),
-                    through,
-                    self.paging.is_some() || self.paging_create.is_some(),
-                    notifications.crossings,
-                );
                 let Some(publication) = publication else {
                     return MutationStep::Transition(
                         self.complete_error(owned, DriverError::InternalInvariantViolation),
                     );
                 };
+                let obligations = AcceptanceObligations::for_attempt(
+                    resolved.completion_durability(),
+                    through,
+                    if matches!(&publication.effect, PendingDriverEffect::Write(_)) {
+                        resolved.write_through_durability()
+                    } else {
+                        ext4_core::MutationCompletionDurability::HomeCheckpoint
+                    },
+                    self.paging.is_some() || self.paging_create.is_some(),
+                    notifications.crossings,
+                );
                 let resources = resolved.observed_resources().resources();
                 let mut requested = match memory::DriverVec::try_with_capacity(resources.len()) {
                     Ok(requested) => requested,

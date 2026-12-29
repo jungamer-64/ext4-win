@@ -156,10 +156,10 @@ impl LoggedJournal {
             .checked_sub(area.first)
             .and_then(|n| n.checked_sub(self.delta_blocks))
             .ok_or(Error::JournalCorrupt)?;
-        Ok(
-            usize::try_from(u64::from(blocks) * u64::from(self.data.geometry.block_size.bytes()))
-                .unwrap_or(usize::MAX),
+        Ok(usize::try_from(
+            u64::from(blocks).saturating_mul(u64::from(self.data.geometry.block_size.bytes())),
         )
+        .unwrap_or(usize::MAX))
     }
 
     /// Appends to the next full transaction's TID. A full ring reservation must

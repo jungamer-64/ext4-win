@@ -544,7 +544,7 @@ enum CreateAbortContinuation {
     Restart,
 }
 
-/// Follows a mutation from admission to its acceptance, and further to the home checkpoint only
+/// Follows a mutation from admission to its acceptance, and further to a durability barrier only
 /// if the request needs one before its acknowledgment.
 #[derive(Debug)]
 enum MutationOperationState {
@@ -701,8 +701,8 @@ enum MutationOperationState {
         /// Permission to return if the mutation is not accepted.
         lease: DataWriteLease,
     },
-    /// The change is visible, but the request may complete only after its home checkpoint.
-    AwaitingCheckpoint(CheckpointAcknowledgment),
+    /// The change is visible, but the request may complete only after its durability barrier.
+    AwaitingDurability(DurabilityAcknowledgment),
     /// Every authority has been consumed.
     Terminal,
 }
@@ -763,10 +763,10 @@ pub(super) struct MutationRequestOperation {
     state: MutationOperationState,
 }
 
-/// Upper acknowledgment whose mutation is visible but whose physical retirement is unfinished.
+/// Upper acknowledgment whose mutation is visible but whose durability barrier is outstanding.
 #[derive(Debug)]
-enum CheckpointAcknowledgment {
-    /// Upper completion requires physical home writes after its semantic publication.
+enum DurabilityAcknowledgment {
+    /// Upper completion awaits the request's commit or home checkpoint.
     Terminal {
         owned: OwnedIrp,
         /// Already published result.
@@ -1456,7 +1456,7 @@ impl MutationRequestOperation {
             MutationOperationState::Accepting { context, lease, .. } => {
                 self.reject_written(context, lease, error, access)
             }
-            MutationOperationState::AwaitingCheckpoint(acknowledgment) => {
+            MutationOperationState::AwaitingDurability(acknowledgment) => {
                 self.fail_acknowledgment(acknowledgment, error)
             }
             _ => {
@@ -1497,8 +1497,14 @@ impl MutationRequestOperation {
                 MutationStep::Transition(OperationTransition::Publish { publication: self })
             }
             (
-                MutationOperationState::AwaitingCheckpoint(acknowledgment),
+                MutationOperationState::AwaitingDurability(acknowledgment),
                 Barrier::Journal(JournalGoal::Checkpointed(_)),
+            )
+            | (
+                MutationOperationState::AwaitingDurability(
+                    acknowledgment @ DurabilityAcknowledgment::Terminal { .. },
+                ),
+                Barrier::Journal(JournalGoal::Committed(_)),
             ) => self.advance_acknowledgment(acknowledgment, access),
             _ => {
                 crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()
@@ -1669,7 +1675,7 @@ impl MutationRequestOperation {
             // These phases only wait for the volume, and an accepted change cannot be cancelled.
             MutationOperationState::Reserved { .. }
             | MutationOperationState::Accepting { .. }
-            | MutationOperationState::AwaitingCheckpoint(_)
+            | MutationOperationState::AwaitingDurability(_)
             | MutationOperationState::Terminal => {
                 crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()
                     .bugcheck()
