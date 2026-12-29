@@ -80,8 +80,8 @@ pub(super) struct JournalState {
     committed: EpochSequence,
     /// Last epoch whose homes are durable.
     checkpointed: EpochSequence,
-    /// Distinct blocks of the running transaction.
-    running: usize,
+    /// Images and replayable changes are sealed together at one epoch.
+    running: RunningTransaction,
 }
 
 impl JournalState {

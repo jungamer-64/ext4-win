@@ -196,15 +196,12 @@ pub(crate) enum JournalRetirement {
 
 /// Log cursor after a transaction whose commit record is not yet durable.
 #[derive(Debug)]
-pub(crate) struct PreparedLoggedJournal(JournalData);
+pub(crate) struct PreparedLoggedJournal(LoggedJournal);
 
 impl PreparedLoggedJournal {
     /// Transfers the cursor once the commit record has reached storage.
-    pub(crate) fn into_logged(self) -> Journal<Logged> {
-        Journal {
-            data: self.0,
-            state: PhantomData,
-        }
+    pub(crate) fn into_logged(self) -> LoggedJournal {
+        self.0
     }
 }
 
@@ -605,10 +602,15 @@ pub(crate) enum ExternalJournalLoad {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Checkpointed;
 
-/// Committed transactions still need their homes written. The durable replay origin names the
-/// first of them.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Logged;
+/// A full transaction anchors the replay interval. A delta suffix cannot be
+/// checkpointed until another full transaction supersedes its last durable tail.
+#[derive(Debug)]
+pub(crate) struct LoggedJournal {
+    /// Cursor for the next ordinary transaction, also the TID of all appended deltas.
+    data: JournalData,
+    /// Number of durable blocks in the current TID's append-only fast commit area.
+    delta_blocks: u32,
+}
 
 /// Journal encoding prepared for the successor cursor, before its final flush.
 #[derive(Debug)]
