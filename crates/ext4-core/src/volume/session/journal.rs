@@ -6,7 +6,8 @@ use super::super::transaction::{
     CommittedTransaction, HomeBlockDurability, JournalPayloadDurability, StorageRequestSequence,
 };
 use super::{CommittedEpoch, EpochSequence, MountIdentity, MutationCoordinatorState};
-use crate::disk_format::journal::{Checkpointed, Journal, JournalCapacity, Logged};
+use crate::disk_format::journal::fast_commit::DeltaBatch;
+use crate::disk_format::journal::{Checkpointed, Journal, JournalCapacity, LoggedJournal};
 use crate::memory::FallibleVec;
 use crate::{Error, Result};
 use alloc::vec::Vec;
@@ -52,7 +53,7 @@ enum JournalLane {
     /// Committed images still await their home writes.
     Logged {
         /// Log that holds them.
-        journal: Journal<Logged>,
+        journal: LoggedJournal,
         /// Latest committed image of each block.
         homes: PendingHomes,
     },
@@ -61,6 +62,25 @@ enum JournalLane {
         /// Last epoch covered by those images.
         through: EpochSequence,
     },
+}
+
+/// The same sealing boundary consumes the full-image budget and delta candidate.
+#[derive(Debug)]
+struct RunningTransaction {
+    /// Unique addresses changed since the preceding seal.
+    images: usize,
+    /// A non-replayable change invalidates the candidate through the next seal.
+    deltas: DeltaBatch,
+}
+
+impl RunningTransaction {
+    /// Begins at a boundary at which every preceding effect has a journal owner.
+    const fn empty() -> Self {
+        Self {
+            images: 0,
+            deltas: DeltaBatch::empty(),
+        }
+    }
 }
 
 /// Journal lane and the progress of accepted epochs through it. Epochs that no mutation
@@ -100,7 +120,7 @@ impl JournalState {
             sealed: at,
             committed: at,
             checkpointed: at,
-            running: 0,
+            running: RunningTransaction::empty(),
         })
     }
 
@@ -165,15 +185,23 @@ impl JournalState {
             .count();
         let joined = self
             .running
+            .images
             .checked_add(added)
             .ok_or(Error::ArithmeticOverflow)?;
-        Ok((self.running == 0 || joined <= capacity.shared_transaction_images()).then_some(joined))
+        Ok(
+            (self.running.images == 0 || joined <= capacity.shared_transaction_images())
+                .then_some(joined),
+        )
     }
 
     /// Records the images of one accepted epoch.
-    pub(super) fn accept(&mut self, epoch: EpochSequence, running: usize) {
+    pub(super) fn accept(&mut self, epoch: EpochSequence, running: usize, deltas: DeltaBatch) {
         self.accepted = epoch;
-        self.running = running;
+        self.running.images = running;
+        self.running.deltas.join(
+            deltas,
+            self.capacity.map_or(0, |capacity| capacity.delta_bytes()),
+        );
     }
 
     /// Goal that size alone justifies, without any waiting caller. A commit starts at half of
@@ -183,8 +211,13 @@ impl JournalState {
         if current.releases.len() >= Self::RELEASED_RUNS {
             return Some(JournalGoal::Checkpointed(self.accepted));
         }
-        (self.running != 0 && self.running >= capacity.shared_transaction_images().div_ceil(2))
-            .then_some(JournalGoal::Committed(self.accepted))
+        (self.running.images != 0
+            && self.running.images >= capacity.shared_transaction_images().div_ceil(2))
+        .then_some(if capacity.delta_bytes() == 0 {
+            JournalGoal::Committed(self.accepted)
+        } else {
+            JournalGoal::Checkpointed(self.accepted)
+        })
     }
 
     /// Prepares the next step and hands the lane to it. A failure leaves the lane unchanged.
@@ -209,34 +242,82 @@ impl JournalState {
                 )
             }
             JournalLane::Logged { journal, homes } => {
-                let images = if checkpoint {
-                    Vec::new()
-                } else {
-                    self.running_images(current)?
-                };
-                let extended = if checkpoint {
-                    None
-                } else {
-                    journal.extend(&images)?
-                };
-                let Some(prepared) = extended else {
-                    let through = self.committed;
-                    let sequence = StorageRequestSequence::home_checkpoint(
-                        journal.prepare_checkpoint(homes.iter())?,
-                        current.mount,
-                        through,
-                    );
-                    self.lane = JournalLane::Checkpointing { through };
-                    return Ok(JournalWork::Checkpoint(sequence));
-                };
-                (prepared, homes.with_installed(images)?)
+                if !checkpoint {
+                    let images = self.running_images(current)?;
+                    if let Some(prepared) = journal.extend(&images)? {
+                        return self.start_commit(
+                            prepared,
+                            homes.with_installed(images)?,
+                            self.accepted,
+                            current,
+                        );
+                    }
+                    if matches!(goal, JournalGoal::Committed(_))
+                        && (journal.has_deltas() || matches!(self.running.deltas, DeltaBatch::Records(_)))
+                    {
+                        let merged = homes.with_installed(images)?;
+                        if let Some(prepared) =
+                            journal.append_deltas(&self.running.deltas, merged.len())?
+                        {
+                            return self.start_commit(prepared, merged, self.accepted, current);
+                        }
+                        if journal.has_deltas() && journal.fits_replacement(merged.len())? {
+                            let prepared = Self::consolidate(journal, &merged)?;
+                            return self.start_commit(prepared, merged, self.accepted, current);
+                        }
+                    }
+                }
+                // A checkpoint may race later acceptances. Promote only the durable
+                // snapshot when a new transaction cannot share its reservation.
+                let through = self.committed;
+                if journal.has_deltas() {
+                    let prepared = Self::consolidate(journal, homes)?;
+                    let snapshot = homes.with_installed(Vec::new())?;
+                    return self.start_commit(prepared, snapshot, through, current);
+                }
+                let sequence = StorageRequestSequence::home_checkpoint(
+                    journal.prepare_checkpoint(homes.iter())?,
+                    current.mount,
+                    through,
+                );
+                self.lane = JournalLane::Checkpointing { through };
+                return Ok(JournalWork::Checkpoint(sequence));
             }
         };
-        let through = self.accepted;
+        self.start_commit(prepared, homes, self.accepted, current)
+    }
+
+    /// # Errors
+    /// Returns a reference, allocation or encoding failure before consuming any live log.
+    fn consolidate(
+        journal: &LoggedJournal,
+        homes: &PendingHomes,
+    ) -> Result<crate::disk_format::journal::PreparedJournalCommit> {
+        let mut images = Vec::new();
+        images
+            .try_reserve_exact(homes.len())
+            .map_err(|_| Error::OutOfMemory)?;
+        for image in homes.iter() {
+            images.try_push(image.acquire()?)?;
+        }
+        journal.replace_deltas(&images)
+    }
+
+    /// # Errors
+    /// Failure to allocate the request sequence leaves all changes with the current owner.
+    fn start_commit(
+        &mut self,
+        prepared: crate::disk_format::journal::PreparedJournalCommit,
+        homes: PendingHomes,
+        through: EpochSequence,
+        current: &CommittedEpoch,
+    ) -> Result<JournalWork> {
         let sequence = StorageRequestSequence::log_commit(prepared, homes, current.mount, through)?;
         self.lane = JournalLane::Committing { through };
-        self.sealed = through;
-        self.running = 0;
+        if through > self.sealed {
+            self.sealed = through;
+            self.running = RunningTransaction::empty();
+        }
         Ok(JournalWork::Commit(sequence))
     }
 
@@ -246,7 +327,7 @@ impl JournalState {
     fn running_images(&self, current: &CommittedEpoch) -> Result<Vec<PendingImage>> {
         let mut images = Vec::new();
         images
-            .try_reserve_exact(self.running)
+            .try_reserve_exact(self.running.images)
             .map_err(|_| Error::OutOfMemory)?;
         for image in current
             .homes
@@ -264,7 +345,7 @@ impl JournalState {
     fn finish_commit(
         &mut self,
         through: EpochSequence,
-        journal: Journal<Logged>,
+        journal: LoggedJournal,
         homes: PendingHomes,
     ) -> Result<()> {
         if !matches!(self.lane, JournalLane::Committing { through: owner } if owner == through) {

@@ -6,7 +6,7 @@ use super::*;
 
 use crate::disk::storage::{MAX_TRANSFER_PEERS, TransferGroup, TransferPeer};
 use crate::disk_format::journal::{
-    Logged, PreparedCheckpointCommit, PreparedJournalCheckpoint, PreparedJournalCommit,
+    LoggedJournal, PreparedCheckpointCommit, PreparedJournalCheckpoint, PreparedJournalCommit,
     PreparedLoggedJournal,
 };
 use crate::volume::pending_home::PendingHomes;
@@ -316,7 +316,7 @@ impl CommittedTransaction {
     /// Consumes the proof of durability into the state that it authorizes.
     pub(in crate::volume) fn into_parts(
         self,
-    ) -> (MountIdentity, EpochSequence, Journal<Logged>, PendingHomes) {
+    ) -> (MountIdentity, EpochSequence, LoggedJournal, PendingHomes) {
         let SealedTransaction {
             mount,
             through,

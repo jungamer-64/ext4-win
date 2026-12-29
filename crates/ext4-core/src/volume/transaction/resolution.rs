@@ -55,6 +55,7 @@ impl MetadataMutation<'_, '_> {
             publication.require_reclaim_predecessor(coordinator)?;
         }
         self.stage_quota_usage(now)?;
+        let deltas = self.commit_changes()?;
         let mut journal_blocks = self
             .metadata_images(super::images::ImagePurpose::Mutation(now))?
             .into_blocks();
@@ -166,6 +167,7 @@ impl MetadataMutation<'_, '_> {
             outputs: MutationOutputs::resolved(node_metadata_updates, self.retained_node),
             data_writes,
             journal_blocks,
+            deltas,
             cluster_deltas: core::mem::take(&mut self.cluster_deltas),
         }))
     }

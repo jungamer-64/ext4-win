@@ -13,6 +13,7 @@ use crate::disk_format::inode::{
     FileSize, Inode, InodeId, InodeKind, InodeStorage, LinkCountAfterDecrement,
     NewDirectoryMetadata, NewFileMetadata, NewSymlinkMetadata, SymlinkTarget,
 };
+use crate::disk_format::journal::fast_commit::NamespaceChange;
 use crate::disk_format::name::Ext4Name;
 use crate::disk_format::superblock::DirectoryIndexing;
 use crate::error::{Error, Result};
@@ -228,7 +229,13 @@ impl MutationResolvePass<'_, '_, '_> {
             pass.mutation.inherit_acl(&parent_inode, &mut raw_inode)?;
             pass.mutation.initialize_inline_file(&mut raw_inode)?;
             let inode_id = raw_inode.id();
-            pass.add_directory_entry(parent.inode(), name, inode_id, DirectoryEntryKind::File)?;
+            pass.add_directory_entry(
+                parent.inode(),
+                name,
+                inode_id,
+                DirectoryEntryKind::File,
+                NamespaceChange::Create,
+            )?;
             pass.mutation.inode_updates.insert(raw_inode.into())?;
             Ok(TransactionFile {
                 id: FileNodeId::new(inode_id),
@@ -360,6 +367,7 @@ impl MutationResolvePass<'_, '_, '_> {
                     target_name,
                     source_inode_id,
                     source.entry_kind(),
+                    NamespaceChange::Link,
                 )?;
                 raw_source.increment_links_count()?;
             }
@@ -520,6 +528,7 @@ impl MutationResolvePass<'_, '_, '_> {
                 name,
                 inode_id,
                 DirectoryEntryKind::Directory,
+                NamespaceChange::Create,
             )?;
             pass.mutation
                 .increment_directory_links(parent.inode(), pass.now)?;
@@ -644,7 +653,13 @@ impl MutationResolvePass<'_, '_, '_> {
             pass.inherit_project(&parent_raw, &mut raw_inode, InodeKind::Symlink)?;
             drop(parent_raw);
             let inode_id = raw_inode.id();
-            pass.add_directory_entry(parent.inode(), name, inode_id, DirectoryEntryKind::Symlink)?;
+            pass.add_directory_entry(
+                parent.inode(),
+                name,
+                inode_id,
+                DirectoryEntryKind::Symlink,
+                NamespaceChange::Create,
+            )?;
             pass.mutation.inode_updates.insert(raw_inode.into())?;
             Ok(TransactionSymlink {
                 id: SymlinkNodeId::new(inode_id),
@@ -793,7 +808,13 @@ impl MutationResolvePass<'_, '_, '_> {
                     return Err(Error::InvalidDirectoryEntry);
                 }
             } else {
-                pass.add_directory_entry(target_parent, target_name, source.inode(), kind)?;
+                pass.add_directory_entry(
+                    target_parent,
+                    target_name,
+                    source.inode(),
+                    kind,
+                    NamespaceChange::Link,
+                )?;
                 let removed = pass.remove_directory_entry(source_parent, source_name)?;
                 if removed.inode() != source.inode() {
                     return Err(Error::InvalidDirectoryEntry);
@@ -1099,6 +1120,7 @@ impl MutationResolvePass<'_, '_, '_> {
         name: &Ext4Name,
         child: InodeId,
         kind: DirectoryEntryKind,
+        change: NamespaceChange,
     ) -> Result<()> {
         let (edit, mut raw_parent) = self.mutation.edit_live_inode(parent)?;
         let mut parent_inode = raw_parent.parse()?;
@@ -1109,6 +1131,8 @@ impl MutationResolvePass<'_, '_, '_> {
         let entry =
             self.mutation
                 .encode_directory_entry(&parent_inode, name, child, kind, self.crypto)?;
+        self.mutation
+            .track_binding(change, parent, child, entry.name())?;
         let disk_name = entry.name();
         let names = self
             .mutation
@@ -1222,6 +1246,12 @@ impl MutationResolvePass<'_, '_, '_> {
         else {
             return Err(Error::DirectoryEntryNotFound);
         };
+        self.mutation.track_binding(
+            NamespaceChange::Unlink,
+            parent,
+            location.entry.inode(),
+            location.entry.name(),
+        )?;
         let removed = location
             .block
             .remove(location.entry.name())?
@@ -1265,6 +1295,10 @@ impl MutationResolvePass<'_, '_, '_> {
         {
             return Ok(None);
         }
+        self.mutation
+            .track_binding(NamespaceChange::Link, parent, child, replacement.name())?;
+        self.mutation
+            .track_binding(NamespaceChange::Unlink, parent, child, source.name())?;
         let (edit, mut raw_parent) = self.mutation.edit_live_inode(parent)?;
         if parent_inode.flags().has_inline_data() {
             if let Some(result) =

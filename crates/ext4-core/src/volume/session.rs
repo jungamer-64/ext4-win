@@ -1248,10 +1248,11 @@ impl MutationCoordinatorState {
         successor: &CommittedEpoch,
         versions: ResourceVersionPublication,
         running: usize,
+        deltas: crate::disk_format::journal::fast_commit::DeltaBatch,
         ordered_tail: Option<OrderedTail>,
     ) {
         self.epoch = successor.publication_id();
-        self.journal.accept(successor.sequence, running);
+        self.journal.accept(successor.sequence, running, deltas);
         self.ordered_tail = ordered_tail;
         self.resource_versions.publish(versions);
     }

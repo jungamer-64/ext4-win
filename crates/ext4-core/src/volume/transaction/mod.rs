@@ -51,6 +51,7 @@ use alloc::{boxed::Box, vec::Vec};
 use crate::volume::inode_record::ExtentInodeRecord;
 
 mod allocation;
+mod changes;
 mod fast_commit;
 use allocation::AllocationExclusionSource;
 pub(super) use fast_commit::resolve_delta_postconditions;
@@ -422,6 +423,8 @@ struct MetadataMutation<'storage, 'epoch> {
     unchanged_block_dependencies: Vec<BlockAddress>,
     /// Inode bitmap images staged for allocation changes.
     inode_bitmap_updates: Vec<BlockImage>,
+    /// Names before directory packing loses the individual edits and their order.
+    bindings: Vec<changes::Binding>,
     /// Directory block images staged after dirent mutation.
     directory_updates: StagedBlocks,
     /// External extent tree blocks staged after extent mutation.
@@ -491,6 +494,8 @@ pub struct ResolvedMutation {
     outputs: MutationOutputs,
     /// Ordered data images that must be durable before journal metadata is written.
     data_writes: Vec<RangeWrite>,
+    /// Derived from the same sealed inode and namespace edits as the full images.
+    deltas: crate::disk_format::journal::fast_commit::DeltaBatch,
     /// Complete metadata and journaled data images supplied to JBD2 serialization.
     journal_blocks: Vec<JournalBlock>,
     /// Cluster-reference changes merged into the latest disjoint committed epoch at commit grant.
@@ -1128,6 +1133,7 @@ impl<'storage, 'epoch> MetadataMutation<'storage, 'epoch> {
             widest_placement: None,
             unchanged_block_dependencies: Vec::new(),
             inode_bitmap_updates: Vec::new(),
+            bindings: Vec::new(),
             directory_updates: StagedBlocks::default(),
             extent_updates: StagedBlocks::default(),
             xattr_updates: StagedBlocks::default(),

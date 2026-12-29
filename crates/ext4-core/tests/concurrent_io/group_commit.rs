@@ -10,6 +10,11 @@ const BLOCK: usize = 4096;
 /// # Errors
 /// Returns a malformed fixture field, a fragmented log allocation or a failed mount.
 fn internal_journal() -> Result<Fixture> {
+    internal_journal_at().map(|(fixture, _)| fixture)
+}
+
+/// Returns the physical origin for independent inspection of the contiguous test journal.
+fn internal_journal_at() -> Result<(Fixture, usize)> {
     let mut fixture = Fixture::new()?;
     let blocks = be32(&fixture.disk.journal, JOURNAL_SUPER + 0x10)?;
     let bytes = usize::try_from(blocks)
@@ -78,7 +83,7 @@ fn internal_journal() -> Result<Fixture> {
         .encode_inode(NodeId::File(owner), 0x0008_0000, None)?;
     fixture.disk.journal = Vec::new();
     fixture.remount()?;
-    Ok(fixture)
+    Ok((fixture, start))
 }
 
 /// Refreshes the checksum over the primary superblock.
@@ -648,5 +653,129 @@ fn a_full_transaction_keeps_the_written_mutation_for_the_next_one() -> Result<()
             .bytes(),
         offset.bytes()
     );
+    Ok(())
+}
+
+fn fast_volume(internal: bool, reserved: u32) -> Result<(Fixture, usize, usize)> {
+    let (mut fixture, origin) = if internal {
+        internal_journal_at()?
+    } else {
+        (Fixture::new()?, 0)
+    };
+    let filesystem = &mut fixture.disk.filesystem;
+    let features = fixture_u32(filesystem, 1116)? | 0x400;
+    put(filesystem, 1116, &features.to_le_bytes())?;
+    seal_superblock(filesystem)?;
+    let (media, offset) = if internal {
+        (filesystem, origin)
+    } else {
+        (&mut fixture.disk.journal, JOURNAL_SUPER)
+    };
+    let sb = media
+        .get_mut(offset..)
+        .and_then(|b| b.get_mut(..1024))
+        .ok_or(Error::DeviceRange)?;
+    assert_eq!(be32(sb, 0x28)? & 0x20, 0);
+    let first = be32(sb, 0x10)?
+        .checked_sub(reserved)
+        .and_then(|n| n.checked_add(1))
+        .and_then(|n| usize::try_from(n).ok())
+        .and_then(|n| n.checked_mul(BLOCK))
+        .and_then(|n| n.checked_add(origin))
+        .ok_or(Error::DeviceRange)?;
+    put(sb, 0x54, &reserved.to_be_bytes())?;
+    put(sb, 0xfc, &[0; 4])?;
+    let checksum = fixture_crc32c(u32::MAX, sb);
+    put(sb, 0xfc, &checksum.to_be_bytes())?;
+    fixture.remount()?;
+    Ok((fixture, offset, first))
+}
+
+/// Independently walks one block, including the length and transaction number of the tail.
+fn committed_tags(block: &[u8], tid: u32) -> Result<Vec<u16>> {
+    let mut tags = Vec::new();
+    let mut at = 0_usize;
+    loop {
+        let header = fixture_u32(block, at)?;
+        let tag = u16::try_from(header & 0xffff).map_err(|_| Error::JournalCorrupt)?;
+        let length = usize::try_from(header >> 16).map_err(|_| Error::JournalCorrupt)?;
+        let value = at.checked_add(4).ok_or(Error::DeviceRange)?;
+        at = value.checked_add(length).ok_or(Error::DeviceRange)?;
+        tags.push(tag);
+        if tag == 9 {
+            assert_eq!(fixture_u32(block, 8)?, tid);
+        }
+        if tag == 8 {
+            assert_eq!(at, BLOCK);
+            assert_eq!(fixture_u32(block, value)?, tid);
+            let crc_end = value.checked_add(4).ok_or(Error::DeviceRange)?;
+            assert_eq!(
+                fixture_u32(block, crc_end)?,
+                fixture_crc32c(0, block.get(..crc_end).ok_or(Error::DeviceRange)?)
+            );
+            return Ok(tags);
+        }
+    }
+}
+
+#[test]
+fn fast_commit_tails_survive_repeated_sync_and_full_replacement() -> Result<()> {
+    for internal in [false, true] {
+        let (mut fixture, sb, first) = fast_volume(internal, 3)?;
+        create(&mut fixture, b"anchor", b"full")?;
+        fixture.commit()?;
+        let reader = Fixture::new()?;
+        let mut stable = copy_media(&fixture.disk);
+        let mut expected = Contents::default();
+        for slot in 0..3_u8 {
+            let value = slot.wrapping_add(5);
+            create(&mut fixture, &slot_name(slot), &[value; BLOCK])?;
+            let prior = expected;
+            *expected
+                .get_mut(usize::from(slot))
+                .ok_or(Error::DeviceRange)? = Some(value);
+            let goal = JournalGoal::Committed(fixture.epoch.sequence());
+            stable = reach_observing(&mut fixture, goal, stable, &mut |disk| {
+                let observed = recovered(disk, &reader)?;
+                assert!(observed == prior || observed == expected);
+                Ok(())
+            })?;
+            assert_eq!(recovered(copy_media(&stable), &reader)?, expected);
+            if slot < 2 {
+                let media = if internal {
+                    &stable.filesystem
+                } else {
+                    &stable.journal
+                };
+                let header = media.get(sb..).ok_or(Error::DeviceRange)?;
+                assert_ne!(be32(header, 0x28)? & 0x20, 0);
+                let tid = be32(header, 0x18)?.wrapping_add(1);
+                let offset = first
+                    .checked_add(
+                        usize::from(slot)
+                            .checked_mul(BLOCK)
+                            .ok_or(Error::DeviceRange)?,
+                    )
+                    .ok_or(Error::DeviceRange)?;
+                let tags = committed_tags(
+                    media
+                        .get(offset..)
+                        .and_then(|b| b.get(..BLOCK))
+                        .ok_or(Error::DeviceRange)?,
+                    tid,
+                )?;
+                assert_eq!(tags.contains(&9), slot == 0);
+                for tag in [1, 3, 6] {
+                    assert!(tags.contains(&tag), "{tags:?}");
+                }
+            }
+        }
+        let goal = JournalGoal::Checkpointed(fixture.epoch.sequence());
+        stable = reach_observing(&mut fixture, goal, stable, &mut |disk| {
+            assert_eq!(recovered(disk, &reader)?, expected);
+            Ok(())
+        })?;
+        assert_eq!(recovered(stable, &reader)?, expected);
+    }
     Ok(())
 }

@@ -1385,7 +1385,17 @@ impl MountOperation {
 
     /// Validates the root inode and the entry points of any available quota trees.
     #[inline(never)]
-    fn validate_root(mut self: Box<Self>, publication: MountPublicationSeed) -> MountStep {
+    fn validate_root(mut self: Box<Self>, mut publication: MountPublicationSeed) -> MountStep {
+        if self.policy.access() == super::MountAccess::ReadWrite
+            && publication
+                .superblock
+                .features()
+                .contains(crate::FilesystemFeature::FastCommit)
+            && let Some(journal) = &mut publication.journal
+            && let Err(error) = journal.reserve_fast_commits()
+        {
+            return MountStep::Yield(self.fail(error));
+        }
         let result = {
             let device = OperationDevice::new(&mut self.filesystem);
             let mut volume =

@@ -92,7 +92,12 @@ impl PendingHomes {
 
     /// Whether every home is current.
     pub(super) const fn is_empty(&self) -> bool {
-        self.images == 0
+        self.len() == 0
+    }
+
+    /// Unique home addresses requiring credits in a full replacement transaction.
+    pub(super) const fn len(&self) -> usize {
+        self.images
     }
 
     /// Every image in ascending address order.

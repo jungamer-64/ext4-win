@@ -219,7 +219,7 @@ impl WrittenMutation {
         )?;
         let ordered_tail = ordered_tail
             .filter(|tail| tail.is_current(epoch.superblock.block_size(), &epoch.homes));
-        coordinator.publish_accepted(&epoch, versions, running, ordered_tail);
+        coordinator.publish_accepted(&epoch, versions, running, resolved.deltas, ordered_tail);
         Ok(Acceptance::Accepted(AcceptedMutation {
             epoch,
             retained: resolved
