@@ -29,14 +29,14 @@ fn format_image(linux: LinuxEnvironment, image: &Path) -> TaskResult<()> {
 
 /// # Errors
 /// Rejects a successful file observation with no independent evidence of a delta.
-fn require_log(linux: LinuxEnvironment, image: &Path) -> TaskResult<()> {
+fn require_log(linux: LinuxEnvironment, image: &Path) -> TaskResult<String> {
     let dump = debugfs_request_output(linux, image, "logdump -a")?;
     for tag in ["HEAD", "CREAT_DENTRY", "ADD_RANGE", "INODE", "TAIL"] {
         if !dump.contains(&format!("tag {tag},")) {
             return Err(io::Error::other(format!("missing fast commit {tag} in {dump}")).into());
         }
     }
-    Ok(())
+    Ok(dump)
 }
 
 /// Leaves a full base and two synchronous changes without clean close.
@@ -50,7 +50,7 @@ fn stage_core_log(image: &Path) -> TaskResult<()> {
         ext4_core::DeviceWriteAccess::Writable,
     )?;
     let (profile, mut epoch, mut coordinator, _mmp) = (*mounted).into_parts();
-    for name in [Some(b"anchor".as_slice()), Some(b"payload"), None] {
+    for name in [Some(b"anchor".as_slice()), Some(b"draft"), None] {
         let ticket = coordinator.admit_mutation().map_err(core_task_error)?;
         let (prepared, ()) = prepare_core_mutation(
             &mut storage,
@@ -60,14 +60,29 @@ fn stage_core_log(image: &Path) -> TaskResult<()> {
             ticket,
             |pass| {
                 let Some(name) = name else {
-                    let (_, id) = super::mutation::mutation_root_file(
-                        pass,
+                    let source = ext4_core::Ext4Name::new(b"draft")?;
+                    let (root, id) = super::mutation::mutation_root_file(pass, &source)?;
+                    pass.rename_child(
+                        root,
+                        &source,
+                        root,
                         &ext4_core::Ext4Name::new(b"payload")?,
+                        ext4_core::NamespaceDestination::Vacant,
                     )?;
                     let file = pass.file(id)?;
                     return pass.write_file_range(file, ext4_core::FileOffset::ZERO, PAYLOAD);
                 };
                 let root = pass.directory(ext4_core::DirectoryNodeId::ROOT)?;
+                if name == b"draft" {
+                    // Make the first CRC span more than one 4 KiB block.
+                    for byte in b'a'..=b'l' {
+                        pass.create_file(
+                            root,
+                            &ext4_core::Ext4Name::new(&[byte])?,
+                            mutation_file_metadata()?,
+                        )?;
+                    }
+                }
                 let node = pass.create_file(
                     root,
                     &ext4_core::Ext4Name::new(name)?,
@@ -92,10 +107,16 @@ pub(super) fn verify_recovery(linux: LinuxEnvironment, root: &Path) -> TaskResul
     let replay = root.join("fast-commit-replay.img");
     format_image(linux, &image)?;
     stage_core_log(&image)?;
-    require_log(linux, &image)?;
-    let dump = debugfs_request_output(linux, &image, "logdump -a")?;
-    if dump.matches("tag TAIL,").count() != 2 {
-        return Err(io::Error::other(format!("expected two sync boundaries in {dump}")).into());
+    let dump = require_log(linux, &image)?;
+    if dump.matches("tag TAIL,").count() != 2
+        || !dump.contains("tag ADD_ENTRY,")
+        || !dump.contains("tag DEL_ENTRY,")
+        || !dump.contains("tag PAD")
+    {
+        return Err(io::Error::other(format!(
+            "expected a multi-block creation and a rename in {dump}"
+        ))
+        .into());
     }
     fs::copy(&image, &replay)?;
     let mut checker = linux.command("e2fsck");
@@ -106,6 +127,7 @@ pub(super) fn verify_recovery(linux: LinuxEnvironment, root: &Path) -> TaskResul
         (&image, "core-fast-commit"),
         (&replay, "e2fsck-fast-commit"),
     ] {
+        super::debugfs::debugfs_require_absent(linux, path, "/draft")?;
         debugfs_require_file(linux, root, path, "/payload", PAYLOAD, 1, label)?;
         verify_internal_e2fsck_clean(linux, path, label)?;
     }
