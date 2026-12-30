@@ -30,7 +30,7 @@ if ($Case -ceq 'development') {
         Where-Object { $_.statistic -ceq 'median' })
     $namespaces = @($medians | Where-Object { $_.namespace })
     $builds = @($medians | Where-Object { $_.build })
-    if ($namespaces.Count -ne 12 -or $builds.Count -ne 1) {
+    if ($namespaces.Count -ne 14 -or $builds.Count -ne 1) {
         throw 'The development workload did not complete every profile'
     }
     "Median operations per second of five runs over $($namespaces[0].files) files."

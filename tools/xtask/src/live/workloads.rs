@@ -93,6 +93,21 @@ fn measure<T: Sync>(
     workers: usize,
     operation: impl Fn(&T) -> io::Result<()> + Sync,
 ) -> io::Result<Value> {
+    timed(items, workers, [], |item| {
+        operation(item)?;
+        Ok([])
+    })
+}
+
+/// Phase durations stay separate from throughput: parallel requests can overlap.
+/// # Errors
+/// Propagates failed operations, worker startup and missing or overflowing samples.
+fn timed<T: Sync, const N: usize>(
+    items: &[T],
+    workers: usize,
+    phases: [&str; N],
+    operation: impl Fn(&T) -> io::Result<[core::time::Duration; N]> + Sync,
+) -> io::Result<Value> {
     if workers == 0 || workers > items.len() {
         return Err(io::Error::other("each worker needs at least one operation"));
     }
@@ -116,10 +131,9 @@ fn measure<T: Sync>(
                     let begin = Instant::now();
                     for item in items.iter().skip(worker).step_by(workers) {
                         let before = Instant::now();
-                        operation(item)?;
-                        samples.push(
-                            u64::try_from(before.elapsed().as_nanos()).map_err(io::Error::other)?,
-                        );
+                        let parts = operation(item)?;
+                        let total = before.elapsed();
+                        samples.push((total, parts));
                     }
                     Ok((begin, Instant::now(), samples))
                 })?,
@@ -143,16 +157,34 @@ fn measure<T: Sync>(
         .map(|(a, b)| b.duration_since(a))
         .filter(|d| !d.is_zero())
         .ok_or_else(|| io::Error::other("no elapsed namespace workload"))?;
-    let mut samples: Vec<_> = results.into_iter().flat_map(|r| r.2).collect();
+    let all: Vec<_> = results.into_iter().flat_map(|r| r.2).collect();
+    let mut summary = latency(all.iter().map(|(total, _)| *total))?;
+    let count = u32::try_from(all.len()).map_err(io::Error::other)?;
+    summary["operations"] = json!(count);
+    summary["workers"] = json!(workers);
+    summary["iops"] = json!(f64::from(count) / elapsed.as_secs_f64());
+    summary["elapsed_ms"] = json!(elapsed.as_secs_f64() * 1000.0);
+    for (index, phase) in phases.into_iter().enumerate() {
+        summary[phase] = latency(
+            all.iter()
+                .filter_map(|(_, parts)| parts.get(index).copied()),
+        )?;
+    }
+    Ok(summary)
+}
+
+/// # Errors
+/// Rejects empty or unrepresentable nanosecond samples.
+fn latency(values: impl Iterator<Item = core::time::Duration>) -> io::Result<Value> {
+    let mut samples = values
+        .map(|duration| u64::try_from(duration.as_nanos()).map_err(io::Error::other))
+        .collect::<io::Result<Vec<_>>>()?;
     #[expect(
         clippy::disallowed_methods,
         reason = "host timestamps are totally ordered u64 values and the slice is sorted in place before computing quantiles"
     )]
     samples.sort_unstable();
     Ok(json!({
-        "operations": samples.len(), "workers": workers,
-        "iops": f64::from(u32::try_from(samples.len()).map_err(io::Error::other)?) / elapsed.as_secs_f64(),
-        "elapsed_ms": elapsed.as_secs_f64() * 1000.0,
         "p50_us": percentile(&samples, 50)?, "p95_us": percentile(&samples, 95)?, "p99_us": percentile(&samples, 99)?
     }))
 }
@@ -224,7 +256,7 @@ fn namespace(
 ) -> TaskResult<Value> {
     fs::create_dir(root)?;
     let mut expected = Vec::new();
-    let mut entries = Vec::new();
+    let mut entries = BTreeMap::new();
     for group in 0..directories {
         let dir = root.join(format!("d{group}"));
         fs::create_dir(&dir)?;
@@ -236,31 +268,55 @@ fn namespace(
                 format!("{id:06}-item")
             };
             let name = format!("{prefix}.rmeta");
-            entries.push(Entry {
-                path: dir.join(&name),
-                staging: dir.join(format!("{prefix}.tmp")),
-                absent: dir.join(format!("{prefix}.missing")),
-                payload: u64::try_from(id)?.to_le_bytes(),
-            });
+            entries.insert(
+                id,
+                Entry {
+                    path: dir.join(&name),
+                    staging: dir.join(format!("{prefix}.tmp")),
+                    absent: dir.join(format!("{prefix}.missing")),
+                    payload: u64::try_from(id)?.to_le_bytes(),
+                },
+            );
             names.insert(std::ffi::OsString::from(name));
         }
         expected.push((dir, names));
     }
+    // Striding by worker count keeps each worker on its own parent when the counts
+    // agree. Grouping the input by directory would start all workers in d0.
+    let entries: Vec<_> = entries.into_values().collect();
     let mut times = serde_json::Map::new();
     times.insert(
         "create".into(),
-        measure(&entries, workers, |entry| {
+        timed(&entries, workers, ["open", "write", "close"], |entry| {
+            let start = Instant::now();
             let mut file = File::create_new(&entry.path)?;
+            let opened = Instant::now();
             let written = file.write_all(&[0xff; 8]);
+            let finish = Instant::now();
             let closed = windows_host::close_file(file);
-            written.and(closed)
+            written.and(closed)?;
+            Ok([
+                opened.duration_since(start),
+                finish.duration_since(opened),
+                finish.elapsed(),
+            ])
         })?,
     );
+    let open = |write| {
+        timed(&entries, workers, ["acquire", "close"], |entry| {
+            let start = Instant::now();
+            let file = File::options().read(true).write(write).open(&entry.path)?;
+            let acquired = Instant::now();
+            windows_host::close_file(file)?;
+            Ok([acquired.duration_since(start), acquired.elapsed()])
+        })
+    };
     for phase in ["first", "repeat"] {
         times.insert(
             phase.into(),
             json!({
-                "open": measure(&entries, workers, |entry| windows_host::close_file(File::open(&entry.path)?))?,
+                "open": open(false)?,
+                "writable": open(true)?,
                 "attributes": measure(&entries, workers, |entry| {
                     if fs::metadata(&entry.path)?.len() != 8 {
                         return Err(io::Error::other("unexpected initial file size"));
@@ -456,7 +512,10 @@ pub(super) fn run(repository: &Path, root: &Path, output: &Path, artifact: &str)
     let files = 256;
     for repetition in 0..REPETITIONS {
         for workers in [1, 8, 32] {
-            for directories in [1, 8] {
+            for directories in [1, 8, 32] {
+                if directories == 32 && workers != 32 {
+                    continue;
+                }
                 for colliding in [false, true] {
                     let timings =
                         namespace(&root.join("churn"), files, workers, directories, colliding)?;
@@ -527,9 +586,13 @@ mod tests {
         let root = repository_root()?;
         let dir = create_task_directory(&root, "workload")?;
         let result = (|| -> TaskResult<()> {
-            for (workers, groups, shared) in [(1, 1, false), (8, 1, true), (32, 8, true)] {
+            for (workers, groups, shared) in
+                [(1, 1, false), (8, 1, true), (32, 8, true), (32, 32, false)]
+            {
                 let times = namespace(&dir.join("data"), 64, workers, groups, shared)?;
-                if times.pointer("/create/operations") != Some(&json!(64))
+                if times.pointer("/create/write/p99_us").is_none()
+                    || times.pointer("/first/writable/close/p50_us").is_none()
+                    || times.pointer("/create/operations") != Some(&json!(64))
                     || times.pointer("/delete/operations") != Some(&json!(64))
                 {
                     return Err(io::Error::other("incomplete namespace sample").into());

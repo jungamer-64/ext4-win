@@ -152,6 +152,12 @@ struct Measurement {
     p95_us: f64,
     /// Native-operation 99th percentile in microseconds.
     p99_us: f64,
+    /// Read latency tail in mixed and pure read traces.
+    read_p99_us: Option<f64>,
+    /// Write latency tail in mixed and pure write traces.
+    write_p99_us: Option<f64>,
+    /// Tail across the individual synchronization calls.
+    sync_p99_us: f64,
     /// Wall duration of the synchronized flush phase, outside operation timing.
     flush_ms: f64,
     /// Trace start through durable flush completion, including cached-write acceptance.
@@ -162,7 +168,9 @@ struct WorkerMeasurement {
     /// Bounds of the operation window, excluding setup, flush and readback.
     window: (Instant, Instant),
     /// Native operation timings in nanoseconds.
-    latencies: Vec<u64>,
+    latencies: Vec<(bool, u64)>,
+    /// Time in sync_all alone, excluding the surrounding open and close.
+    sync: Vec<u64>,
     /// Bounds of the flush phase, excluding readback and fixture restoration.
     flush_window: (Instant, Instant),
 }
@@ -478,7 +486,10 @@ fn worker(
                 )
                 .map_err(|error| io::Error::other(error.to_string()))?;
             }
-            latencies.push(u64::try_from(begun.elapsed().as_nanos()).map_err(io::Error::other)?);
+            latencies.push((
+                write,
+                u64::try_from(begun.elapsed().as_nanos()).map_err(io::Error::other)?,
+            ));
             if write {
                 *stamp = next;
             } else if buffer != expected {
@@ -489,14 +500,21 @@ fn worker(
         }
         let completed = Instant::now();
         participant.finish();
+        let mut sync = Vec::new();
+        sync.try_reserve_exact(paths.len())
+            .map_err(io::Error::other)?;
         let flush_started = Instant::now();
         for path in &paths {
             let file = open(path, profile.mode)?;
+            let start = Instant::now();
+            let result = file.sync_all();
+            let elapsed = start.elapsed();
             combine_verification_and_cleanup(
-                file.sync_all().map_err(Into::into),
+                result.map_err(Into::into),
                 windows_host::close_file(file).map_err(Into::into),
             )
             .map_err(|error| io::Error::other(error.to_string()))?;
+            sync.push(u64::try_from(elapsed.as_nanos()).map_err(io::Error::other)?);
         }
         let flushed = Instant::now();
         participant.flushed();
@@ -541,6 +559,7 @@ fn worker(
         Ok(WorkerMeasurement {
             window: (started, completed),
             latencies,
+            sync,
             flush_window: (flush_started, flushed),
         })
     })();
@@ -644,6 +663,7 @@ pub(super) fn run(
                     let mut first = None;
                     let mut last = None;
                     let mut samples = Vec::new();
+                    let mut sync = Vec::new();
                     let mut flush_first = None;
                     let mut flush_last = None;
                     for result in results {
@@ -657,6 +677,7 @@ pub(super) fn run(
                                 value.max(result.window.1)
                             }));
                         samples.extend(result.latencies);
+                        sync.extend(result.sync);
                         flush_first =
                             Some(flush_first.map_or(result.flush_window.0, |value: Instant| {
                                 value.min(result.flush_window.0)
@@ -670,7 +691,27 @@ pub(super) fn run(
                         clippy::disallowed_methods,
                         reason = "`u64` latencies order totally, so comparison cannot panic; the in-place unstable sort adds no allocation"
                     )]
-                    samples.sort_unstable();
+                    samples.sort_unstable_by_key(|(_, time)| *time);
+                    let tail = |write| -> io::Result<Option<f64>> {
+                        let subset = samples
+                            .iter()
+                            .filter_map(|(kind, value)| (*kind == write).then_some(*value))
+                            .collect::<Vec<_>>();
+                        (!subset.is_empty())
+                            .then(|| percentile(&subset, 99))
+                            .transpose()
+                    };
+                    let read_p99_us = tail(false)?;
+                    let write_p99_us = tail(true)?;
+                    let samples = samples
+                        .into_iter()
+                        .map(|(_, time)| time)
+                        .collect::<Vec<_>>();
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "synchronization timings are integer nanoseconds sorted in place after the workers have joined"
+                    )]
+                    sync.sort_unstable();
                     let elapsed = last
                         .zip(first)
                         .map(|(last, first)| last.duration_since(first).as_secs_f64())
@@ -683,6 +724,9 @@ pub(super) fn run(
                         p50_us: percentile(&samples, 50)?,
                         p95_us: percentile(&samples, 95)?,
                         p99_us: percentile(&samples, 99)?,
+                        read_p99_us,
+                        write_p99_us,
+                        sync_p99_us: percentile(&sync, 99)?,
                         flush_ms: flush_last
                             .zip(flush_first)
                             .map(|(last, first)| last.duration_since(first).as_secs_f64() * 1000.0)
