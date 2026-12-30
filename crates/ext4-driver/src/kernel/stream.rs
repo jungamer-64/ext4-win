@@ -1763,6 +1763,7 @@ impl NodeStream {
     }
 
     /// Asks the Cache Manager once, without waiting, whether it accepts `length` more dirty bytes.
+    /// `retrying` tells it that it refused this request before.
     /// The reactor may ask, because the answer needs neither paging nor a stream resource.
     #[cfg_attr(
         not(test),
@@ -1775,6 +1776,7 @@ impl NodeStream {
         &self,
         _file_object: crate::irp::ActiveFileObject<'_>,
         _length: u32,
+        _retrying: bool,
     ) -> bool {
         #[cfg(not(test))]
         {
@@ -1782,7 +1784,7 @@ impl NodeStream {
                 && unsafe {
                     // SAFETY: The active request retains this FILE_OBJECT and its stream, and the
                     // passive caller holds no filesystem resource.
-                    super::cache_transfer::WriteAdmission::new(false)
+                    super::cache_transfer::WriteAdmission::new(_retrying)
                         .accepted(_file_object.as_ptr(), _length)
                 }
         }

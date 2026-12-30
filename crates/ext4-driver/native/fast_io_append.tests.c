@@ -5,6 +5,7 @@
 #define assert(condition) do { if (!(condition)) { __builtin_trap(); } } while (0)
 #define _In_
 #define _Out_
+#define _Inout_
 #define _Success_(condition)
 #define _Must_inspect_result_
 #define _In_reads_bytes_(length)
@@ -32,7 +33,7 @@ typedef void *PVOID;
 typedef struct { LONGLONG QuadPart; } LARGE_INTEGER, *PLARGE_INTEGER;
 typedef struct { unsigned held; } ERESOURCE, FAST_MUTEX;
 typedef struct { NTSTATUS Status; ULONG_PTR Information; } IO_STATUS_BLOCK, *PIO_STATUS_BLOCK;
-typedef struct { LONGLONG Start, Eof, End, AllocationSize; LONG Projection; } EXT4WIN_APPEND_CLAIM;
+typedef struct { LONGLONG Start, Eof, End, AllocationSize; LONG Projection; ULONG AddsPage; } EXT4WIN_APPEND_CLAIM;
 typedef struct {
     struct { LARGE_INTEGER AllocationSize, FileSize, ValidDataLength; } Header;
     FAST_MUTEX HeaderMutex;
@@ -63,6 +64,8 @@ static IO_STATUS_BLOCK status;
 static enum event event;
 static unsigned selections, throttle_checks, acquisitions, releases, dates, projections, copies;
 static unsigned selected, fallbacks, completed;
+/* Whether the first and the repeated selection need a further dirty page. */
+static BOOLEAN adds_page[2];
 static UCHAR buffer[LENGTH];
 
 __declspec(dllimport) void __stdcall RaiseException(ULONG, ULONG, ULONG, const ULONG_PTR *);
@@ -126,14 +129,16 @@ static BOOLEAN ext4win_fast_io_select_append(PFILE_OBJECT observed, PLARGE_INTEG
     claim->End = claim->Start + (LONGLONG)length;
     claim->AllocationSize = PAGE_SIZE;
     claim->Projection = PROJECTED;
+    claim->AddsPage = (ULONG)adds_page[selections - 1];
     return TRUE;
 }
 static BOOLEAN CcCanIWrite(PFILE_OBJECT observed, ULONG length, BOOLEAN wait, BOOLEAN retrying)
 {
     assert(observed == &file && length == LENGTH && !wait);
-    assert(retrying == (throttle_checks != 0) && stream.MainResource.held == (retrying ? 1U : 0U));
+    assert(adds_page[selections - 1] && retrying == (throttle_checks != 0));
+    assert(stream.MainResource.held == selections - 1);
     throttle_checks++;
-    return !(retrying && event == THROTTLED_BEFORE_ACQUISITION);
+    return !(selections == 2 && event == THROTTLED_BEFORE_ACQUISITION);
 }
 /* The write is dated before any mutation can observe the end of file that it moves. */
 static void ext4win_section_accept_cached_write(const void *state)
@@ -188,6 +193,7 @@ static void reset(enum event selected_event)
     status.Status = 77;
     selections = throttle_checks = acquisitions = releases = dates = projections = copies = 0;
     selected = fallbacks = completed = 0;
+    adds_page[0] = adds_page[1] = TRUE;
 }
 
 static BOOLEAN append(void)
@@ -210,6 +216,21 @@ static void verify_refusals(void)
         assert(stream.Header.FileSize.QuadPart == eof);
         assert(stream.Header.ValidDataLength.QuadPart == EOF_BEFORE);
         assert(file.CurrentByteOffset.QuadPart == 11);
+    }
+}
+
+/* A throttled Cc is asked exactly when the current selection needs a further dirty page. */
+static void verify_admission(void)
+{
+    unsigned first, second;
+    for (first = 0; first <= 1; first++) {
+        for (second = 0; second <= 1; second++) {
+            reset(THROTTLED_BEFORE_ACQUISITION);
+            adds_page[0] = (BOOLEAN)first;
+            adds_page[1] = (BOOLEAN)second;
+            assert(append() == !second);
+            assert(throttle_checks == first + second && copies == (second ? 0U : 1U));
+        }
     }
 }
 
@@ -260,6 +281,7 @@ static void verify_unreadable_source(void)
 int main(void)
 {
     verify_refusals();
+    verify_admission();
     verify_completions();
     verify_unreadable_source();
     return 0;

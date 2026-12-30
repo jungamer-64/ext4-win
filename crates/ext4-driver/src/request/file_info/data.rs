@@ -2,8 +2,11 @@
 
 use super::*;
 use crate::{
-    irp::{DataCachePolicy, PassiveWork},
-    kernel::stream::AppendWindow,
+    irp::{DataCachePolicy, NativeAdmissionBudget, PassiveWork},
+    kernel::{
+        cache_transfer::{CACHE_PAGE_BYTES, adds_cache_page},
+        stream::AppendWindow,
+    },
     state::{
         DataTransferMode, FileObjectCacheLease, KernelDevice, NoIntermediateTransfer,
         RegularFileBacking,
@@ -111,6 +114,8 @@ pub(crate) enum WriteCachePlan {
     },
     /// The mutation only extends the file. The cache receives the bytes after its publication.
     CachedGrowth,
+    /// The Cache Manager refused a small extension. The request asks again after a delay.
+    AwaitCache,
     /// Direct, write-through or uncacheable extending I/O first establishes cache coherency.
     PurgeBeforeDirect(PassiveWork),
     /// Paging writeback or a coherent handle can enter the journal path directly.
@@ -153,33 +158,61 @@ impl WriteRoute {
 /// profit from it.
 const CACHED_GROWTH_LIMIT: usize = 1 << 20;
 
-/// Whether this handle write can extend its file first and let the cache accept the bytes later.
+/// Answer to a handle write that could extend its file through the cache.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GrowthAdmission {
+    /// The cache takes the bytes once the extension is published.
+    Accepted,
+    /// The cache should take them, but not before it has written back other data.
+    Deferred,
+    /// The journaled path takes them now.
+    Declined,
+}
+
+impl GrowthAdmission {
+    /// Decides one attempt. `accepts` asks the Cache Manager and learns whether it refused this
+    /// request before.
+    ///
+    /// The journaled path writes whole blocks, so a stream of writes below one page would write
+    /// each block again and again. Such a write waits, as a refused write inside the file does.
+    /// A longer one makes progress on the device at once. So does a write that has used up its
+    /// budget, because the journaled path does not depend on the Cache Manager.
+    fn decide(
+        adds_page: bool,
+        length: u32,
+        budget: &mut NativeAdmissionBudget,
+        accepts: impl FnOnce(bool) -> bool,
+    ) -> Self {
+        if !adds_page || accepts(budget.retrying()) {
+            Self::Accepted
+        } else if length < CACHE_PAGE_BYTES && budget.defer().is_ok() {
+            Self::Deferred
+        } else {
+            Self::Declined
+        }
+    }
+}
+
+/// Whether this handle write may extend its file first and let the cache take the bytes later.
 ///
 /// Writeback can split an unwritten extent and allocate an extent block for it. Internal quotas
 /// charge that block, and an already acknowledged write could no longer report a refusal. A file
 /// without a name keeps its private inode postimage, which has no separate extension step.
 /// # Errors
 /// Returns a malformed stream identity.
-fn admits_cached_growth(
-    file_object: crate::irp::ActiveFileObject<'_>,
+fn permits_cached_growth(
     opened: &OpenedRegularFile<'_>,
-    file_cache: &FileObjectCacheLease,
     length: usize,
     access: &MountedVolumeAccess<'_>,
 ) -> DriverResult<bool> {
-    if length == 0
-        || length >= CACHED_GROWTH_LIMIT
-        || access.mounted_profile().has_internal_quotas()
-        || opened.file_control_block().is_paging_file()
-        || matches!(
+    Ok(length != 0
+        && length < CACHED_GROWTH_LIMIT
+        && !access.mounted_profile().has_internal_quotas()
+        && !opened.file_control_block().is_paging_file()
+        && !matches!(
             access.regular_file_backing(opened.file_control_block())?,
             RegularFileBacking::Retained(_)
-        )
-    {
-        return Ok(false);
-    }
-    let length = u32::try_from(length).map_err(|_| DriverError::InvalidBufferSize)?;
-    Ok(file_cache.admits_growth_copy(file_object, length))
+        ))
 }
 
 /// Captures the exact stream authority required by one regular-file data IRP.
@@ -290,6 +323,8 @@ pub(crate) fn finish_cached_read(
 }
 
 /// Selects cached acceptance or a coherency purge before the journaled write path.
+///
+/// `admission` counts the refusals that the logical request has already waited out.
 /// # Errors
 ///
 /// Returns an access, range, buffer, byte-lock, stream-size, or stream-lease failure before any
@@ -298,6 +333,7 @@ pub(crate) fn prepare_write_cache_plan(
     mut request: PendingIrpLease<'_>,
     authority: &RegularFileDataAuthority,
     route: WriteRoute,
+    admission: &mut NativeAdmissionBudget,
     access: &MountedVolumeAccess<'_>,
 ) -> DriverResult<WriteCachePlan> {
     if matches!(authority, RegularFileDataAuthority::Paging(_)) {
@@ -351,9 +387,20 @@ pub(crate) fn prepare_write_cache_plan(
         if cacheable
             && !within_eof
             && !matches!(route, WriteRoute::Extended(_))
-            && admits_cached_growth(file_object, &opened, &file_cache, range.length(), access)?
+            && permits_cached_growth(&opened, range.length(), access)?
         {
-            return Ok(WriteCachePlan::CachedGrowth);
+            let length =
+                u32::try_from(range.length()).map_err(|_| DriverError::InvalidBufferSize)?;
+            match GrowthAdmission::decide(
+                adds_cache_page(eof, end),
+                length,
+                admission,
+                |retrying| file_cache.admits_growth_copy(file_object, length, retrying),
+            ) {
+                GrowthAdmission::Accepted => return Ok(WriteCachePlan::CachedGrowth),
+                GrowthAdmission::Deferred => return Ok(WriteCachePlan::AwaitCache),
+                GrowthAdmission::Declined => {}
+            }
         }
         if !cacheable || !within_eof {
             let policy = active.purge_failure_policy()?;
@@ -1722,6 +1769,39 @@ pub(crate) fn write(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// # Panics
+    /// Only a refused write below one page may wait, and only until its budget ends.
+    #[test]
+    fn a_refused_extension_waits_only_while_the_journal_would_amplify_it() {
+        let refuse = |_| false;
+        let mut budget = NativeAdmissionBudget::new();
+        assert_eq!(
+            GrowthAdmission::decide(false, 28, &mut budget, refuse),
+            GrowthAdmission::Accepted
+        );
+        assert_eq!(
+            GrowthAdmission::decide(true, CACHE_PAGE_BYTES, &mut budget, refuse),
+            GrowthAdmission::Declined
+        );
+        let mut deferrals = 0_u32;
+        while GrowthAdmission::decide(true, 28, &mut budget, |retrying| {
+            assert_eq!(retrying, deferrals != 0);
+            false
+        }) == GrowthAdmission::Deferred
+        {
+            deferrals = deferrals.saturating_add(1);
+        }
+        assert_ne!(deferrals, 0);
+        assert_eq!(
+            GrowthAdmission::decide(true, 28, &mut budget, refuse),
+            GrowthAdmission::Declined
+        );
+        assert_eq!(
+            GrowthAdmission::decide(true, 28, &mut budget, |retrying| retrying),
+            GrowthAdmission::Accepted
+        );
+    }
 
     /// # Panics
     /// A write whose extension is already published must keep its offset and stage its bytes.

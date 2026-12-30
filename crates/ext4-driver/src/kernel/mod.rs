@@ -1,7 +1,7 @@
 //! Kernel boundary helpers and WDK-facing services.
 
 mod cache_projection;
-mod cache_transfer;
+pub(crate) mod cache_transfer;
 pub(crate) mod cng;
 pub(crate) mod configuration_registry;
 #[cfg(not(test))]

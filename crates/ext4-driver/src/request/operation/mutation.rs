@@ -103,6 +103,8 @@ enum PreparedMutationRequest {
         authority: crate::request::file_info::RegularFileDataAuthority,
         /// Selected again before every resolution that owns no native gate yet.
         route: crate::request::file_info::WriteRoute,
+        /// Cache Manager refusals that this logical write may still wait out.
+        admission: crate::irp::NativeAdmissionBudget,
         /// Input bytes belong to this logical IRP across suspension and conflicts.
         snapshot: crate::request::file_info::WriteSnapshot,
     },
@@ -220,6 +222,7 @@ impl PreparedMutationRequest {
                 .map(|authority| Self::DataWrite {
                     authority,
                     route: crate::request::file_info::WriteRoute::Staged,
+                    admission: crate::irp::NativeAdmissionBudget::new(),
                     snapshot: crate::request::file_info::WriteSnapshot::new(),
                 })
             }
@@ -565,8 +568,9 @@ enum MutationOperationState {
         /// Completion or fresh resolution selected before yielding.
         continuation: CreateAbortContinuation,
     },
-    /// Atomic backout completed; the next actor event may restart resolution or honor cancellation.
-    RestartingAfterAbort { owned: OwnedIrp },
+    /// The request yielded the actor after its atomic backout or a Cache Manager refusal and holds
+    /// no resolved state. The next event restarts resolution or honors cancellation.
+    Restarting { owned: OwnedIrp },
     /// A handle mutation is ready to transfer its IRP to the stream oplock package.
     CheckingOplock {
         owned: OwnedIrp,
@@ -1158,7 +1162,7 @@ impl MutationRequestOperation {
             }
             (CreateAbortContinuation::Restart, Ok(())) => {
                 drop(self.write_open.take());
-                self.state = MutationOperationState::RestartingAfterAbort { owned };
+                self.state = MutationOperationState::Restarting { owned };
                 OperationTransition::DeferOperation { suspended: self }
             }
         }
@@ -1549,7 +1553,7 @@ impl MutationRequestOperation {
                 publication,
                 continuation,
             } => MutationStep::Transition(self.abort_create(owned, publication, continuation)),
-            MutationOperationState::RestartingAfterAbort { owned } => {
+            MutationOperationState::Restarting { owned } => {
                 if matches!(event, DispatchEvent::CancelRequested) {
                     MutationStep::Transition(
                         self.complete_error(owned, DriverError::from(Error::OperationCancelled)),
@@ -1894,8 +1898,8 @@ mod tests {
     /// # Errors
     /// Propagates mounted fixture and mutation admission failures.
     /// # Panics
-    /// Fails if admission skips resolution, or if a mutation cancelled before its purge or
-    /// writeback was queued reports another status.
+    /// Fails if admission skips resolution, or if a mutation cancelled before its purge, its
+    /// writeback or its next cache admission reports another status.
     #[test]
     #[expect(
         clippy::panic_in_result_fn,
@@ -1903,7 +1907,7 @@ mod tests {
     )]
     fn cancelled_cache_preparation_completes_the_retained_mutation() -> DriverResult<()> {
         let waits: [fn(OwnedIrp, EpochLease, MutationResolveOperation) -> MutationOperationState;
-            2] = [
+            3] = [
             |owned, epoch, resolve| MutationOperationState::CachePurging {
                 owned,
                 epoch,
@@ -1914,6 +1918,7 @@ mod tests {
                 epoch,
                 resolve,
             },
+            |owned, _epoch, _resolve| MutationOperationState::Restarting { owned },
         ];
         for wait in waits {
             let status = crate::irp::reactor::cancel_before_native_work(|owned, access| {

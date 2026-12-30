@@ -59,6 +59,8 @@ struct AppendClaim {
     allocation_size: i64,
     /// Raw [`CacheProjection`] that stays pending until the Cache Manager accepts the sizes.
     projection: i32,
+    /// Whether the write needs a further dirty page, which the Cache Manager must admit.
+    adds_page: u32,
 }
 
 /// One coherent, allocation-free metadata observation; header storage remains authoritative.
@@ -81,6 +83,7 @@ const _: () = {
     assert!(core::mem::offset_of!(TransferObservation, page_writer) == 40);
     assert!(core::mem::size_of::<AppendClaim>() == 40);
     assert!(core::mem::offset_of!(AppendClaim, projection) == 32);
+    assert!(core::mem::offset_of!(AppendClaim, adds_page) == 36);
     assert!(core::mem::size_of::<QuerySnapshot>() == 72);
 };
 
@@ -182,6 +185,8 @@ struct SelectedAppend {
     end: i64,
     /// `end` rounded up to the allocation unit.
     allocation_size: i64,
+    /// Whether the end leaves the last cache page of the file.
+    adds_page: bool,
 }
 
 /// Selects a write that starts inside the file or exactly at its end and moves that end without
@@ -212,6 +217,7 @@ fn select_append(
         start,
         end,
         allocation_size: end.checked_add(padding)?,
+        adds_page: super::cache_transfer::adds_cache_page(eof.unsigned_abs(), end.unsigned_abs()),
     })
 }
 
@@ -355,6 +361,7 @@ unsafe extern "system" fn ext4win_fast_io_select_append(
             end: append.end,
             allocation_size: append.allocation_size,
             projection: CacheProjection::Growth.raw(),
+            adds_page: u32::from(append.adds_page),
         });
     }
     unsafe {
@@ -621,19 +628,20 @@ mod tests {
     #[test]
     fn an_append_stays_between_the_end_of_file_and_the_window_limit() {
         let select = |offset, length| select_append(offset, length, 100, 8192, 4096);
-        let append = |start, end, allocation_size| {
+        let append = |start, end, allocation_size, adds_page| {
             Some(SelectedAppend {
                 start,
                 end,
                 allocation_size,
+                adds_page,
             })
         };
         // The end-of-file sentinel and the exact offset name the same write.
-        assert_eq!(select(-1, 60), append(100, 160, 4096));
-        assert_eq!(select(100, 60), append(100, 160, 4096));
-        assert_eq!(select(100, 4097), append(100, 4197, 8192));
-        assert_eq!(select(100, 8092), append(100, 8192, 8192));
-        assert_eq!(select(90, 11), append(90, 101, 4096));
+        assert_eq!(select(-1, 60), append(100, 160, 4096, false));
+        assert_eq!(select(100, 60), append(100, 160, 4096, false));
+        assert_eq!(select(100, 4097), append(100, 4197, 8192, true));
+        assert_eq!(select(100, 8092), append(100, 8192, 8192, true));
+        assert_eq!(select(90, 11), append(90, 101, 4096, false));
         // Inside the file, behind a gap, past the limit, empty and any other sentinel.
         for (offset, length) in [(90, 10), (101, 1), (100, 8093), (100, 0), (-1, 0), (-2, 8)] {
             assert_eq!(select(offset, length), None, "{offset}+{length}");

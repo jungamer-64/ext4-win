@@ -207,6 +207,7 @@ impl MutationRequestOperation {
             authority,
             route,
             snapshot,
+            ..
         } = request
             && let Some(resolution) = crate::request::file_info::try_retained_write(
                 owned.request(),
@@ -300,6 +301,7 @@ impl MutationRequestOperation {
                 authority,
                 route,
                 snapshot,
+                ..
             } => crate::request::file_info::write(
                 owned.request(),
                 mutation,
@@ -573,13 +575,17 @@ impl MutationRequestOperation {
         if size_changes.is_none()
             && deletion.is_none()
             && let PreparedMutationRequest::DataWrite {
-                authority, route, ..
+                authority,
+                route,
+                admission,
+                ..
             } = &mut self.request
         {
             let plan = match crate::request::file_info::prepare_write_cache_plan(
                 owned.request(),
                 authority,
                 *route,
+                admission,
                 access,
             ) {
                 Ok(plan) => plan,
@@ -603,6 +609,14 @@ impl MutationRequestOperation {
                         work: crate::irp::PassiveWork::write(file_object, owned, offset, length),
                         suspended: self,
                     });
+                }
+                crate::request::file_info::WriteCachePlan::AwaitCache => {
+                    self.state = MutationOperationState::Restarting { owned };
+                    // Writeback makes the room that this request waits for, so the wait must not
+                    // keep an intent that a paging write needs.
+                    return MutationStep::Transition(
+                        OperationTransition::RestartUnpublishedMutation { suspended: self },
+                    );
                 }
                 crate::request::file_info::WriteCachePlan::PurgeBeforeDirect(work) => {
                     self.state = MutationOperationState::CachePurging {

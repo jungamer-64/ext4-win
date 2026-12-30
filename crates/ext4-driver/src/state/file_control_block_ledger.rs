@@ -772,13 +772,14 @@ impl FileObjectCacheLease {
         &self,
         file_object: ActiveFileObject<'_>,
         length: u32,
+        retrying: bool,
     ) -> bool {
         file_object.address() == self.file_object
             && self
                 .stream
                 .stream()
                 .stream_context
-                .admits_growth_copy(file_object, length)
+                .admits_growth_copy(file_object, length, retrying)
     }
 
     /// Releases this FILE_OBJECT's private cache map.

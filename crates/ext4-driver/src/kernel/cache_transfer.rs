@@ -47,6 +47,22 @@ pub(super) fn validate_copy_range(offset: i64, length: u32, eof: i64) -> DriverR
     }
 }
 
+/// Size of one cache page, the unit in which the Cache Manager limits dirty data.
+pub(crate) const CACHE_PAGE_BYTES: u32 = wdk_sys::PAGE_SIZE;
+
+/// Whether moving the end of file from `eof` to `end` reaches a cache page behind the one that
+/// holds the last byte.
+///
+/// Growth inside that page dirties at most one page of the file however often it repeats, so it
+/// needs no answer from the Cache Manager. A refusal would cost such a write more than its page.
+pub(crate) fn adds_cache_page(eof: u64, end: u64) -> bool {
+    let last_page = |size: u64| {
+        size.checked_sub(1)?
+            .checked_div(u64::from(CACHE_PAGE_BYTES))
+    };
+    last_page(eof) != last_page(end)
+}
+
 /// Whether the next Cache Manager check is the first one for this write request.
 #[derive(Clone, Copy)]
 enum WriteAttempt {
@@ -123,6 +139,21 @@ mod tests {
         assert!(admission.checking());
         assert!(admission.checking());
         assert!(WriteAdmission::new(true).checking());
+    }
+
+    #[test]
+    fn growth_adds_a_page_only_behind_the_last_byte() {
+        for (eof, end, adds) in [
+            (0, 1, true),
+            (1, 4096, false),
+            (4095, 4096, false),
+            (4095, 4097, true),
+            (4096, 4097, true),
+            (4097, 8192, false),
+            (100, 8193, true),
+        ] {
+            assert_eq!(adds_cache_page(eof, end), adds, "{eof} to {end}");
+        }
     }
 
     #[test]

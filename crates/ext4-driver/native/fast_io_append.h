@@ -26,6 +26,23 @@ ext4win_append_source_readable(_In_reads_bytes_(length) const volatile UCHAR *so
     return TRUE;
 }
 
+/* Growth inside the last page needs no answer from Cc: it dirties only the page that holds the
+ * end of file, however often it repeats. `checked` remembers whether Cc has seen this write. */
+_Must_inspect_result_
+static BOOLEAN
+ext4win_append_admitted(
+    _In_ PFILE_OBJECT file,
+    _In_ ULONG length,
+    _In_ const EXT4WIN_APPEND_CLAIM *claim,
+    _Inout_ BOOLEAN *checked)
+{
+    const BOOLEAN retrying = *checked;
+
+    if (claim->AddsPage == 0) { return TRUE; }
+    *checked = TRUE;
+    return CcCanIWrite(file, length, FALSE, retrying);
+}
+
 /* Moves the header to the claimed end of file while the window still covers it. The reactor can
  * close the window without MainResource, so the test and the change share the header mutex.
  * ValidDataLength stays at the old end: Cc then zeroes new pages instead of reading them. */
@@ -76,17 +93,18 @@ ext4win_fast_io_append(
     EXT4WIN_APPEND_CLAIM claim;
     LARGE_INTEGER start;
     NTSTATUS result;
+    BOOLEAN checked = FALSE;
 
     if (!ext4win_stream_fast_io_stream(file, &stream) ||
         !ext4win_fast_io_select_append(file, offset, length, key, &claim) ||
         !ext4win_append_source_readable((const volatile UCHAR *)buffer, length) ||
-        !CcCanIWrite(file, length, FALSE, FALSE)) {
+        !ext4win_append_admitted(file, length, &claim, &checked)) {
         return FALSE;
     }
     ext4win_trace_selected(stream, EXT4WIN_TRACE_EVENT_FAST_IO_WRITE);
     wdk_sys_acquire_resource_exclusive(&stream->MainResource, TRUE);
     if (!ext4win_fast_io_select_append(file, offset, length, key, &claim) ||
-        !CcCanIWrite(file, length, FALSE, TRUE)) {
+        !ext4win_append_admitted(file, length, &claim, &checked)) {
         wdk_sys_release_resource(&stream->MainResource);
         ext4win_trace_fallback(stream, EXT4WIN_TRACE_EVENT_FAST_IO_WRITE);
         return FALSE;
