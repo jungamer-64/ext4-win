@@ -706,3 +706,34 @@ fn committed_directory_reads_are_revalidated_before_publication() -> Result<()> 
     }
     Ok(())
 }
+
+#[test]
+fn child_attributes_survive_probes_but_do_not_cross_siblings_or_epochs() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let a = NodeId::File(fixture.a);
+    let b = NodeId::File(fixture.b);
+    let present = XattrName::new(XattrNamespace::User, b"policy")?;
+    let missing = XattrName::new(XattrNamespace::User, b"absent")?;
+    for bytes in [b"one", b"two"] {
+        fixture.mutate(|pass| {
+            let target = pass.node(a)?;
+            pass.set_xattr(target, present.clone(), XattrValue::new(bytes)?)?;
+            Ok(())
+        })?;
+        fixture.read(|pass| {
+            let child =
+                pass.lookup_child(DirectoryNodeId::ROOT, &Ext4Name::new(b"concurrent-a")?)?;
+            assert!(matches!(child, ChildLookup::Found(_)));
+            assert!(pass.read_xattr(a, &missing)?.is_none());
+            assert!(pass.read_xattr(b, &present)?.is_none());
+            let (metadata, attributes) = pass.observe_node(a)?.into_parts();
+            assert_eq!(metadata.node(), a);
+            assert_eq!(
+                attributes.get(&present).map(XattrValue::bytes),
+                Some(bytes.as_slice())
+            );
+            Ok(())
+        })?;
+    }
+    Ok(())
+}

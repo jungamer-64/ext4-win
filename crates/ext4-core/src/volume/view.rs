@@ -53,6 +53,8 @@ enum ViewOrigin<'pass, 'state> {
 /// in a lower completion context.
 #[derive(Debug)]
 pub(super) struct EpochReadView<'storage, 'epoch> {
+    /// Last successful lookup, never carried into a resumed pass or a different epoch.
+    pub(super) lookup: Option<super::operation::LookupInode>,
     /// Retains key usage across the remainder of mutation resolution, including plaintext staging.
     key_dependency: KeySetDependency,
     /// Only a live observing pass can record resource versions.
@@ -72,6 +74,7 @@ impl<'storage, 'epoch> EpochReadView<'storage, 'epoch> {
         epoch: &'epoch CommittedEpoch,
     ) -> Self {
         Self {
+            lookup: None,
             key_dependency: KeySetDependency::Independent,
             device,
             superblock: epoch.superblock,
@@ -100,6 +103,7 @@ impl<'storage, 'epoch> EpochReadView<'storage, 'epoch> {
         clusters: Option<&'epoch ClusterReferenceIndex>,
     ) -> Self {
         Self {
+            lookup: None,
             key_dependency: KeySetDependency::Independent,
             device,
             superblock,
@@ -132,6 +136,7 @@ impl<'storage, 'epoch> EpochReadView<'storage, 'epoch> {
             device,
             superblock: epoch.superblock,
             fscrypt_keys: &epoch.fscrypt_keys,
+            lookup: None,
             key_dependency: KeySetDependency::Independent,
         }
     }

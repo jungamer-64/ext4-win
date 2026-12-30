@@ -92,7 +92,76 @@ impl NodeObservation {
     }
 }
 
+/// A name lookup authenticates the inode before it knows whether a caller needs
+/// attributes. An absent attribute probe can hand the entire set on to authorization.
+#[derive(Debug)]
+pub(super) struct LookupInode {
+    /// Fixed fields from the same record as the attributes.
+    pub(super) metadata: super::NodeMetadataSnapshot,
+    /// Attribute storage is opened only if a caller requests it.
+    attributes: LookupAttributes,
+}
+
+/// Owned before or after the first attribute probe.
+#[derive(Debug)]
+enum LookupAttributes {
+    /// The authenticated inode may still refer to external attribute storage.
+    Record(super::inode_record::LiveInodeRecord),
+    /// No value has been moved out of this set.
+    Complete(XattrSet),
+}
+
 impl EpochReadView<'_, '_> {
+    /// Projects the selected child while its inode and dependency are still in this pass.
+    pub(super) fn select_child(
+        &mut self,
+        record: super::inode_record::LiveInodeRecord,
+        inode: &crate::disk_format::inode::Inode,
+    ) -> NodeId {
+        let metadata = self.snapshot(inode);
+        self.lookup = Some(LookupInode {
+            metadata,
+            attributes: LookupAttributes::Record(record),
+        });
+        metadata.node()
+    }
+
+    /// Cache write coverage depends on the mounted quota policy.
+    pub(super) fn snapshot(
+        &self,
+        inode: &crate::disk_format::inode::Inode,
+    ) -> super::NodeMetadataSnapshot {
+        super::NodeMetadataSnapshot::from_inode(
+            inode,
+            self.superblock
+                .has_internal_quotas()
+                .then_some(self.superblock.block_size()),
+        )
+    }
+
+    /// A hit has already passed checksum and namespace validation and recorded
+    /// the resource version. Consumption transfers the record without cloning it.
+    /// # Errors
+    /// External attributes can still suspend this pass or fail validation.
+    fn take_lookup(&mut self, inode: InodeId) -> Result<Option<NodeObservation>> {
+        let Some(found) = self
+            .lookup
+            .take_if(|entry| entry.metadata.node().inode() == inode)
+        else {
+            return Ok(None);
+        };
+        let xattrs = match found.attributes {
+            LookupAttributes::Record(record) => {
+                self.read_inode_xattrs_from_live(&record)?.into_public()
+            }
+            LookupAttributes::Complete(set) => set,
+        };
+        Ok(Some(NodeObservation {
+            metadata: found.metadata,
+            xattrs,
+        }))
+    }
+
     /// Linked and retained paths establish liveness independently before this decode.
     /// # Errors
     /// Rejects stale node kinds and invalid or unreadable attribute storage.
@@ -102,12 +171,7 @@ impl EpochReadView<'_, '_> {
         record: &super::inode_record::LiveInodeRecord,
         inode: crate::disk_format::inode::Inode,
     ) -> Result<NodeObservation> {
-        let metadata = super::NodeMetadataSnapshot::from_inode(
-            &inode,
-            self.superblock
-                .has_internal_quotas()
-                .then_some(self.superblock.block_size()),
-        );
+        let metadata = self.snapshot(&inode);
         drop(inode);
         if metadata.node() != node {
             return Err(Error::WrongInodeKind);
@@ -453,9 +517,9 @@ impl<'storage, 'epoch, Pass: ReadSource<'storage, 'epoch>> CommittedReadPass for
         let node = *child.node();
         let view = self.parts().0;
         view.superblock.require_namespace_inode(node.inode())?;
-        let inode = view.read_inode_record(node.inode())?;
-        let generation = inode.generation();
-        if LoadedNode::from_inode(inode).id() != node {
+        let metadata = view.load_inode_metadata(node.inode())?;
+        let generation = metadata.generation();
+        if metadata.node() != node {
             return Err(Error::InvalidInode);
         }
         let mount = view.published_epoch().ok_or(Error::StaleReadContext)?.mount;
@@ -465,6 +529,12 @@ impl<'storage, 'epoch, Pass: ReadSource<'storage, 'epoch>> CommittedReadPass for
     fn observe_node(&mut self, node: NodeId) -> Result<NodeObservation> {
         let view = self.parts().0;
         view.superblock.require_namespace_inode(node.inode())?;
+        if let Some(observed) = view.take_lookup(node.inode())? {
+            if observed.metadata.node() != node {
+                return Err(Error::WrongInodeKind);
+            }
+            return Ok(observed);
+        }
         let (record, inode) = view
             .read_raw_inode_record(node.inode())?
             .into_parsed_live()?;
@@ -500,7 +570,18 @@ impl<'storage, 'epoch, Pass: ReadSource<'storage, 'epoch>> CommittedReadPass for
     }
 
     fn read_xattr(&mut self, node: NodeId, name: &XattrName) -> Result<Option<XattrValue>> {
-        self.parts().0.read_inode_xattr(node.inode(), name)
+        let view = self.parts().0;
+        if let Some(mut observed) = view.take_lookup(node.inode())? {
+            let value = observed.xattrs.remove(name)?;
+            if value.is_none() {
+                view.lookup = Some(LookupInode {
+                    metadata: observed.metadata,
+                    attributes: LookupAttributes::Complete(observed.xattrs),
+                });
+            }
+            return Ok(value);
+        }
+        view.read_inode_xattrs(node.inode())?.remove(name)
     }
 
     fn read_file(

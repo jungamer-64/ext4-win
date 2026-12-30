@@ -34,7 +34,7 @@ use crate::disk_format::superblock::{
     BlockGroupId, ClusterAddress, MetadataChecksum, Superblock, XattrMutationSupport,
 };
 use crate::disk_format::xattr as xattr_storage;
-use crate::disk_format::xattr::{InodeXattrSet, XattrName, XattrSet, XattrValue};
+use crate::disk_format::xattr::{InodeXattrSet, XattrSet, XattrValue};
 use crate::error::{Error, Result};
 use crate::memory;
 use crate::memory::FallibleVec;
@@ -469,20 +469,6 @@ impl EpochReadView<'_, '_> {
         Ok(self.read_inode_xattrs_from_live(&inode)?.into_public())
     }
 
-    /// Moves the matching value out of a temporary public attribute set. A missing name yields
-    /// `None`; removing it from the snapshot does not alter the inode.
-    ///
-    /// # Errors
-    /// Propagates errors reading the full set and checking the selected vector position.
-    pub(super) fn read_inode_xattr(
-        &mut self,
-        inode_id: InodeId,
-        name: &XattrName,
-    ) -> Result<Option<XattrValue>> {
-        // The set is an owned read snapshot; move its value without changing the inode.
-        self.read_inode_xattrs(inode_id)?.remove(name)
-    }
-
     /// Resolves a context against the operation's key snapshot and records its freshness dependency.
     /// # Errors
     /// Returns resource-observation failure or a missing encryption key.
@@ -610,12 +596,13 @@ impl EpochReadView<'_, '_> {
         inode_id: InodeId,
     ) -> Result<NodeMetadataSnapshot> {
         self.superblock.require_namespace_inode(inode_id)?;
-        Ok(NodeMetadataSnapshot::from_inode(
-            &self.read_inode_record(inode_id)?,
-            self.superblock
-                .has_internal_quotas()
-                .then_some(self.superblock.block_size()),
-        ))
+        if let Some(found) = &self.lookup
+            && found.metadata.node().inode() == inode_id
+        {
+            return Ok(found.metadata);
+        }
+        let inode = self.read_inode_record(inode_id)?;
+        Ok(self.snapshot(&inode))
     }
 
     /// Loads an inode through a previously validated public identity.
@@ -1525,9 +1512,6 @@ impl EpochReadView<'_, '_> {
             {
                 return Err(Error::InvalidEncryptionContext);
             }
-            // Only the typed identity survives name projection, not either child inode image.
-            drop(record);
-            let node = LoadedNode::from_inode(inode).id();
             let folded = parent.inode().flags().has_casefold();
             let stored = if folded && !raw_directory_name_is_visible(parent, &raw) {
                 self.project_directory_name(parent, &raw, crypto)?
@@ -1539,6 +1523,7 @@ impl EpochReadView<'_, '_> {
             } else {
                 name.try_to_owned_name()?
             };
+            let node = self.select_child(record, &inode);
             return Ok(ChildLookup::Found(super::DirectoryChild::new(
                 parent.id(),
                 stored,
