@@ -472,9 +472,8 @@ fn measure_wsl(
         if !share.join("lost+found").is_dir() {
             return Err(io::Error::other("Windows cannot see the Linux ext4 mount").into());
         }
-        let through_share =
+        let (through_share, images) =
             measure_share(root, project, sources, share, &outputs.join("wsl-share"))?;
-        let images = LinkedImage::locate(share, &through_share)?;
         for image in &images {
             fs::File::options()
                 .write(true)
@@ -517,19 +516,21 @@ fn verify_mounted_images(mount: &str, images: &[LinkedImage]) -> TaskResult<()> 
     Ok(())
 }
 
+/// Builds through the share and locates the images while the paths of the build still resolve:
+/// `SCons` places its image below a drive letter that this function withdraws.
 /// # Errors
-/// Returns staging, drive assignment or build failures.
+/// Returns staging, drive assignment or build failures, or an image outside the share.
 fn measure_share(
     root: &Path,
     project: Project,
     sources: &Sources,
     share: &Path,
     outputs: &Path,
-) -> TaskResult<Results> {
+) -> TaskResult<(Results, Vec<LinkedImage>)> {
     sources.stage(root, &share.join("src"))?;
     let volume = share.to_string_lossy();
-    let measure = |workspace: &Path| {
-        measure_location(
+    let measure = |workspace: &Path| -> TaskResult<_> {
+        let results = measure_location(
             &Tools::Windows,
             project,
             Location {
@@ -538,7 +539,9 @@ fn measure_share(
                 redirect: Some(share),
                 volume: &volume,
             },
-        )
+        )?;
+        let images = LinkedImage::locate(share, &results)?;
+        Ok((results, images))
     };
     if project != Project::Godot {
         return measure(&share.join("src"));
