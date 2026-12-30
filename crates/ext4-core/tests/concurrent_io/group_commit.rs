@@ -700,6 +700,64 @@ fn enable_fast_commits(
     Ok((fixture, offset, first))
 }
 
+/// A same-directory rename can reuse the source slot on a completely packed
+/// leaf. Recovery must not transiently need room for both names.
+#[test]
+fn fast_commit_rename_preserves_a_packed_directory_allocation() -> Result<()> {
+    let (mut fixture, _, _) = fast_volume(false, 8)?;
+    let source = Ext4Name::new(&[b'a'; 255])?;
+    let target = Ext4Name::new(&[b'z'; 255])?;
+    let (parent, child) = fixture.edit(|pass| {
+        let root = pass.directory(DirectoryNodeId::ROOT)?;
+        let directory = pass.create_directory(
+            root,
+            &Ext4Name::new(b"packed")?,
+            NewDirectoryMetadata::new(namespace_owner(), Ext4Permissions::new(0o755)?),
+        )?;
+        let file = pass.create_file(directory, &source, file_metadata()?)?;
+        for byte in b'b'..=b'o' {
+            pass.create_file(directory, &Ext4Name::new(&[byte; 255])?, file_metadata()?)?;
+        }
+        Ok((directory.id(), file.id()))
+    })?;
+    fixture.commit()?;
+    fixture.edit(|pass| {
+        let directory = pass.directory(parent)?;
+        pass.rename_child(
+            directory,
+            &source,
+            directory,
+            &target,
+            NamespaceDestination::Vacant,
+        )?;
+        // A later eligible edit must not restart logging midway through the mutation.
+        let root = pass.directory(DirectoryNodeId::ROOT)?;
+        pass.create_file(root, &Ext4Name::new(b"other")?, file_metadata()?)?;
+        Ok(())
+    })?;
+    fixture.commit()?;
+    let before = fixture.read(|pass| Ok(pass.load_directory(parent)?.allocation_size()))?;
+    assert_eq!(before.bytes(), 4096);
+    fixture.remount()?;
+    assert!(matches!(
+        fixture.read(|pass| pass.lookup_child(DirectoryNodeId::ROOT, &Ext4Name::new(b"other")?))?,
+        ChildLookup::Found(_)
+    ));
+    assert!(
+        matches!(fixture.read(|pass| pass.lookup_child(parent, &target))?,
+        ChildLookup::Found(entry) if *entry.node() == NodeId::File(child))
+    );
+    assert!(matches!(
+        fixture.read(|pass| pass.lookup_child(parent, &source))?,
+        ChildLookup::NotFound
+    ));
+    assert_eq!(
+        fixture.read(|pass| Ok(pass.load_directory(parent)?.allocation_size()))?,
+        before
+    );
+    Ok(())
+}
+
 /// A parent with an older on-disk timestamp must reflect the durable creation.
 #[test]
 fn fast_commit_preserves_parent_times_after_creation() -> Result<()> {

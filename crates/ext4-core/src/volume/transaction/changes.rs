@@ -27,13 +27,8 @@ impl MetadataMutation<'_, '_> {
         child: InodeId,
         name: &Ext4Name,
     ) -> Result<()> {
-        if self
-            .volume
-            .superblock
-            .features()
-            .contains(crate::FilesystemFeature::FastCommit)
-        {
-            self.bindings.try_push(Binding {
+        if let Some(bindings) = &mut self.bindings {
+            bindings.try_push(Binding {
                 change,
                 parent,
                 child,
@@ -47,16 +42,16 @@ impl MetadataMutation<'_, '_> {
     /// resolve the removal to the very entry that the link just installed.
     /// # Errors
     /// Propagates an invalid directory encoding or failed Unicode comparison.
-    fn aliases_unlink(&self, directory: &Inode) -> Result<bool> {
+    fn aliases_unlink(&self, directory: &Inode, bindings: &[Binding]) -> Result<bool> {
         if !directory.flags().has_casefold() {
             return Ok(false);
         }
         let names = self.volume.superblock.name_semantics(directory)?;
-        for (index, link) in self.bindings.iter().enumerate() {
+        for (index, link) in bindings.iter().enumerate() {
             if link.parent != directory.id() || link.change != NamespaceChange::Link {
                 continue;
             }
-            for removal in self.bindings.iter().skip(index) {
+            for removal in bindings.iter().skip(index) {
                 if removal.change == NamespaceChange::Unlink
                     && removal.parent == link.parent
                     && removal.child == link.child
@@ -74,9 +69,11 @@ impl MetadataMutation<'_, '_> {
     /// # Errors
     /// Original metadata reads can suspend, and corrupt trees or allocation failure abort resolution.
     pub(super) fn commit_changes(&mut self, now: Ext4Timestamp) -> Result<DeltaBatch> {
+        let Some(bindings) = self.bindings.as_deref() else {
+            return Ok(DeltaBatch::Full);
+        };
         let sb = self.volume.superblock;
-        if !sb.features().contains(crate::FilesystemFeature::FastCommit)
-            || self.inode_updates.len() == 0
+        if self.inode_updates.len() == 0
             || self.primary.orphan_head.is_some()
             || self.primary.label.is_some()
             || self.primary.mark_error
@@ -87,7 +84,7 @@ impl MetadataMutation<'_, '_> {
                 .file_writes
                 .iter()
                 .any(|write| write.persistence == FileDataPersistence::Journaled)
-            || (!self.directory_updates.images().is_empty() && self.bindings.is_empty())
+            || (!self.directory_updates.images().is_empty() && bindings.is_empty())
         {
             return Ok(DeltaBatch::Full);
         }
@@ -96,11 +93,10 @@ impl MetadataMutation<'_, '_> {
         // may differ, so the image cannot undo a replayed layout change.
         for record in self.inode_updates.records() {
             let id = record.id();
-            if !self.bindings.iter().any(|entry| entry.parent == id) {
+            if !bindings.iter().any(|entry| entry.parent == id) {
                 continue;
             }
-            if self
-                .bindings
+            if bindings
                 .iter()
                 .any(|entry| entry.child == id && entry.change == NamespaceChange::Create)
             {
@@ -124,7 +120,7 @@ impl MetadataMutation<'_, '_> {
             }
             batch.inode(id, prefix(live)?)?;
         }
-        for binding in &self.bindings {
+        for binding in bindings {
             if binding.change == NamespaceChange::Create {
                 let Some(StagedInodeRecord::Live(inode)) = self.inode_updates.find(binding.child)
                 else {
@@ -155,12 +151,10 @@ impl MetadataMutation<'_, '_> {
             if sb.is_quota_inode(id) {
                 return Ok(DeltaBatch::Full);
             }
-            let created = self
-                .bindings
+            let created = bindings
                 .iter()
                 .any(|b| b.child == id && b.change == NamespaceChange::Create);
-            let removed = self
-                .bindings
+            let removed = bindings
                 .iter()
                 .any(|b| b.child == id && b.change == NamespaceChange::Unlink);
             // UNLINK records the removal of a name. It cannot require every replay
@@ -187,8 +181,8 @@ impl MetadataMutation<'_, '_> {
                 None
             } else {
                 if inode.kind() == InodeKind::Directory {
-                    if self.bindings.iter().any(|entry| entry.parent == id)
-                        && !self.aliases_unlink(&inode)?
+                    if bindings.iter().any(|entry| entry.parent == id)
+                        && !self.aliases_unlink(&inode, bindings)?
                     {
                         continue;
                     }

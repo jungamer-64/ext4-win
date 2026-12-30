@@ -1295,12 +1295,9 @@ impl MutationResolvePass<'_, '_, '_> {
         {
             return Ok(None);
         }
-        self.mutation
-            .track_binding(NamespaceChange::Link, parent, child, replacement.name())?;
-        self.mutation
-            .track_binding(NamespaceChange::Unlink, parent, child, source.name())?;
         let (edit, mut raw_parent) = self.mutation.edit_live_inode(parent)?;
         if parent_inode.flags().has_inline_data() {
+            self.mutation.bindings = None;
             if let Some(result) =
                 self.mutation
                     .edit_inline_directory(&mut raw_parent, |_parent, first, second| {
@@ -1342,55 +1339,69 @@ impl MutationResolvePass<'_, '_, '_> {
         if location.entry.inode() != child {
             return Err(Error::InvalidDirectoryEntry);
         }
-        if parent_inode.directory_storage_kind()? == DirectoryStorageKind::HTree {
-            let removed = location
-                .block
-                .remove(source.name())?
-                .ok_or(Error::DirectoryEntryNotFound)?;
-            self.mutation
-                .directory_updates
-                .stage(location.physical, location.block.into_bytes())?;
-            self.mutation.insert_htree_directory_entry(
-                &mut raw_parent,
-                &parent_inode,
-                replacement,
-            )?;
-            raw_parent.touch_contents(self.now)?;
-            self.mutation
-                .inode_updates
-                .finish_edit(edit, raw_parent.into())?;
-            return Ok(Some(removed));
-        }
-        match location.block.rename(source.name(), &replacement) {
-            Ok(Some(removed)) => {
-                self.mutation
-                    .directory_updates
-                    .stage(location.physical, location.block.into_bytes())?;
-                raw_parent.touch_contents(self.now)?;
-                self.mutation
-                    .inode_updates
-                    .finish_edit(edit, raw_parent.into())?;
-                Ok(Some(removed))
+        let storage = parent_inode.directory_storage_kind()?;
+        // LINK must precede UNLINK for replay. Reusing the old slot can
+        // otherwise require an extra block only after a crash. A linear leaf
+        // can keep this insertion. Indexed names must follow the hash route.
+        let mut pending = if self.mutation.bindings.is_some() {
+            let fits = match storage {
+                DirectoryStorageKind::Linear => location.block.insert(&replacement)?,
+                DirectoryStorageKind::HTree => location.block.can_insert(&replacement)?,
+            };
+            if fits {
+                self.mutation.track_binding(
+                    NamespaceChange::Link,
+                    parent,
+                    child,
+                    replacement.name(),
+                )?;
+                self.mutation.track_binding(
+                    NamespaceChange::Unlink,
+                    parent,
+                    child,
+                    source.name(),
+                )?;
+                (storage == DirectoryStorageKind::HTree).then_some(replacement)
+            } else {
+                self.mutation.bindings = None;
+                Some(replacement)
             }
-            Ok(None) => Err(Error::DirectoryEntryNotFound),
-            Err(Error::NoSpace) => {
-                let removed = location
+        } else {
+            Some(replacement)
+        };
+        let removed = if storage == DirectoryStorageKind::Linear
+            && let Some(entry) = &pending
+        {
+            match location.block.rename(source.name(), entry) {
+                Ok(Some(removed)) => {
+                    pending = None;
+                    removed
+                }
+                Ok(None) => return Err(Error::DirectoryEntryNotFound),
+                Err(Error::NoSpace) => location
                     .block
                     .remove(source.name())?
-                    .ok_or(Error::DirectoryEntryNotFound)?;
-                self.mutation
-                    .directory_updates
-                    .stage(location.physical, location.block.into_bytes())?;
-                self.mutation
-                    .insert_encoded_directory_entry(&mut raw_parent, replacement)?;
-                raw_parent.touch_contents(self.now)?;
-                self.mutation
-                    .inode_updates
-                    .finish_edit(edit, raw_parent.into())?;
-                Ok(Some(removed))
+                    .ok_or(Error::DirectoryEntryNotFound)?,
+                Err(error) => return Err(error),
             }
-            Err(error) => Err(error),
+        } else {
+            location
+                .block
+                .remove(source.name())?
+                .ok_or(Error::DirectoryEntryNotFound)?
+        };
+        self.mutation
+            .directory_updates
+            .stage(location.physical, location.block.into_bytes())?;
+        if let Some(entry) = pending {
+            self.mutation
+                .insert_encoded_directory_entry(&mut raw_parent, entry)?;
         }
+        raw_parent.touch_contents(self.now)?;
+        self.mutation
+            .inode_updates
+            .finish_edit(edit, raw_parent.into())?;
+        Ok(Some(removed))
     }
 
     /// Updates one moved directory's parent relation in its current storage representation.

@@ -862,6 +862,23 @@ impl DirectoryBlock {
         {
             return Ok(false);
         }
+        if !self.can_insert(entry)? {
+            return Ok(false);
+        }
+        let bytes = self
+            .bytes
+            .get(..self.live_limit()?)
+            .ok_or(Error::InvalidDirectoryEntry)?;
+        self.validate_computed_htree_hashes(bytes, range, |raw| {
+            Ok(names.hash_name_bytes(raw, scheme)?.major)
+        })?;
+        Ok(true)
+    }
+
+    /// Tests space in the current leaf without releasing any name or changing its routing.
+    /// # Errors
+    /// Returns a checksum, record framing or entry encoding failure.
+    pub(crate) fn can_insert(&self, entry: &DirectoryEntry) -> Result<bool> {
         self.verify_leaf_checksum()?;
         let bytes = self
             .bytes
@@ -885,14 +902,7 @@ impl DirectoryBlock {
                 >= needed;
             Ok(())
         })?;
-        if !fits || duplicate {
-            return Ok(false);
-        }
-
-        self.validate_computed_htree_hashes(bytes, range, |raw| {
-            Ok(names.hash_name_bytes(raw, scheme)?.major)
-        })?;
-        Ok(true)
+        Ok(fits && !duplicate)
     }
 
     /// Authenticates and decodes the full leaf before checking its dot and hash boundaries.
