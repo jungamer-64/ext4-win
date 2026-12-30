@@ -42,7 +42,7 @@ fn require_log(linux: LinuxEnvironment, image: &Path) -> TaskResult<String> {
 /// Leaves a full base and two synchronous changes without clean close.
 /// # Errors
 /// Propagates mount, mutation, ordered data and transaction failures.
-fn stage_core_log(image: &Path) -> TaskResult<()> {
+fn stage_core_log(image: &Path, before_unlink: Option<&Path>) -> TaskResult<()> {
     let mut storage = FileStorageAdapter::open_internal(image)?;
     let mounted = mount_internal_core(
         &mut storage,
@@ -97,6 +97,24 @@ fn stage_core_log(image: &Path) -> TaskResult<()> {
         epoch = accept_prepared_mutation(&mut storage, &mut coordinator, &epoch, prepared)?.epoch;
         commit_core_epoch(&mut storage, &mut coordinator, &epoch)?;
     }
+    if let Some(snapshot) = before_unlink {
+        fs::copy(image, snapshot)?;
+        let ticket = coordinator.admit_mutation().map_err(core_task_error)?;
+        let (prepared, ()) = prepare_core_mutation(
+            &mut storage,
+            &profile,
+            &epoch,
+            &mut coordinator,
+            ticket,
+            |pass| {
+                let root = pass.directory(ext4_core::DirectoryNodeId::ROOT)?;
+                pass.unlink_file(root, &ext4_core::Ext4Name::new(b"anchor")?)
+            },
+        )?;
+        let prepared = prepared.ok_or_else(|| io::Error::other("missing unlink mutation"))?;
+        epoch = accept_prepared_mutation(&mut storage, &mut coordinator, &epoch, prepared)?.epoch;
+        commit_core_epoch(&mut storage, &mut coordinator, &epoch)?;
+    }
     Ok(())
 }
 
@@ -104,9 +122,9 @@ fn stage_core_log(image: &Path) -> TaskResult<()> {
 /// Fails on missing tails, divergent file bytes or inconsistent allocation after replay.
 pub(super) fn verify_recovery(linux: LinuxEnvironment, root: &Path) -> TaskResult<()> {
     let image = root.join("fast-commit.img");
-    let replay = root.join("fast-commit-replay.img");
-    format_image(linux, &image)?;
-    stage_core_log(&image)?;
+    let retired = root.join("fast-commit-unlink.img");
+    format_image(linux, &retired)?;
+    stage_core_log(&retired, Some(&image))?;
     let dump = require_log(linux, &image)?;
     if dump.matches("tag TAIL,").count() != 2
         || !dump.contains("tag ADD_ENTRY,")
@@ -118,18 +136,51 @@ pub(super) fn verify_recovery(linux: LinuxEnvironment, root: &Path) -> TaskResul
         ))
         .into());
     }
-    fs::copy(&image, &replay)?;
+    verify_snapshot(linux, root, &image, Anchor::Linked)?;
+    verify_snapshot(linux, root, &retired, Anchor::Retired)
+}
+
+/// The last-link removal must also release the inode's storage during recovery.
+#[derive(Clone, Copy, Debug)]
+enum Anchor {
+    /// The base file is still reachable while both tails are active.
+    Linked,
+    /// Recovery must account for the inode and block bitmap changes.
+    Retired,
+}
+
+/// # Errors
+/// Both replay engines must leave clean allocation maps and exactly the expected names.
+fn verify_snapshot(
+    linux: LinuxEnvironment,
+    root: &Path,
+    image: &Path,
+    state: Anchor,
+) -> TaskResult<()> {
+    let replay = root.join(format!("fast-commit-{state:?}-replay.img"));
+    fs::copy(image, &replay)?;
     let mut checker = linux.command("e2fsck");
     checker.args(["-E", "journal_only", "-y", &linux.tool_path(&replay)?]);
     run_checked(checker, "independent fast commit recovery")?;
-    drive_core_mount_and_clean_close(&image)?;
-    for (path, label) in [
-        (&image, "core-fast-commit"),
-        (&replay, "e2fsck-fast-commit"),
-    ] {
+    drive_core_mount_and_clean_close(image)?;
+    for (path, engine) in [(image, "core"), (replay.as_path(), "e2fsck")] {
+        let label = format!("{engine}-fast-commit-{state:?}");
         super::debugfs::debugfs_require_absent(linux, path, "/draft")?;
-        debugfs_require_file(linux, root, path, "/payload", PAYLOAD, 1, label)?;
-        verify_internal_e2fsck_clean(linux, path, label)?;
+        if matches!(state, Anchor::Retired) {
+            super::debugfs::debugfs_require_absent(linux, path, "/anchor")?;
+        } else {
+            debugfs_require_file(
+                linux,
+                root,
+                path,
+                "/anchor",
+                b"seed",
+                1,
+                &format!("{label}-anchor"),
+            )?;
+        }
+        debugfs_require_file(linux, root, path, "/payload", PAYLOAD, 1, &label)?;
+        verify_internal_e2fsck_clean(linux, path, &label)?;
     }
     Ok(())
 }
@@ -147,7 +198,7 @@ pub(super) fn verify_kernel(linux: LinuxEnvironment, root: &Path) -> TaskResult<
     let payload = root.join("fast-data");
     fs::write(&payload, PAYLOAD)?;
     format_image(linux, &image)?;
-    stage_core_log(&image)?;
+    stage_core_log(&image, None)?;
     require_log(linux, &image)?;
     let recovered = with_loop_mount(linux, &image, &directory, Writable, "rw", |mount| {
         let mut cat = linux.command("cat");

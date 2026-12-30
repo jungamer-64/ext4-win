@@ -105,10 +105,10 @@ impl MetadataMutation<'_, '_> {
                 .bindings
                 .iter()
                 .any(|b| b.child == id && b.change == NamespaceChange::Unlink);
-            let live = match record {
-                StagedInodeRecord::Live(live) => live,
-                StagedInodeRecord::Deleted(_) if removed && !created => continue,
-                _ => return Ok(DeltaBatch::Full),
+            // UNLINK records the removal of a name. It cannot require every replay
+            // engine to free the last reference, its inode bitmap bit and its blocks.
+            let StagedInodeRecord::Live(live) = record else {
+                return Ok(DeltaBatch::Full);
             };
             let inode = live.parse()?;
             if inode.protection().is_encrypted()
