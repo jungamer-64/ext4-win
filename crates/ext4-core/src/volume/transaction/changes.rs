@@ -92,6 +92,38 @@ impl MetadataMutation<'_, '_> {
             return Ok(DeltaBatch::Full);
         }
         let mut batch = DeltaBatch::empty();
+        // A parent image must precede its name changes. Only the timestamps
+        // may differ, so the image cannot undo a replayed layout change.
+        for record in self.inode_updates.records() {
+            let id = record.id();
+            if !self.bindings.iter().any(|entry| entry.parent == id) {
+                continue;
+            }
+            if self
+                .bindings
+                .iter()
+                .any(|entry| entry.child == id && entry.change == NamespaceChange::Create)
+            {
+                return Ok(DeltaBatch::Full);
+            }
+            let StagedInodeRecord::Live(live) = record else {
+                return Ok(DeltaBatch::Full);
+            };
+            let mut prior = self.volume.read_live_inode_record(id)?;
+            if prior.raw().bytes() == live.raw().bytes() {
+                continue;
+            }
+            // The root is a reserved inode. A Linux replay rejects an INODE
+            // operand for it, even though a binding can name it as parent.
+            if id == InodeId::ROOT {
+                return Ok(DeltaBatch::Full);
+            }
+            prior.touch_contents(now)?;
+            if prior.raw().bytes() != live.raw().bytes() {
+                return Ok(DeltaBatch::Full);
+            }
+            batch.inode(id, prefix(live)?)?;
+        }
         for binding in &self.bindings {
             if binding.change == NamespaceChange::Create {
                 let Some(StagedInodeRecord::Live(inode)) = self.inode_updates.find(binding.child)
@@ -154,19 +186,15 @@ impl MetadataMutation<'_, '_> {
                 }
                 None
             } else {
-                let mut prior = self.volume.read_live_inode_record(id)?;
                 if inode.kind() == InodeKind::Directory {
-                    // Directory bindings are replayed by name. Restoring a raw parent
-                    // over that operation can undo the directory state it established.
-                    prior.touch_contents(now)?;
                     if self.bindings.iter().any(|entry| entry.parent == id)
-                        && prior.raw().bytes() == live.raw().bytes()
                         && !self.aliases_unlink(&inode)?
                     {
                         continue;
                     }
                     return Ok(DeltaBatch::Full);
                 }
+                let prior = self.volume.read_live_inode_record(id)?;
                 let before = prior.parse()?;
                 if before.flags() != inode.flags()
                     || before.kind() != inode.kind()

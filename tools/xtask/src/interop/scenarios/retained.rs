@@ -24,7 +24,8 @@ use std::{
 use super::{
     debugfs::{
         debugfs_free_space, debugfs_path_exists, debugfs_request_output, debugfs_require_file,
-        debugfs_require_xattr_absent, require_free_space_delta, verify_internal_e2fsck_clean,
+        debugfs_require_xattr_absent, require_free_space_delta, timestamp,
+        verify_internal_e2fsck_clean,
     },
     mutation::mutation_file_metadata,
 };
@@ -356,17 +357,6 @@ fn verify_archive_replay(linux: LinuxEnvironment, scratch: &Path) -> TaskResult<
         &image,
         "archive overwrite replay and orphan reclamation",
     )
-}
-
-/// Returns the independent base-seconds and extra-time field, not its locale calendar display.
-/// # Errors
-/// Rejects a missing or unrecognized timestamp observation.
-fn timestamp<'a>(stat: &'a str, label: &str) -> TaskResult<&'a str> {
-    stat.lines()
-        .find_map(|line| line.trim().strip_prefix(label))
-        .and_then(|after| after.split_whitespace().next())
-        .filter(|value| value.starts_with("0x"))
-        .ok_or_else(|| io::Error::other(format!("debugfs omitted {label}")).into())
 }
 
 /// Compares the final named allocation and payload using a fresh core observation.

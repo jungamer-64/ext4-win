@@ -5,6 +5,17 @@ use super::*;
 #[cfg(test)]
 mod tests;
 
+/// Returns the independent base-seconds and extra-time field, not its locale calendar display.
+/// # Errors
+/// Rejects a missing or unrecognized timestamp observation.
+pub(super) fn timestamp<'a>(stat: &'a str, label: &str) -> TaskResult<&'a str> {
+    stat.lines()
+        .find_map(|line| line.trim().strip_prefix(label))
+        .and_then(|after| after.split_whitespace().next())
+        .filter(|value| value.starts_with("0x"))
+        .ok_or_else(|| io::Error::other(format!("debugfs omitted {label}")).into())
+}
+
 /// Independently observed free-space counters from a debugfs superblock projection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct DebugfsFreeSpace {

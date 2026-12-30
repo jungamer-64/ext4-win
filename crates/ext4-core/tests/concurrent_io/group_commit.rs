@@ -700,6 +700,29 @@ fn enable_fast_commits(
     Ok((fixture, offset, first))
 }
 
+/// A parent with an older on-disk timestamp must reflect the durable creation.
+#[test]
+fn fast_commit_preserves_parent_times_after_creation() -> Result<()> {
+    let (mut fixture, _, _) = fast_volume(false, 8)?;
+    let root = DirectoryNodeId::ROOT;
+    fixture.edit(|pass| {
+        let node = pass.node(NodeId::Directory(root))?;
+        let earlier = Ext4Timestamp::from_seconds(1);
+        pass.set_times(node, Ext4Times::new(earlier, earlier, earlier, None))
+    })?;
+    fixture.commit()?;
+    create(&mut fixture, b"fresh", b"data")?;
+    fixture.commit()?;
+    let times = fixture.read(|pass| Ok(pass.load_directory(root)?.times()))?;
+    assert_eq!(times.modified(), Ext4Timestamp::from_seconds(2));
+    fixture.remount()?;
+    assert_eq!(
+        fixture.read(|pass| Ok(pass.load_directory(root)?.times()))?,
+        times
+    );
+    Ok(())
+}
+
 #[test]
 fn synchronous_rename_preserves_the_new_spelling_of_a_folded_name() -> Result<()> {
     let (mut fixture, _, _) = enable_fast_commits(casefold_fixture(0, 1)?, None, 8)?;

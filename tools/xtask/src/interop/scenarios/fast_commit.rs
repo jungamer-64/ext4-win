@@ -1,4 +1,6 @@
-use super::debugfs::{debugfs_request_output, debugfs_require_file, verify_internal_e2fsck_clean};
+use super::debugfs::{
+    debugfs_request_output, debugfs_require_file, timestamp, verify_internal_e2fsck_clean,
+};
 use super::mutation::mutation_file_metadata;
 use super::*;
 
@@ -39,6 +41,26 @@ fn require_log(linux: LinuxEnvironment, image: &Path) -> TaskResult<String> {
     Ok(dump)
 }
 
+/// Commits one synchronous edit while leaving its journal available to replay.
+/// # Errors
+/// Rejects an empty edit or a failure to admit, prepare, publish or commit it.
+fn commit<R>(
+    storage: &mut FileStorageAdapter,
+    profile: &ext4_core::MountedProfile,
+    epoch: &mut ext4_core::CommittedEpoch,
+    coordinator: &mut ext4_core::MutationCoordinatorState,
+    edit: impl FnMut(&mut ext4_core::MutationResolvePass<'_, '_, '_>) -> ext4_core::Result<R>,
+) -> TaskResult<R> {
+    let ticket = coordinator.admit_mutation().map_err(core_task_error)?;
+    let (prepared, output) =
+        prepare_core_mutation(storage, profile, epoch, coordinator, ticket, edit)?;
+    let prepared =
+        prepared.ok_or_else(|| io::Error::other("missing fast commit fixture mutation"))?;
+    *epoch = accept_prepared_mutation(storage, coordinator, epoch, prepared)?.epoch;
+    commit_core_epoch(storage, coordinator, epoch)?;
+    Ok(output)
+}
+
 /// Leaves a full base and two synchronous changes without clean close.
 /// # Errors
 /// Propagates mount, mutation, ordered data and transaction failures.
@@ -50,70 +72,92 @@ fn stage_core_log(image: &Path, before_unlink: Option<&Path>) -> TaskResult<()> 
         ext4_core::DeviceWriteAccess::Writable,
     )?;
     let (profile, mut epoch, mut coordinator, _mmp) = (*mounted).into_parts();
-    for name in [Some(b"anchor".as_slice()), Some(b"draft"), None] {
-        let ticket = coordinator.admit_mutation().map_err(core_task_error)?;
-        let (prepared, ()) = prepare_core_mutation(
-            &mut storage,
-            &profile,
-            &epoch,
-            &mut coordinator,
-            ticket,
-            |pass| {
-                let Some(name) = name else {
-                    let source = ext4_core::Ext4Name::new(b"draft")?;
-                    let (root, id) = super::mutation::mutation_root_file(pass, &source)?;
-                    pass.rename_child(
-                        root,
-                        &source,
-                        root,
-                        &ext4_core::Ext4Name::new(b"payload")?,
-                        ext4_core::NamespaceDestination::Vacant,
-                    )?;
-                    let file = pass.file(id)?;
-                    return pass.write_file_range(file, ext4_core::FileOffset::ZERO, PAYLOAD);
-                };
-                let root = pass.directory(ext4_core::DirectoryNodeId::ROOT)?;
-                if name == b"draft" {
-                    // Make the first CRC span more than one 4 KiB block.
-                    for byte in b'a'..=b'l' {
-                        pass.create_file(
-                            root,
-                            &ext4_core::Ext4Name::new(&[byte])?,
-                            mutation_file_metadata()?,
-                        )?;
-                    }
-                }
-                let node = pass.create_file(
-                    root,
-                    &ext4_core::Ext4Name::new(name)?,
+    // Use the same mounted session across all cuts. The parent starts with a
+    // deliberately distinct mtime, independent of the resolution of the host clock.
+    let parent = commit(
+        &mut storage,
+        &profile,
+        &mut epoch,
+        &mut coordinator,
+        |pass| {
+            let root = pass.directory(ext4_core::DirectoryNodeId::ROOT)?;
+            let directory = pass.create_directory(
+                root,
+                &ext4_core::Ext4Name::new(b"dir")?,
+                ext4_core::NewDirectoryMetadata::new(
+                    mutation_file_metadata()?.owner(),
+                    ext4_core::Ext4Permissions::new(0o755)?,
+                ),
+            )?;
+            let anchor = pass.create_file(
+                directory,
+                &ext4_core::Ext4Name::new(b"anchor")?,
+                mutation_file_metadata()?,
+            )?;
+            pass.write_file_range(anchor, ext4_core::FileOffset::ZERO, b"seed")?;
+            let earlier = ext4_core::Ext4Timestamp::from_seconds(1);
+            let node = pass.node(ext4_core::NodeId::Directory(directory.id()))?;
+            pass.set_times(
+                node,
+                ext4_core::Ext4Times::new(earlier, earlier, earlier, None),
+            )?;
+            Ok(directory.id())
+        },
+    )?;
+    let draft = commit(
+        &mut storage,
+        &profile,
+        &mut epoch,
+        &mut coordinator,
+        |pass| {
+            let directory = pass.directory(parent)?;
+            // Make the first CRC span more than one 4 KiB block.
+            for byte in b'a'..=b'l' {
+                pass.create_file(
+                    directory,
+                    &ext4_core::Ext4Name::new(&[byte])?,
                     mutation_file_metadata()?,
                 )?;
-                let file = pass.file(node.id())?;
-                pass.write_file_range(file, ext4_core::FileOffset::ZERO, b"seed")
-            },
-        )?;
-        let prepared =
-            prepared.ok_or_else(|| io::Error::other("missing fast commit fixture mutation"))?;
-        epoch = accept_prepared_mutation(&mut storage, &mut coordinator, &epoch, prepared)?.epoch;
-        commit_core_epoch(&mut storage, &mut coordinator, &epoch)?;
-    }
+            }
+            let file = pass.create_file(
+                directory,
+                &ext4_core::Ext4Name::new(b"draft")?,
+                mutation_file_metadata()?,
+            )?;
+            pass.write_file_range(file, ext4_core::FileOffset::ZERO, b"seed")?;
+            Ok(file.id())
+        },
+    )?;
+    commit(
+        &mut storage,
+        &profile,
+        &mut epoch,
+        &mut coordinator,
+        |pass| {
+            let directory = pass.directory(parent)?;
+            pass.rename_child(
+                directory,
+                &ext4_core::Ext4Name::new(b"draft")?,
+                directory,
+                &ext4_core::Ext4Name::new(b"payload")?,
+                ext4_core::NamespaceDestination::Vacant,
+            )?;
+            let file = pass.file(draft)?;
+            pass.write_file_range(file, ext4_core::FileOffset::ZERO, PAYLOAD)
+        },
+    )?;
     if let Some(snapshot) = before_unlink {
         fs::copy(image, snapshot)?;
-        let ticket = coordinator.admit_mutation().map_err(core_task_error)?;
-        let (prepared, ()) = prepare_core_mutation(
+        commit(
             &mut storage,
             &profile,
-            &epoch,
+            &mut epoch,
             &mut coordinator,
-            ticket,
             |pass| {
-                let root = pass.directory(ext4_core::DirectoryNodeId::ROOT)?;
-                pass.unlink_file(root, &ext4_core::Ext4Name::new(b"anchor")?)
+                let directory = pass.directory(parent)?;
+                pass.unlink_file(directory, &ext4_core::Ext4Name::new(b"anchor")?)
             },
         )?;
-        let prepared = prepared.ok_or_else(|| io::Error::other("missing unlink mutation"))?;
-        epoch = accept_prepared_mutation(&mut storage, &mut coordinator, &epoch, prepared)?.epoch;
-        commit_core_epoch(&mut storage, &mut coordinator, &epoch)?;
     }
     Ok(())
 }
@@ -165,21 +209,31 @@ fn verify_snapshot(
     drive_core_mount_and_clean_close(image)?;
     for (path, engine) in [(image, "core"), (replay.as_path(), "e2fsck")] {
         let label = format!("{engine}-fast-commit-{state:?}");
-        super::debugfs::debugfs_require_absent(linux, path, "/draft")?;
+        let parent = debugfs_request_output(linux, path, "stat /dir")?;
+        let modified = timestamp(&parent, "mtime:")?;
+        if modified == timestamp(&parent, "atime:")?
+            || modified != timestamp(&parent, "ctime:")?
+            || timestamp(&parent, "atime:")? != "0x00000001:00000000"
+        {
+            return Err(
+                io::Error::other(format!("{label} unexpected parent timestamps {parent}")).into(),
+            );
+        }
+        super::debugfs::debugfs_require_absent(linux, path, "/dir/draft")?;
         if matches!(state, Anchor::Retired) {
-            super::debugfs::debugfs_require_absent(linux, path, "/anchor")?;
+            super::debugfs::debugfs_require_absent(linux, path, "/dir/anchor")?;
         } else {
             debugfs_require_file(
                 linux,
                 root,
                 path,
-                "/anchor",
+                "/dir/anchor",
                 b"seed",
                 1,
                 &format!("{label}-anchor"),
             )?;
         }
-        debugfs_require_file(linux, root, path, "/payload", PAYLOAD, 1, &label)?;
+        debugfs_require_file(linux, root, path, "/dir/payload", PAYLOAD, 1, &label)?;
         verify_internal_e2fsck_clean(linux, path, &label)?;
     }
     Ok(())
@@ -202,7 +256,7 @@ pub(super) fn verify_kernel(linux: LinuxEnvironment, root: &Path) -> TaskResult<
     require_log(linux, &image)?;
     let recovered = with_loop_mount(linux, &image, &directory, Writable, "rw", |mount| {
         let mut cat = linux.command("cat");
-        cat.arg(format!("{mount}/payload"));
+        cat.arg(format!("{mount}/dir/payload"));
         Ok(run_checked_output(cat, "kernel fast commit recovery")?.stdout)
     })?;
     if recovered.as_deref() != Some(PAYLOAD) {
