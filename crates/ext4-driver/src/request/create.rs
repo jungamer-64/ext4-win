@@ -140,7 +140,7 @@ pub(crate) struct CreateContinuation<'state> {
     /// Parent exclusions for a namespace creation.
     pub(crate) namespace_oplocks: Option<NamespaceOplockPlan>,
     /// Completed stream break with retained grant exclusion, preceding share admission.
-    pub(crate) checked_oplock: Option<&'state CheckedCreateOplock>,
+    pub(crate) checked_oplock: &'state mut Option<CheckedCreateOplock>,
 }
 
 /// Driver-visible result of one restartable create resolve pass.
@@ -158,7 +158,7 @@ pub(crate) enum CreateResolution {
         node: NodeId,
     },
     /// An existing stream must complete its create-specific oplock conflict protocol.
-    CheckOplock(CreateOplockPlan),
+    CheckOplock(existing::ResidentCreateOplock),
     /// A create option requires one synchronous atomic oplock reservation before publication.
     ReserveOplock {
         /// Exact provisional FCB whose oplock package owns the reservation.

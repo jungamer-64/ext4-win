@@ -1385,43 +1385,6 @@ impl MutationRequestOperation {
         self.continue_namespace_oplocks(owned, PendingNamespaceOplocks::new(plan), operations)
     }
 
-    /// Starts the pre-share oplock check for an existing-node create.
-    fn check_existing_create_oplock(
-        mut self: Box<Self>,
-        owned: OwnedIrp,
-        plan: crate::request::create::CreateOplockPlan,
-        operations: &mut MountedVolumeAccess<'_>,
-    ) -> MutationStep {
-        drop(self.create_oplock.take());
-        let (mutation, stream) = match operations.acquire_node_oplock_mutation(plan.node) {
-            Ok(admission) => admission,
-            Err(error) => {
-                return MutationStep::Transition(self.complete_error(owned, error));
-            }
-        };
-        let Some(stream) = stream else {
-            self.create_oplock = match plan.checked(wdk_sys::STATUS_SUCCESS, mutation) {
-                Ok(checked) => Some(checked),
-                Err(error) => {
-                    return MutationStep::Transition(self.complete_error(owned, error));
-                }
-            };
-            return self.restart_resolution(owned, None, None, operations);
-        };
-        let check = OplockCheck::create(stream, plan.policy, plan.sharing);
-        self.state = MutationOperationState::OplockDelegated {
-            resume: OplockResume::RestartExistingCreate {
-                plan,
-                exclusion: mutation,
-            },
-        };
-        MutationStep::Transition(OperationTransition::CheckOplock {
-            check,
-            owned,
-            suspended: self,
-        })
-    }
-
     /// Reserves an atomic oplock against the exact provisional share claim.
     fn reserve_create_oplock(
         mut self: Box<Self>,
