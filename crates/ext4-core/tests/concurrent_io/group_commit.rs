@@ -928,6 +928,47 @@ fn a_mixed_batch_replaces_all_fast_commits_before_retiring_a_name() -> Result<()
     Ok(())
 }
 
+/// The first transaction and a later replacement must be readable both with
+/// and without the reserved suffix advertised on disk.
+#[test]
+fn full_transactions_near_the_fast_commit_boundary_survive_reactivation() -> Result<()> {
+    for remaining in [1, 10] {
+        let (mut fixture, sb, _) = fast_volume(false, 8)?;
+        let header = fixture
+            .disk
+            .journal
+            .get_mut(sb..)
+            .and_then(|bytes| bytes.get_mut(..1024))
+            .ok_or(Error::DeviceRange)?;
+        let head = be32(header, 0x10)?
+            .checked_sub(be32(header, 0x54)?)
+            .and_then(|end| end.checked_sub(remaining))
+            .ok_or(Error::DeviceRange)?;
+        put(header, 0x58, &head.to_be_bytes())?;
+        put(header, 0xfc, &[0; 4])?;
+        let checksum = fixture_crc32c(u32::MAX, header);
+        put(header, 0xfc, &checksum.to_be_bytes())?;
+        fixture.remount()?;
+
+        let mut expected = Contents::default();
+        for slot in 0..4_u8 {
+            let value = slot.wrapping_add(1);
+            create(&mut fixture, &slot_name(slot), &[value; BLOCK])?;
+            if slot == 2 {
+                fixture.edit(|pass| pass.set_volume_label(Ext4VolumeLabel::new(b"wrapped")?))?;
+            }
+            fixture.commit()?;
+            let header = fixture.disk.journal.get(sb..).ok_or(Error::DeviceRange)?;
+            assert_eq!(be32(header, 0x28)? & 0x20 != 0, slot % 2 == 1);
+            *expected
+                .get_mut(usize::from(slot))
+                .ok_or(Error::DeviceRange)? = Some(value);
+            assert_eq!(recovered(copy_media(&fixture.disk), &fixture)?, expected);
+        }
+    }
+    Ok(())
+}
+
 /// Recovery may itself lose power while moving the replay origin or installing homes.
 #[test]
 fn a_second_crash_preserves_the_entire_fast_commit_during_conversion() -> Result<()> {
