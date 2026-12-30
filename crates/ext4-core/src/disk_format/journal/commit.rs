@@ -556,7 +556,7 @@ impl LoggedJournal {
         if !self.has_deltas() || !self.fits_replacement(images.len())? {
             return Err(Error::JournalCorrupt);
         }
-        self.data.prepare_logged_commit(images, ReplayTail::Keep)
+        self.data.prepare_logged_commit(images, ReplayTail::Replace { start: self.replacement_start(images.len())?.ok_or(Error::JournalCorrupt)? })
     }
 
     /// Only the live ring interval counts toward replay. An append must leave one unused block

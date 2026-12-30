@@ -273,9 +273,23 @@ enum ReplayTail {
     Keep,
     /// Every earlier transaction is checkpointed, so the origin moves to this one.
     Advance,
-    /// The origin still reaches the full prefix that selects the fast-commit TID; it must move
-    /// durably before any log block is reused.
-    Relocate,
+    /// A complete replacement fits outside the live interval and its end marker.
+    Replace {
+        /// First block of the contiguous transaction hidden until publication.
+        start: u32,
+    },
+    /// Recovery has installed the ordinary prefix and must keep its deltas readable.
+    Convert,
+}
+
+/// Replay authority advertised by the journal superblock, independent of the
+/// space reserved for future fast commits in the mounted ring.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReplayFormat {
+    /// Only complete ordinary transactions are discoverable.
+    Full,
+    /// A delta area belongs to the first uncommitted ordinary transaction.
+    Deltas,
 }
 
 /// Transaction capacity of the ordinary log, independent of its cursor.

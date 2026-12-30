@@ -150,6 +150,7 @@ impl JournalSuperblock {
         sequence: JournalSequence,
         start: u32,
         head: u32,
+        format: ReplayFormat,
     ) -> Result<Vec<u8>> {
         let block_len =
             usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?;
@@ -160,12 +161,9 @@ impl JournalSuperblock {
         put_be_u32(&mut block, disk_offset(0x18), sequence.get())?;
         put_be_u32(&mut block, disk_offset(0x1C), start)?;
         if self.version == JournalSuperblockVersion::V2 {
-            // A clean journal advertises no delta replay obligation. The mounted
-            // geometry still reserves the area for its next dirty interval.
-            let incompat = if start == 0 {
-                self.incompat & !JBD2_FEATURE_INCOMPAT_FAST_COMMIT
-            } else {
-                self.incompat
+            let incompat = match format {
+                ReplayFormat::Full => self.incompat & !JBD2_FEATURE_INCOMPAT_FAST_COMMIT,
+                ReplayFormat::Deltas => self.incompat,
             };
             put_be_u32(&mut block, disk_offset(0x28), incompat)?;
             put_be_u32(&mut block, disk_offset(0x58), head)?;
@@ -187,7 +185,7 @@ impl JournalSuperblock {
         block_size: BlockSize,
         cursor: JournalCursor,
     ) -> Result<Vec<u8>> {
-        self.encode_with_state(block_size, cursor.sequence.previous(), 0, cursor.head)
+        self.encode_with_state(block_size, cursor.sequence.previous(), 0, cursor.head, ReplayFormat::Full)
     }
 
     /// Marks the log dirty with the transaction sequence and descriptor start, also using
@@ -201,8 +199,9 @@ impl JournalSuperblock {
         block_size: BlockSize,
         start: u32,
         sequence: JournalSequence,
+        format: ReplayFormat,
     ) -> Result<Vec<u8>> {
-        self.encode_with_state(block_size, sequence, start, start)
+        self.encode_with_state(block_size, sequence, start, start, format)
     }
 
     /// Keeps the exact tail still discoverable by recovery while the in-memory
