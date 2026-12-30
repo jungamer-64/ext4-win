@@ -79,6 +79,14 @@ pub(super) struct AllocatedInodeRecord {
     raw: RawInodeRecord<Vec<u8>>,
 }
 
+/// Contents observed before initializing a free slot, independent of its generation.
+pub(super) enum FreeInodeContents {
+    /// The entire table record was clear.
+    Zeroed,
+    /// Unvalidated bytes may survive a partial inode replay.
+    Residual,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 /// Allocated inode record with a nonzero link count and supported inode kind.
 pub(super) struct LiveInodeRecord {
@@ -264,17 +272,25 @@ impl RawInodeRecord<Vec<u8>> {
 
 impl AllocatedInodeRecord {
     /// Selects the successor of the generation persisted in this free inode slot.
-    /// Free records need not have valid checksums. Only the generation field is used, and zero
-    /// is reserved for consumers that omit generation matching.
+    /// Free records need not have valid checksums. Only the generation is decoded;
+    /// a zero generation alone cannot establish that the slot was empty.
     /// # Errors
     /// Returns a source-read, storage range, or field encoding error.
-    pub(super) fn with_next_generation(mut self, device: &mut OperationDevice<'_>) -> Result<Self> {
+    pub(super) fn with_next_generation(
+        mut self,
+        device: &mut OperationDevice<'_>,
+    ) -> Result<(Self, FreeInodeContents)> {
         device.read_metadata_exact_at(self.raw.offset, &mut self.raw.bytes)?;
         let offset = DiskOffset::new(INODE_GENERATION_OFFSET);
         let generation = le_u32(&self.raw.bytes, offset)?.checked_add(1).unwrap_or(1);
-        self.raw.bytes.fill(0);
+        let contents = if self.raw.bytes.iter().all(|byte| *byte == 0) {
+            FreeInodeContents::Zeroed
+        } else {
+            self.raw.bytes.fill(0);
+            FreeInodeContents::Residual
+        };
         put_le_u32(&mut self.raw.bytes, offset, generation)?;
-        Ok(self)
+        Ok((self, contents))
     }
     /// Initializes a positive-reference attribute value before allocating its extent payload.
     /// # Errors

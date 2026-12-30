@@ -42,7 +42,7 @@ use crate::volume::block_group::{
     set_inode_bitmap_bit,
 };
 use crate::volume::block_group::{ClusterReferenceDeltas, ClusterReferenceIndex};
-use crate::volume::inode_record::{AllocatedInodeRecord, RawInodeRecord};
+use crate::volume::inode_record::{AllocatedInodeRecord, FreeInodeContents, RawInodeRecord};
 #[cfg(test)]
 use crate::volume::session::CommittedEpoch;
 use crate::volume::transaction::fast_commit::SupersededInode;
@@ -965,9 +965,15 @@ impl MetadataMutation<'_, '_> {
             if let Some((inode_id, position)) = selected {
                 set_inode_bitmap_bit(&mut bitmap.bytes, position, BitmapBitState::Used)?;
                 self.record_group_free_inodes_delta(group, -1)?;
-                return self
+                let (record, contents) = self
                     .empty_allocated_inode_record(inode_id, position, &descriptor)?
-                    .with_next_generation(&mut self.volume.device);
+                    .with_next_generation(&mut self.volume.device)?;
+                // A fast commit leaves i_block to range replay and omits the
+                // inline xattr area. Only a full image clears both on reuse.
+                if matches!(contents, FreeInodeContents::Residual) {
+                    self.bindings = None;
+                }
+                return Ok(record);
             }
         }
         Err(Error::NoFreeInode)

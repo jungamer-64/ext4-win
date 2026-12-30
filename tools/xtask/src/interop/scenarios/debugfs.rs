@@ -5,6 +5,25 @@ use super::*;
 #[cfg(test)]
 mod tests;
 
+/// Executes one independent debugfs request against a task-owned image.
+/// # Errors
+/// Returns process execution failure or a rejected debugfs request.
+pub(super) fn request(linux: LinuxEnvironment, image: &Path, text: &str) -> TaskResult<String> {
+    let mut command = linux.command("debugfs");
+    command.args(["-w", "-R", text, &linux.tool_path(image)?]);
+    let output = run_checked_output(command, "inode fixture oracle")?;
+    let errors = String::from_utf8(output.stderr)?;
+    if errors
+        .lines()
+        .any(|line| !line.is_empty() && !line.starts_with("debugfs "))
+    {
+        return Err(
+            io::Error::other(format!("debugfs rejected inode fixture request: {errors}")).into(),
+        );
+    }
+    Ok(String::from_utf8(output.stdout)?)
+}
+
 /// Returns the independent base-seconds and extra-time field, not its locale calendar display.
 /// # Errors
 /// Rejects a missing or unrecognized timestamp observation.
@@ -175,7 +194,7 @@ fn debugfs_file_content<'data>(stat: &str, dump: &'data [u8]) -> TaskResult<&'da
 /// Reads one decimal inode-stat field using complete tokens rather than numeric prefixes.
 /// # Errors
 /// Returns a missing, incomplete, malformed or out-of-range field.
-fn debugfs_stat_count(stat: &str, field: &str) -> TaskResult<usize> {
+pub(super) fn debugfs_stat_count(stat: &str, field: &str) -> TaskResult<usize> {
     let mut words = stat.split_whitespace();
     let value = words
         .find(|word| *word == field)

@@ -6,7 +6,7 @@ use super::crash::{
 };
 use super::debugfs::{
     debugfs_free_space, debugfs_request_output, debugfs_require_absent, debugfs_require_file,
-    debugfs_require_xattr, debugfs_require_xattr_absent, verify_internal_e2fsck_clean,
+    debugfs_require_xattr, debugfs_require_xattr_absent, request, verify_internal_e2fsck_clean,
 };
 use super::htree::format_htree_image;
 use super::image::read_image_block;
@@ -570,25 +570,6 @@ pub(super) fn verify_metadata_inode_isolation(image: &Path) -> TaskResult<()> {
         }
         Ok(())
     })
-}
-
-/// Executes one independent debugfs request against a task-owned image.
-/// # Errors
-/// Returns process execution failure or a rejected debugfs request.
-fn request(linux: LinuxEnvironment, image: &Path, text: &str) -> TaskResult<String> {
-    let mut command = linux.command("debugfs");
-    command.args(["-w", "-R", text, &linux.tool_path(image)?]);
-    let output = run_checked_output(command, "inode fixture oracle")?;
-    let errors = String::from_utf8(output.stderr)?;
-    if errors
-        .lines()
-        .any(|line| !line.is_empty() && !line.starts_with("debugfs "))
-    {
-        return Err(
-            io::Error::other(format!("debugfs rejected inode fixture request: {errors}")).into(),
-        );
-    }
-    Ok(String::from_utf8(output.stdout)?)
 }
 
 /// Observes setid and capability retirement from independently encoded privilege-bearing inodes.

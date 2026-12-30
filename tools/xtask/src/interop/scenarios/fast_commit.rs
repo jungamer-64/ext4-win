@@ -1,5 +1,7 @@
 use super::debugfs::{
-    debugfs_request_output, debugfs_require_file, timestamp, verify_internal_e2fsck_clean,
+    debugfs_request_output, debugfs_require_file, debugfs_require_xattr,
+    debugfs_require_xattr_absent, debugfs_stat_count, request, timestamp,
+    verify_internal_e2fsck_clean,
 };
 use super::mutation::mutation_file_metadata;
 use super::*;
@@ -165,6 +167,7 @@ fn stage_core_log(image: &Path, before_unlink: Option<&Path>) -> TaskResult<()> 
 /// # Errors
 /// Fails on missing tails, divergent file bytes or inconsistent allocation after replay.
 pub(super) fn verify_recovery(linux: LinuxEnvironment, root: &Path) -> TaskResult<()> {
+    verify_reused_slot(linux, root)?;
     let image = root.join("fast-commit.img");
     let retired = root.join("fast-commit-unlink.img");
     format_image(linux, &retired)?;
@@ -182,6 +185,57 @@ pub(super) fn verify_recovery(linux: LinuxEnvironment, root: &Path) -> TaskResul
     }
     verify_snapshot(linux, root, &image, Anchor::Linked)?;
     verify_snapshot(linux, root, &retired, Anchor::Retired)
+}
+
+/// The first two allocations form the base directory and its anchor. The first
+/// child of the next commit must not inherit a mapping or resident attribute.
+/// # Errors
+/// Requires evidence of the old value, reuse of that slot and a clean recovered file.
+fn verify_reused_slot(linux: LinuxEnvironment, root: &Path) -> TaskResult<()> {
+    let image = root.join("fast-commit-reuse.img");
+    format_image(linux, &image)?;
+    for name in ["one", "two"] {
+        request(linux, &image, &format!("write /dev/null /{name}"))?;
+    }
+    let payload = root.join("retired.bin");
+    fs::write(&payload, b"retired data")?;
+    request(
+        linux,
+        &image,
+        &format!("write \"{}\" /old", linux.tool_path(&payload)?),
+    )?;
+    request(linux, &image, "ea_set /old user.ext4win.interop retired")?;
+    let slot = debugfs_stat_count(&request(linux, &image, "stat /old")?, "Inode:")?;
+    for name in ["one", "two", "old"] {
+        request(linux, &image, &format!("rm /{name}"))?;
+    }
+    debugfs_require_xattr(
+        linux,
+        root,
+        &image,
+        &format!("<{slot}>"),
+        b"retired",
+        "free-slot",
+    )?;
+    stage_core_log(&image, None)?;
+    replay_journal(linux, &image)?;
+    let stat = debugfs_request_output(linux, &image, "stat /dir/a")?;
+    if debugfs_stat_count(&stat, "Inode:")? != slot {
+        return Err(io::Error::other(format!("expected inode {slot} to be reused: {stat}")).into());
+    }
+    debugfs_require_xattr_absent(linux, &image, "/dir/a", b"user.ext4win.interop")?;
+    if debugfs_stat_count(&stat, "Blockcount:")? != 0 {
+        return Err(io::Error::other(format!("empty file retained storage: {stat}")).into());
+    }
+    verify_internal_e2fsck_clean(linux, &image, "reused inode after replay")
+}
+
+/// # Errors
+/// Fails if e2fsck cannot replay the journal without running its repair passes.
+fn replay_journal(linux: LinuxEnvironment, image: &Path) -> TaskResult<()> {
+    let mut checker = linux.command("e2fsck");
+    checker.args(["-E", "journal_only", "-y", &linux.tool_path(image)?]);
+    run_checked(checker, "independent fast commit recovery")
 }
 
 /// The rename and data write share one mutation timestamp. Compare all
@@ -221,9 +275,7 @@ fn verify_snapshot(
 ) -> TaskResult<()> {
     let replay = root.join(format!("fast-commit-{state:?}-replay.img"));
     fs::copy(image, &replay)?;
-    let mut checker = linux.command("e2fsck");
-    checker.args(["-E", "journal_only", "-y", &linux.tool_path(&replay)?]);
-    run_checked(checker, "independent fast commit recovery")?;
+    replay_journal(linux, &replay)?;
     drive_core_mount_and_clean_close(image)?;
     for (path, engine) in [(image, "core"), (replay.as_path(), "e2fsck")] {
         let label = format!("{engine}-fast-commit-{state:?}");
