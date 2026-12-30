@@ -28,7 +28,7 @@ Cargo commands for a canonical gate.
 | `cargo xtask verify-live-vhdx <session-id>` | The same host with a prepared session, unchanged source inputs, an idle Driver Verifier, and English Windows runtime output | Exercises live I/O and remount with session-owned runtime verification. |
 | `cargo xtask verify-live-vhdx-boot-verifier <session-id>` | A dedicated guest booted with the required I/O and Deadlock Detection rules for the test driver, with the same preparation and evidence requirements | Exercises the same workload with all required rules active from driver initialization. |
 | `cargo xtask benchmark-mount <fixture-dir>` | A host that passes the live preflight | Measures kernel mount phases and synchronous file open on a sparsely populated volume, retained-handle remount, and a volume requiring journal replay. |
-| `cargo xtask benchmark-build <project>` | An NTFS checkout on a host that passes the live preflight with automount and a free drive letter, with write access to the checkout's parent directory, and one [project](tools/xtask/src/live/project.rs)'s build tools on Windows and in WSL | Compares clean and unchanged builds on NTFS and on a disposable ext4 volume opened through ext4win, through the WSL file share and inside WSL. |
+| `cargo xtask benchmark-build <project>` | An NTFS checkout on a host that passes the live preflight with automount and a free drive letter, with write access to the checkout's parent directory, and one [project](tools/xtask/src/live/project.rs)'s build tools on Windows and in WSL | Compares clean and unchanged builds on host NTFS, a fixed NTFS VHDX and a disposable ext4 volume opened through ext4win, through the WSL file share and inside WSL. |
 | `cargo xtask benchmark-multi-file <case>` | A host that passes the live preflight | Measures one [case](tools/xtask/src/live/benchmark.rs) of native file I/O on independently populated disposable storage, retaining artifact-bound latency and flush evidence. |
 | `cargo xtask cleanup-live-vhdx-session <session-id>` | Dedicated elevated Windows host | Reconciles an interrupted session and removes only resources whose recorded identities still match. |
 
@@ -88,13 +88,14 @@ Linux program, so their difference from the Windows runs includes other code.
 
 | Run | Tools | Sources and target outputs | Host tools |
 | --- | --- | --- | --- |
-| NTFS | Windows | The checkout's volume | NTFS |
+| Host NTFS | Windows | The checkout's volume | NTFS |
+| NTFS VHDX | Windows | A fixed disk matching the ext4 disk geometry | Host NTFS |
 | ext4win | Windows | Session ext4 volume through the driver | NTFS |
 | WSL share | Windows | The same partition, reformatted and mounted by Linux, through `\\wsl.localhost` | NTFS |
 | Inside WSL | Linux | The same Linux mount | The same Linux mount |
 
 All runs of a project share a runner and use verified copies of the same files.
-ext4win runs first. NTFS follows driver unload and Linux readback to keep
+ext4win runs first. Both NTFS controls follow driver unload and Linux readback to keep
 baseline build activity outside the driver lifetime. The WSL runs come last, so
 the virtual machine does not compete with the others for memory. Windows runs
 keep build scripts and procedural macros on NTFS because Windows-created ext4
@@ -138,8 +139,10 @@ each attachment.
 The [benchmark workflow](.github/workflows/benchmark.yml) runs every `benchmark-multi-file`
 case in its own job without gating a revision. The `development` case measures
 namespace operations and a small offline Cargo build. Each other case measures
-random transfers on one file set, either through the cache or with unbuffered
-write-through I/O. When revisions arrive faster
+random transfers on one file set, through the cache or with unbuffered I/O. Single-file and 1,024-file
+traces separate unbuffered transfers from write-through completion. Each case runs
+on ext4win, host NTFS and a fixed NTFS VHDX. The synchronization latency excludes
+open and close, while the flush window covers the entire file set including both. When revisions arrive faster
 than a case completes, only the newest waiting revision is measured. The
 `ext4-win-live-file-io-<case>` artifacts hold the individual runs; an interrupted run
 keeps its completed repetitions but publishes no summary.

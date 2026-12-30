@@ -71,7 +71,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "WSL provisioning failed with exit code $LASTEXITCODE" }
 
       - name: Measure clean and unchanged builds on NTFS, through ext4win and through WSL
-        timeout-minutes: 300
+        timeout-minutes: 235
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path target -Force | Out-Null
@@ -106,6 +106,7 @@ jobs:
           path: |
             target/build-benchmark.log
             target/live-vhdx-sessions/*/build-timing.json
+            target/live-vhdx-sessions/*/ntfs-geometry.json
             target/live-vhdx-sessions/*/record-*.json
             target/live-vhdx-sessions/*/verifier-*.txt
           if-no-files-found: warn
@@ -168,6 +169,8 @@ jobs:
           - development
           - single-cached
           - single-direct
+          - single-unbuffered
+          - files-1024-unbuffered
           - files-1024-cached
           - files-1024-direct
           - files-8192-cached
@@ -231,8 +234,8 @@ jobs:
           name: ext4-win-live-file-io-${{ matrix.case }}
           path: |
             target/file-io-benchmark.log
-            target/live-vhdx-sessions/*/random-io.json
-            target/live-vhdx-sessions/*/development-io.jsonl
+            target/live-vhdx-sessions/*/io-*.jsonl
+            target/live-vhdx-sessions/*/ntfs-geometry.json
             target/live-vhdx-sessions/*/record-*.json
             target/live-vhdx-sessions/*/verifier-*.txt
           if-no-files-found: warn

@@ -240,6 +240,26 @@ fn measure(
     if ntfs_volume.eq_ignore_ascii_case(&volume) {
         return Err(io::Error::other("comparison requires distinct volumes").into());
     }
+    let virtual_ntfs = super::ntfs::measure(session, |drive, control| {
+        if control.eq_ignore_ascii_case(&ntfs_volume) {
+            return Err(io::Error::other("NTFS control resolves to host").into());
+        }
+        let workspace = drive.join("src");
+        sources.stage(root, &workspace)?;
+        let results = measure_location(
+            &Tools::Windows,
+            project,
+            Location {
+                workspace: &workspace,
+                outputs: &outputs.join("ntfs-vhdx"),
+                redirect: Some(drive),
+                volume: control,
+            },
+        )?;
+        LinkedImage::locate(drive, &results)?;
+        Ok(results)
+    })?;
+    sources.require_unchanged(root)?;
     // Start the WSL virtual machine's competing memory and CPU use after both native runs.
     let (share, inside) = measure_wsl(root, session, project, sources, linux, &outputs)?;
     Ok(json!({
@@ -247,7 +267,7 @@ fn measure(
         "driver_verifier": verifier, "project": project, "sources": sources.describe()?,
         "products": compare(
             project,
-            [("ntfs", ntfs), ("ext4win", ext4win), ("wsl_share", share), ("inside_wsl", inside)],
+            [("ntfs", ntfs), ("ext4win", ext4win), ("ntfs_vhdx",virtual_ntfs), ("wsl_share", share), ("inside_wsl", inside)],
         )?,
     }))
 }
@@ -386,7 +406,7 @@ fn measure_ntfs(
 /// Query resolved paths since a directory mount can change filesystems under a drive letter.
 /// # Errors
 /// Requires Windows to identify the same NTFS volume for both locations.
-fn ntfs_volume(workspace: &Path, output: &Path) -> TaskResult<String> {
+pub(super) fn ntfs_volume(workspace: &Path, output: &Path) -> TaskResult<String> {
     let workspace = windows::literal(workspace.canonicalize()?.as_os_str())?;
     let output = windows::literal(output.canonicalize()?.as_os_str())?;
     let volumes = windows::management(

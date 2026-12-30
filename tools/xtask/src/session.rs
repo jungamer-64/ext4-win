@@ -80,6 +80,12 @@ pub(crate) enum Operation {
     RemovePackage,
     /// SCM service deletion.
     DeleteService,
+    /// Allocate the NTFS comparison image separately from the Linux partition.
+    CreateControl,
+    /// Bind the formatted NTFS control volume before staging files.
+    FormatControl,
+    /// Withdraw only the recorded NTFS comparison disk.
+    RemoveControl,
     /// Disposable VHDX creation.
     CreateVhdx,
     /// Windows VHDX attachment.

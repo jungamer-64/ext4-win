@@ -28,6 +28,8 @@ use std::{
 mod benchmark;
 #[path = "build.rs"]
 mod build;
+#[path = "ntfs.rs"]
+mod ntfs;
 pub(crate) use build::benchmark_build;
 #[path = "mount_timing.rs"]
 mod mount_timing;
@@ -125,6 +127,8 @@ struct LiveState {
     workload: LiveWorkload,
     /// GPT and volume identity cannot exist independently of their owning disk.
     storage: StorageIdentity,
+    /// Independently recoverable NTFS benchmark disk.
+    control: Option<ntfs::Control>,
     /// Independent WSL attachment progress.
     wsl: WslAttachment,
     /// Nested driver lifecycle progress.
@@ -832,6 +836,12 @@ fn copy_mount_fixture(
         "status=none",
     ])?;
     let staged = wsl_words(&["--exec", "debugfs", "-R", "stats -h", partition])?;
+    if matches!(workload, LiveWorkload::FileIo(_)) {
+        println!(
+            "file I/O ext4 features: {:?}",
+            superblock_features(&staged)?
+        );
+    }
     if workload.has_pending_replay() {
         let features = superblock_features(&staged)?;
         if !features.contains(&"has_journal") || !features.contains(&"needs_recovery") {
@@ -2036,6 +2046,7 @@ fn cleanup(root: &Path, session: &mut Session<LiveState>) -> TaskResult<()> {
         // disposable, so stop Linux instead of waiting for a clean unmount before detaching.
         wsl_words(&["--shutdown"])?;
     }
+    ntfs::cleanup(session)?;
     finish_wsl(session, wsl)?;
     remove_fixture_image(session)?;
     if let Some(disk) = storage::disk(&vhdx(session))? {
@@ -2063,6 +2074,12 @@ fn cleanup(root: &Path, session: &mut Session<LiveState>) -> TaskResult<()> {
         session.publish(Phase::Observed(Operation::RemoveVhdx))?;
     }
     release_runtime_verifier(session)?;
+    if matches!(session.state().workload, LiveWorkload::FileIo(_)) {
+        let host = session.directory().join("host-io");
+        if host.try_exists()? {
+            fs::remove_dir_all(host)?;
+        }
+    }
     if matches!(session.state().workload, LiveWorkload::Build(_)) {
         build::remove_host_files(root, session)?;
     }
@@ -2263,6 +2280,7 @@ fn prepare_bound_session(
     println!("live VHDX session: {}", id.as_str());
     let state = LiveState {
         workload,
+        control: None,
         storage: StorageIdentity::Unobserved,
         wsl: WslAttachment::Detached,
         driver: DriverStage::Absent,
@@ -2338,7 +2356,32 @@ pub(crate) fn verify_live_vhdx(root: &Path, id: &OsStr, verifier: VerifierPlan) 
     let operation =
         exercise_driver(root, &mut session, verifier, &mut timing).and_then(|payload| {
             cleanup_bound_driver(root, &mut session)?;
-            verify_persisted_storage(&mut session, &payload)
+            verify_persisted_storage(&mut session, &payload)?;
+            if let LiveWorkload::FileIo(case) = session.state().workload {
+                let artifact = timing
+                    .artifact
+                    .as_deref()
+                    .ok_or_else(|| io::Error::other("missing measured driver"))?;
+                let reports = session.directory().to_owned();
+                let host = reports.join("host-io");
+                fs::create_dir(&host)?;
+                let host_volume = build::ntfs_volume(root, &host)?;
+                case.control(root, &host, &reports, "ntfs", artifact)?;
+                if !host_volume.eq_ignore_ascii_case(&build::ntfs_volume(root, &host)?) {
+                    return Err(io::Error::other("host control volume changed").into());
+                }
+                ntfs::measure(&mut session, |drive, volume| {
+                    if volume.eq_ignore_ascii_case(&host_volume) {
+                        return Err(
+                            io::Error::other("NTFS controls resolved to the same volume").into(),
+                        );
+                    }
+                    let files = drive.join("io");
+                    fs::create_dir(&files)?;
+                    case.control(root, &files, &reports, "ntfs-vhdx", artifact)
+                })?;
+            }
+            Ok(())
         });
     let resources = cleanup_live_vhdx_session(root, OsStr::new(session.id().as_str()));
     let operation = combine_verification_and_cleanup(operation, resources);
@@ -2428,6 +2471,7 @@ mod tests {
                     id.clone(),
                     LiveState {
                         workload: LiveWorkload::Assurance,
+                        control: None,
                         storage: StorageIdentity::Partition {
                             unique: "fixture-disk".into(),
                             partition: partition.clone(),
@@ -2556,6 +2600,7 @@ mod tests {
         };
         let mut state = LiveState {
             workload: LiveWorkload::Assurance,
+            control: None,
             storage: StorageIdentity::Partition {
                 unique: "fixture-disk".into(),
                 partition: partition.clone(),

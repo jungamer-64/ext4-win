@@ -13,60 +13,90 @@ function Get-Median([object[]] $Values) {
     $ordered[[Math]::Floor($ordered.Count / 2)]
 }
 
-# The benchmark job runs one case on a fresh checkout, so exactly one session owns the report.
-$name = if ($Case -ceq 'development') { 'development-io.jsonl' } else { 'random-io.json' }
-$reports = @(Get-ChildItem -LiteralPath $Sessions -Directory |
-    ForEach-Object { Join-Path $_.FullName $name } |
-    Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
-if ($reports.Count -ne 1) {
-    throw "Expected one $name report, found $($reports.Count)"
+# Each file belongs to one completed session. The three clocks run on the same host.
+$locations = 'ext4win', 'ntfs', 'ntfs-vhdx'
+$runs = @(Get-ChildItem -LiteralPath $Sessions -Directory | Where-Object {
+    Test-Path -LiteralPath (Join-Path $_.FullName 'io-ext4win.jsonl') -PathType Leaf
+})
+if ($runs.Count -ne 1) { throw "Expected one measured session, found $($runs.Count)" }
+$artifact = $null
+$rows = @{}
+foreach ($location in $locations) {
+    $path = Join-Path $runs[0].FullName "io-$location.jsonl"
+    $samples = @(Get-Content -LiteralPath $path -Encoding utf8 | ForEach-Object { $_ | ConvertFrom-Json })
+    $ids = @($samples.artifact_id | Sort-Object -Unique)
+    if ($ids.Count -ne 1 -or !$ids[0] -or ($artifact -and $ids[0] -cne $artifact)) {
+        throw "Unbound $location measurements"
+    }
+    $artifact = $ids[0]
+    $rows[$location] = @{}
+    if ($Case -ceq 'development') {
+        $medians = @($samples | Where-Object statistic -CEQ 'median')
+        if ($medians.Count -ne 15) { throw "Incomplete $location namespace or build results" }
+        foreach ($sample in $medians) {
+            if ($sample.runs -ne 5) { throw "Incomplete $location repeats" }
+            if ($sample.build) {
+                foreach ($phase in 'clean', 'unchanged', 'incremental') {
+                    $rows[$location].Add("build $phase (ms)", $sample.build.$phase.elapsed_ms)
+                }
+                continue
+            }
+            $profile = "$($sample.workers) / $($sample.directories) / $($sample.shared_prefix)"
+            $n = $sample.namespace
+            foreach ($phase in 'create','overwrite','extend','flush','append','replace','enumerate','delete') {
+                $rows[$location].Add("$profile $phase", $n.$phase.iops)
+                $rows[$location].Add("$profile $phase p99 (us)", $n.$phase.p99_us)
+            }
+            foreach ($phase in 'open','writable','attributes','missing') {
+                $rows[$location].Add("$profile $phase", $n.first.$phase.iops)
+            }
+            foreach ($phase in 'acquire','close') {
+                $rows[$location].Add("$profile open $phase (us)", $n.first.open.$phase.p50_us)
+            }
+        }
+    } else {
+        $profiles = @($samples.measurement | Group-Object {
+            "$($_.profile.workers) / $($_.profile.handles) / $($_.profile.workload)"
+        })
+        if ($profiles.Count -ne 18) { throw "Incomplete $location trace" }
+        foreach ($g in $profiles) {
+            if (($g.Group.repetition | Sort-Object) -join ',' -cne '0,1,2,3,4') {
+                throw "Missing or duplicate $location repetitions"
+            }
+            foreach ($field in 'iops','p50_us','p99_us','read_p99_us','write_p99_us','sync_p99_us','flush_ms','durability_ms') {
+                $values = @($g.Group.$field | Where-Object { $null -ne $_ })
+                if ($values.Count -eq 0 -and $field -in 'read_p99_us','write_p99_us') { continue }
+                if ($values.Count -ne 5) { throw "Incomplete $field timings" }
+                $rows[$location].Add("$($g.Name) $field",(Get-Median $values))
+            }
+        }
+    }
 }
 
-"### File I/O through ext4win: $Case"
+"### File I/O $Case"
 ""
 if ($Case -ceq 'development') {
-    $medians = @(Get-Content -LiteralPath $reports[0] -Encoding UTF8 |
-        ForEach-Object { $_ | ConvertFrom-Json } |
-        Where-Object { $_.statistic -ceq 'median' })
-    $namespaces = @($medians | Where-Object { $_.namespace })
-    $builds = @($medians | Where-Object { $_.build })
-    if ($namespaces.Count -ne 14 -or $builds.Count -ne 1) {
-        throw 'The development workload did not complete every profile'
-    }
-    "Median operations per second of five runs over $($namespaces[0].files) files."
-    ""
-    $phases = 'create', 'overwrite', 'extend', 'flush', 'append', 'replace', 'enumerate', 'delete'
-    "| Workers | Directories | Shared prefix | open | $($phases -join ' | ') |"
-    "| ---: | ---: | --- | ---: |$(' ---: |' * $phases.Count)"
-    foreach ($row in $namespaces) {
-        $values = @($row.namespace.first.open.iops) + @($phases | ForEach-Object { $row.namespace.$_.iops })
-        "| $($row.workers) | $($row.directories) | $($row.shared_prefix) | $(($values | ForEach-Object { '{0:F0}' -f $_ }) -join ' | ') |"
-    }
-    ""
-    "| Eight-crate build | Median (ms) |"
-    "| --- | ---: |"
-    foreach ($phase in 'clean', 'unchanged', 'incremental') {
-        '| {0} | {1:F0} |' -f $phase, $builds[0].build.$phase.elapsed_ms
-    }
-    return
+    "Workers / directories / shared prefix. Operations per second unless units are shown."
+} else {
+    "Workers / handles / workload. Timings include open and close for reopened handles."
 }
-
-$report = Get-Content -Raw -LiteralPath $reports[0] -Encoding UTF8 | ConvertFrom-Json
-$profiles = @($report.measurements | Group-Object {
-    '{0}|{1}|{2}' -f $_.profile.workers, $_.profile.handles, $_.profile.workload
-})
-if ($profiles.Count -ne 18 -or @($profiles | Where-Object Count -ne 5).Count -ne 0) {
-    throw "Incomplete random I/O report: $(@($report.measurements).Count) of 90 repetitions"
-}
-"Medians of five runs, $($report.transfer_bytes)-byte transfers, $($report.operations_per_worker) operations per worker."
+"Five-run medians. Ratios at or below 1 favor ext4win. A zero timer sample has no ratio."
 ""
-"| Workers | Handles | Workload | IOPS | p50 (us) | p95 (us) | p99 (us) | Flush (ms) |"
-"| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: |"
-foreach ($group in $profiles) {
-    $selected = $group.Group[0].profile
-    '| {0} | {1} | {2} | {3:F0} | {4:F1} | {5:F1} | {6:F1} | {7:F1} |' -f
-        $selected.workers, $selected.handles, $selected.workload,
-        (Get-Median $group.Group.iops), (Get-Median $group.Group.p50_us),
-        (Get-Median $group.Group.p95_us), (Get-Median $group.Group.p99_us),
-        (Get-Median $group.Group.flush_ms)
+"| Profile and metric | ext4win | NTFS | NTFS VHDX | vs host | vs VHDX |"
+"| --- | ---: | ---: | ---: | ---: | ---: |"
+foreach ($key in ($rows.ext4win.Keys | Sort-Object)) {
+    $values = @(foreach ($location in $locations) {
+        $value = $rows[$location][$key]
+        if ($null -eq $value -or $value -lt 0 -or $rows[$location].Count -ne $rows.ext4win.Count) {
+            throw "Inconsistent measurement for $key on $location"
+        }
+        $value
+    })
+    $time = $key -match '(_us|_ms|\(us\)|\(ms\))$'
+    $ratios = @(foreach ($baseline in $values[1..2]) {
+        if (!$baseline -or !$values[0]) { 'n/a' }
+        elseif ($time) { '{0:F3}' -f ($values[0] / $baseline) }
+        else { '{0:F3}' -f ($baseline / $values[0]) }
+    })
+    '| {0} | {1:F2} | {2:F2} | {3:F2} | {4} | {5} |' -f $key,$values[0],$values[1],$values[2],$ratios[0],$ratios[1]
 }

@@ -158,24 +158,35 @@ fn timed<T: Sync, const N: usize>(
         .filter(|d| !d.is_zero())
         .ok_or_else(|| io::Error::other("no elapsed namespace workload"))?;
     let all: Vec<_> = results.into_iter().flat_map(|r| r.2).collect();
-    let mut summary = latency(all.iter().map(|(total, _)| *total))?;
     let count = u32::try_from(all.len()).map_err(io::Error::other)?;
-    summary["operations"] = json!(count);
-    summary["workers"] = json!(workers);
-    summary["iops"] = json!(f64::from(count) / elapsed.as_secs_f64());
-    summary["elapsed_ms"] = json!(elapsed.as_secs_f64() * 1000.0);
+    let mut fields = serde_json::Map::new();
+    fields.insert("operations".into(), json!(count));
+    fields.insert("workers".into(), json!(workers));
+    fields.insert(
+        "iops".into(),
+        json!(f64::from(count) / elapsed.as_secs_f64()),
+    );
+    fields.insert("elapsed_ms".into(), json!(elapsed.as_secs_f64() * 1000.0));
+    latency(&mut fields, all.iter().map(|(total, _)| *total))?;
     for (index, phase) in phases.into_iter().enumerate() {
-        summary[phase] = latency(
+        let mut detail = serde_json::Map::new();
+        latency(
+            &mut detail,
             all.iter()
                 .filter_map(|(_, parts)| parts.get(index).copied()),
         )?;
+        fields.insert(phase.into(), Value::Object(detail));
     }
+    let summary = Value::Object(fields);
     Ok(summary)
 }
 
 /// # Errors
 /// Rejects empty or unrepresentable nanosecond samples.
-fn latency(values: impl Iterator<Item = core::time::Duration>) -> io::Result<Value> {
+fn latency(
+    fields: &mut serde_json::Map<String, Value>,
+    values: impl Iterator<Item = core::time::Duration>,
+) -> io::Result<()> {
     let mut samples = values
         .map(|duration| u64::try_from(duration.as_nanos()).map_err(io::Error::other))
         .collect::<io::Result<Vec<_>>>()?;
@@ -184,9 +195,13 @@ fn latency(values: impl Iterator<Item = core::time::Duration>) -> io::Result<Val
         reason = "host timestamps are totally ordered u64 values and the slice is sorted in place before computing quantiles"
     )]
     samples.sort_unstable();
-    Ok(json!({
-        "p50_us": percentile(&samples, 50)?, "p95_us": percentile(&samples, 95)?, "p99_us": percentile(&samples, 99)?
-    }))
+    for percent in [50, 95, 99] {
+        fields.insert(
+            format!("p{percent}_us"),
+            json!(percentile(&samples, percent)?),
+        );
+    }
+    Ok(())
 }
 
 /// Three distinct names so negative lookup never races another worker's creation.

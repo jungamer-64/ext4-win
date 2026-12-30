@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsStr,
     fs::{self, File, OpenOptions},
-    io::{self,Write},
+    io::{self, Seek, SeekFrom, Write},
     os::windows::fs::{FileExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{Barrier, mpsc},
@@ -40,7 +40,62 @@ pub(super) enum Dataset {
     Fragmented,
 }
 impl Dataset {
-    /// Active inode count and whether their extents are sparse.
+    /// Directory containing the independent seed files for this dataset.
+    const fn directory(self) -> &'static str {
+        match self {
+            Self::Single => "single",
+            Self::Fragmented => "fragmented",
+            Self::Files1024 | Self::Files8192 => "files",
+        }
+    }
+
+    /// Materializes the same logical blocks as the Linux seed outside the timed window.
+    /// # Errors
+    /// Propagates sparse marking, writes, synchronization and handle cleanup failures.
+    fn populate(self, root: &Path) -> crate::TaskResult<()> {
+        let (count, sparse) = self.geometry();
+        let folder = root.join(self.directory());
+        fs::create_dir(&folder)?;
+        let mut payload = vec![0_u8; TRANSFER];
+        seed(&mut payload)?;
+        let blocks = if sparse || count == 1 { 512_u64 } else { 16 };
+        let stride = if sparse { 8192_u64 } else { 4096 };
+        for index in 0..count {
+            let path = folder.join(format!("file-{index:05}"));
+            let mut file = File::create_new(&path)?;
+            let fill = (|| -> crate::TaskResult<()> {
+                if sparse {
+                    let mut mark = std::process::Command::new("fsutil.exe");
+                    mark.args(["sparse", "setflag"]).arg(&path);
+                    crate::process::run_checked(mark, "mark sparse control")?;
+                }
+                for block in 0..blocks {
+                    if sparse {
+                        file.seek(SeekFrom::Start(
+                            block
+                                .checked_mul(stride)
+                                .ok_or_else(|| io::Error::other("control offset overflow"))?,
+                        ))?;
+                    }
+                    file.write_all(&payload)?;
+                }
+                file.set_len(
+                    blocks
+                        .checked_mul(stride)
+                        .ok_or_else(|| io::Error::other("control length overflow"))?,
+                )?;
+                file.sync_all()?;
+                Ok(())
+            })();
+            combine_verification_and_cleanup(
+                fill,
+                windows_host::close_file(file).map_err(Into::into),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// File count and presence of an unwritten gap between initialized blocks.
     const fn geometry(self) -> (usize, bool) {
         match self {
             Self::Single => (1, false),
@@ -60,9 +115,51 @@ pub(super) enum Case {
     Random(Dataset, TransferMode),
 }
 impl Case {
+    /// Replays identical workers and verification for each filesystem.
+    /// # Errors
+    /// Rejects duplicate reports or incomplete workload execution.
+    pub(super) fn measure(
+        self,
+        repository: &Path,
+        files: &Path,
+        reports: &Path,
+        location: &str,
+        artifact: &str,
+    ) -> crate::TaskResult<()> {
+        let output = reports.join(format!("io-{location}.jsonl"));
+        match self {
+            Self::Development => super::workloads::run(repository, files, &output, artifact),
+            Self::Random(dataset, mode) => Ok(run(files, &output, artifact, dataset, mode)?),
+        }
+    }
+
+    /// # Errors
+    /// Setup failures on either NTFS control disqualify the comparison.
+    pub(super) fn control(
+        self,
+        repository: &Path,
+        files: &Path,
+        reports: &Path,
+        location: &str,
+        artifact: &str,
+    ) -> crate::TaskResult<()> {
+        if let Self::Random(dataset, _) = self {
+            dataset.populate(files)?;
+        }
+        self.measure(repository, files, reports, location, artifact)
+    }
+
     /// Every part under its command-line name.
-    const NAMES: [(&'static str, Self); 9] = [
+    const NAMES: [(&'static str, Self); 11] = [
         ("development", Self::Development),
+        (
+            "single-unbuffered",
+            Self::Random(Dataset::Single, TransferMode::Unbuffered),
+        ),
+        (
+            "files-1024-unbuffered",
+            Self::Random(Dataset::Files1024, TransferMode::Unbuffered),
+        ),
         (
             "single-cached",
             Self::Random(Dataset::Single, TransferMode::Cached),
@@ -108,6 +205,8 @@ impl Case {
 pub(super) enum TransferMode {
     /// Completion acknowledges Cache Manager acceptance; flush is measured separately.
     Cached,
+    /// Bypass the system cache while keeping synchronization in the separate flush phase.
+    Unbuffered,
     /// Bypass the cache and request write-through completion.
     Direct,
 }
@@ -134,8 +233,8 @@ struct Profile {
     mode: TransferMode,
     /// Read/write selection.
     workload: Workload,
-    /// Sparse files with independently generated external extent nodes.
-    fragmented: bool,
+    /// Fixture layout shared with the NTFS preparation path.
+    dataset: Dataset,
 }
 /// One repetition; latency includes open/close only for the reopened profile.
 #[derive(Debug, Serialize)]
@@ -181,9 +280,11 @@ struct WorkerMeasurement {
 fn open(path: &Path, mode: TransferMode) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true).write(true);
-    if matches!(mode, TransferMode::Direct) {
-        options.custom_flags(0x2000_0000 | 0x8000_0000);
-    }
+    options.custom_flags(match mode {
+        TransferMode::Cached => 0,
+        TransferMode::Unbuffered => 0x2000_0000,
+        TransferMode::Direct => 0x2000_0000 | 0x8000_0000,
+    });
     options.open(path)
 }
 
@@ -309,7 +410,11 @@ fn trace_offset(profile: Profile, worker: usize, block: usize) -> io::Result<u64
     .ok_or_else(|| io::Error::other("trace block overflow"))?;
     u64::try_from(logical)
         .map_err(io::Error::other)?
-        .checked_mul(if profile.fragmented { 8192 } else { 4096 })
+        .checked_mul(if matches!(profile.dataset, Dataset::Fragmented) {
+            8192
+        } else {
+            4096
+        })
         .ok_or_else(|| io::Error::other("offset overflow"))
 }
 
@@ -331,18 +436,12 @@ fn worker(
     } else {
         (worker..profile.files).step_by(profile.workers).collect()
     };
-    let blocks = if profile.fragmented {
+    let blocks = if matches!(profile.dataset, Dataset::Fragmented) {
         512_usize
     } else {
         16_usize
     };
-    let directory = if profile.fragmented {
-        "fragmented"
-    } else if profile.files == 1 {
-        "single"
-    } else {
-        "files"
-    };
+    let directory = profile.dataset.directory();
     let paths: Vec<PathBuf> = ids
         .iter()
         .map(|id| root.join(directory).join(format!("file-{id:05}")))
@@ -603,7 +702,7 @@ pub(super) fn run(
     dataset: Dataset,
     mode: TransferMode,
 ) -> io::Result<()> {
-    let (files, fragmented) = dataset.geometry();
+    let (files, _) = dataset.geometry();
     let mut report = File::create_new(output)?;
     for workers in [1_usize, 8, 32] {
         for handles in [Handles::Retained, Handles::Reopened] {
@@ -614,7 +713,7 @@ pub(super) fn run(
                     handles,
                     mode,
                     workload,
-                    fragmented,
+                    dataset,
                 };
                 for repetition in 0..5 {
                     let barriers = TraceBarriers {
@@ -766,6 +865,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ntfs_seed_round_trips_a_mixed_trace() -> crate::TaskResult<()> {
+        let root = crate::process::repository_root()?;
+        let dir = crate::process::create_task_directory(&root, "trace")?;
+        let result = (|| -> crate::TaskResult<()> {
+            Dataset::Single.populate(&dir)?;
+            let barriers = TraceBarriers {
+                start: Barrier::new(1),
+                finish: Barrier::new(1),
+                flushed: Barrier::new(1),
+            };
+            let profile = Profile {
+                files: 1,
+                workers: 1,
+                handles: Handles::Retained,
+                mode: TransferMode::Cached,
+                workload: Workload::Mixed,
+                dataset: Dataset::Single,
+            };
+            let measurement = worker(&dir, profile, 0, &barriers)?;
+            assert_eq!(measurement.sync.len(), 1);
+            assert_eq!(
+                measurement
+                    .latencies
+                    .iter()
+                    .filter(|(write, _)| *write)
+                    .count(),
+                1227
+            );
+            let mut block = vec![0; TRANSFER];
+            seed(&mut block)?;
+            let restored = fs::read(dir.join("single/file-00000"))?;
+            assert_eq!(restored.len(), 2_097_152);
+            assert!(
+                restored
+                    .iter()
+                    .eq(block.iter().cycle().take(restored.len()))
+            );
+            Ok(())
+        })();
+        combine_verification_and_cleanup(
+            result,
+            crate::process::remove_task_directory(&root, &dir, "trace"),
+        )
+    }
+
+    #[test]
     fn case_names_select_distinct_parts() -> io::Result<()> {
         for (index, (name, case)) in Case::NAMES.iter().enumerate() {
             assert_eq!(Case::parse(OsStr::new(name))?, *case);
@@ -789,7 +934,7 @@ mod tests {
                 handles: Handles::Reopened,
                 mode: TransferMode::Cached,
                 workload: Workload::Mixed,
-                fragmented: false,
+                dataset: Dataset::Single,
             };
             let mut offsets = alloc::collections::BTreeSet::new();
             for worker in 0..workers {
