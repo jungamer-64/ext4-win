@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsStr,
     fs::{self, File, OpenOptions},
-    io,
+    io::{self,Write},
     os::windows::fs::{FileExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{Barrier, mpsc},
@@ -604,7 +604,7 @@ pub(super) fn run(
     mode: TransferMode,
 ) -> io::Result<()> {
     let (files, fragmented) = dataset.geometry();
-    let mut measurements = Vec::new();
+    let mut report = File::create_new(output)?;
     for workers in [1_usize, 8, 32] {
         for handles in [Handles::Retained, Handles::Reopened] {
             for workload in [Workload::Read, Workload::Write, Workload::Mixed] {
@@ -716,7 +716,7 @@ pub(super) fn run(
                         .zip(first)
                         .map(|(last, first)| last.duration_since(first).as_secs_f64())
                         .ok_or_else(|| io::Error::other("empty worker set"))?;
-                    measurements.push(Measurement {
+                    let measurement = Measurement {
                         profile,
                         repetition,
                         iops: f64::from(u32::try_from(samples.len()).map_err(io::Error::other)?)
@@ -735,9 +735,9 @@ pub(super) fn run(
                             .zip(first)
                             .map(|(last, first)| last.duration_since(first).as_secs_f64() * 1000.0)
                             .ok_or_else(|| io::Error::other("empty durability window"))?,
-                    });
-                    let report = serde_json::json!({ "artifact_id": artifact, "transfer_bytes": TRANSFER, "operations_per_worker": OPERATIONS, "measurements": measurements });
-                    fs::write(output, serde_json::to_vec_pretty(&report)?)?;
+                    };
+                    let row = serde_json::json!({ "artifact_id": artifact, "transfer_bytes": TRANSFER, "operations_per_worker": OPERATIONS, "measurement": measurement });
+                    writeln!(report, "{row}")?;
                     println!(
                         "random I/O files={files} workers={workers} repetition={repetition}: complete"
                     );
@@ -745,7 +745,8 @@ pub(super) fn run(
             }
         }
     }
-    Ok(())
+    report.sync_all()?;
+    windows_host::close_file(report)
 }
 
 #[cfg(test)]

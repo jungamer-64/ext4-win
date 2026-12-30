@@ -255,7 +255,7 @@ fn measure(
 /// Groups the results of each product by location.
 /// # Errors
 /// Rejects locations that used different releases of a build tool, or a missing location.
-fn compare(project: Project, locations: [(&str, Results); 4]) -> TaskResult<Value> {
+fn compare(project: Project, locations: [(&str, Results); 5]) -> TaskResult<Value> {
     let mut locations = locations.map(|(name, results)| (name, results.into_iter()));
     let mut products = Map::new();
     for product in project.products() {

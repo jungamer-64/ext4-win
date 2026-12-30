@@ -1936,21 +1936,7 @@ fn exercise_driver(
     if let LiveWorkload::FileIo(case) = session.state().workload {
         session.publish(Phase::Intent(Operation::FilesystemIo))?;
         let files = mount.join("live-ci/random-io");
-        match case {
-            benchmark::Case::Development => workloads::run(
-                root,
-                &files,
-                &session.directory().join("development-io.jsonl"),
-                &artifact,
-            )?,
-            benchmark::Case::Random(dataset, mode) => benchmark::run(
-                &files,
-                &session.directory().join("random-io.json"),
-                &artifact,
-                dataset,
-                mode,
-            )?,
-        }
+        case.measure(root, &files, session.directory(), "ext4win", &artifact)?;
         session.publish(Phase::Observed(Operation::FilesystemIo))?;
     }
     let observation =
