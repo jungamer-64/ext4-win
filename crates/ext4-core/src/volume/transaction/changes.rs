@@ -43,6 +43,32 @@ impl MetadataMutation<'_, '_> {
         Ok(())
     }
 
+    /// A LINK followed by UNLINK cannot rename a folded alias. Replay can
+    /// resolve the removal to the very entry that the link just installed.
+    /// # Errors
+    /// Propagates an invalid directory encoding or failed Unicode comparison.
+    fn aliases_unlink(&self, directory: &Inode) -> Result<bool> {
+        if !directory.flags().has_casefold() {
+            return Ok(false);
+        }
+        let names = self.volume.superblock.name_semantics(directory)?;
+        for (index, link) in self.bindings.iter().enumerate() {
+            if link.parent != directory.id() || link.change != NamespaceChange::Link {
+                continue;
+            }
+            for removal in self.bindings.iter().skip(index) {
+                if removal.change == NamespaceChange::Unlink
+                    && removal.parent == link.parent
+                    && removal.child == link.child
+                    && names.equivalent(&link.name, &removal.name)?
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// A transaction either describes every effect or uses its complete images.
     /// The original extent tree comes from the committed epoch, never the staged overlay.
     /// # Errors
@@ -135,6 +161,7 @@ impl MetadataMutation<'_, '_> {
                     prior.touch_contents(now)?;
                     if self.bindings.iter().any(|entry| entry.parent == id)
                         && prior.raw().bytes() == live.raw().bytes()
+                        && !self.aliases_unlink(&inode)?
                     {
                         continue;
                     }

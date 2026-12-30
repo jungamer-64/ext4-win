@@ -657,16 +657,25 @@ fn a_full_transaction_keeps_the_written_mutation_for_the_next_one() -> Result<()
 }
 
 fn fast_volume(internal: bool, reserved: u32) -> Result<(Fixture, usize, usize)> {
-    let (mut fixture, origin) = if internal {
-        internal_journal_at()?
+    if internal {
+        let (fixture, origin) = internal_journal_at()?;
+        enable_fast_commits(fixture, Some(origin), reserved)
     } else {
-        (Fixture::new()?, 0)
-    };
+        enable_fast_commits(Fixture::new()?, None, reserved)
+    }
+}
+
+/// The external journal uses logical block one for its superblock.
+fn enable_fast_commits(
+    mut fixture: Fixture,
+    journal_origin: Option<usize>,
+    reserved: u32,
+) -> Result<(Fixture, usize, usize)> {
     let filesystem = &mut fixture.disk.filesystem;
     let features = fixture_u32(filesystem, 1116)? | 0x400;
     put(filesystem, 1116, &features.to_le_bytes())?;
     seal_superblock(filesystem)?;
-    let (media, offset) = if internal {
+    let (media, offset) = if let Some(origin) = journal_origin {
         (filesystem, origin)
     } else {
         (&mut fixture.disk.journal, JOURNAL_SUPER)
@@ -681,7 +690,7 @@ fn fast_volume(internal: bool, reserved: u32) -> Result<(Fixture, usize, usize)>
         .and_then(|n| n.checked_add(1))
         .and_then(|n| usize::try_from(n).ok())
         .and_then(|n| n.checked_mul(BLOCK))
-        .and_then(|n| n.checked_add(origin))
+        .and_then(|n| n.checked_add(journal_origin.unwrap_or(0)))
         .ok_or(Error::DeviceRange)?;
     put(sb, 0x54, &reserved.to_be_bytes())?;
     put(sb, 0xfc, &[0; 4])?;
@@ -689,6 +698,42 @@ fn fast_volume(internal: bool, reserved: u32) -> Result<(Fixture, usize, usize)>
     put(sb, 0xfc, &checksum.to_be_bytes())?;
     fixture.remount()?;
     Ok((fixture, offset, first))
+}
+
+#[test]
+fn synchronous_rename_preserves_the_new_spelling_of_a_folded_name() -> Result<()> {
+    let (mut fixture, _, _) = enable_fast_commits(casefold_fixture(0, 1)?, None, 8)?;
+    let original = Ext4Name::new("Straße".as_bytes())?;
+    let replacement = Ext4Name::new(b"STRASSE")?;
+    let (parent, file) = fixture.edit(|pass| {
+        let root = pass.directory(DirectoryNodeId::ROOT)?;
+        let directory = pass.create_directory(
+            root,
+            &Ext4Name::new(b"folded")?,
+            NewDirectoryMetadata::new(namespace_owner(), Ext4Permissions::new(0o755)?),
+        )?;
+        pass.set_directory_casefold(directory, DirectoryCasefold::Enabled)?;
+        let file = pass.create_file(directory, &original, file_metadata()?)?;
+        Ok((directory.id(), file.id()))
+    })?;
+    fixture.commit()?;
+    fixture.edit(|pass| {
+        let directory = pass.directory(parent)?;
+        pass.rename_child(
+            directory,
+            &original,
+            directory,
+            &replacement,
+            NamespaceDestination::Vacant,
+        )
+    })?;
+    fixture.commit()?;
+    fixture.remount()?;
+    assert!(matches!(
+        fixture.read(|pass| pass.lookup_child(parent, &original))?,
+        ChildLookup::Found(child) if child.name() == &replacement && *child.node() == NodeId::File(file)
+    ));
+    Ok(())
 }
 
 /// Independently walks one block, including the length and transaction number of the tail.
