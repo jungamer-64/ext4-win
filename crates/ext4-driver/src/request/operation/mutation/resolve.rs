@@ -15,7 +15,7 @@ struct DriverResolveState<'a> {
     /// Whether a directory rename already broke its descendants' oplocks.
     descendant_oplocks: crate::request::file_info::DescendantOplockProgress,
     /// Completed pre-share create oplock inputs, independent from share admission.
-    create_oplock: Option<&'a crate::request::create::CheckedCreateOplock>,
+    create_oplock: &'a mut Option<crate::request::create::CheckedCreateOplock>,
     /// Grant exclusion held by the initiating handle mutation across every resolve attempt.
     oplock_mutation: Option<&'a crate::state::OplockMutationLease>,
     /// Disposition deletion plan retained across its native preflight.
@@ -75,7 +75,7 @@ enum DriverResolveDisposition {
         node: ext4_core::NodeId,
     },
     /// An authorized existing-node create must check oplocks before share admission.
-    CheckOplock(crate::request::create::CreateOplockPlan),
+    CheckOplock(crate::request::create::ResidentCreateOplock),
     /// An existing-node create must synchronously establish its encoded atomic oplock.
     ReserveOplock {
         /// Exact FCB retained by the provisional create claim.
@@ -886,7 +886,7 @@ impl MutationRequestOperation {
                 } else {
                     crate::request::file_info::DescendantOplockProgress::Unchecked
                 },
-                create_oplock: self.create_oplock.as_ref(),
+                create_oplock: &mut self.create_oplock,
                 oplock_mutation: self.oplock_mutation.as_ref(),
                 disposition_deletion: &mut self.disposition_deletion,
                 prepared_deletion: deletion.as_ref(),
@@ -1134,7 +1134,20 @@ impl MutationRequestOperation {
                             self.complete_error(owned, DriverError::InternalInvariantViolation),
                         );
                     }
-                    return self.check_existing_create_oplock(owned, plan, operations);
+                    let crate::request::create::ResidentCreateOplock {
+                        plan,
+                        exclusion,
+                        stream,
+                    } = plan;
+                    let check = OplockCheck::create(stream, plan.policy, plan.sharing);
+                    self.state = MutationOperationState::OplockDelegated {
+                        resume: OplockResume::RestartExistingCreate { plan, exclusion },
+                    };
+                    return MutationStep::Transition(OperationTransition::CheckOplock {
+                        check,
+                        owned,
+                        suspended: self,
+                    });
                 }
                 Ok(DriverResolveDisposition::ReserveOplock { fcb, open_count }) => {
                     drop(pass);

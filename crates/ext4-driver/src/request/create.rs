@@ -36,7 +36,8 @@ use super::DriverMutationPass;
 use attachment::{CreateHandlePolicy, publish_volume_stream};
 pub(crate) use child::{PendingCreatePublication, PreparedCreatePublication};
 pub(crate) use existing::{
-    CheckedCreateOplock, CreateOplockPlan, PendingExistingCreateOpen, publish_existing_mutation,
+    CheckedCreateOplock, CreateOplockPlan, PendingExistingCreateOpen, ResidentCreateOplock,
+    publish_existing_mutation,
 };
 pub(crate) use query::query_open;
 pub(crate) use target::CreateQuotaAdmission;
@@ -158,7 +159,7 @@ pub(crate) enum CreateResolution {
         node: NodeId,
     },
     /// An existing stream must complete its create-specific oplock conflict protocol.
-    CheckOplock(existing::ResidentCreateOplock),
+    CheckOplock(ResidentCreateOplock),
     /// A create option requires one synchronous atomic oplock reservation before publication.
     ReserveOplock {
         /// Exact provisional FCB whose oplock package owns the reservation.
@@ -582,7 +583,7 @@ fn open_or_create<P: CreatePass>(
     mutation: &mut P,
     pending_existing: &mut Option<PendingExistingCreateOpen>,
     namespace_oplocks: Option<NamespaceOplockPlan>,
-    checked_oplock: Option<&CheckedCreateOplock>,
+    checked_oplock: &mut Option<CheckedCreateOplock>,
 ) -> DriverResult<CreateResolution> {
     let PreparedCreateRequest {
         mut owner,

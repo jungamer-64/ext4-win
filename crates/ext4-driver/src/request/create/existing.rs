@@ -38,6 +38,17 @@ pub(crate) struct CreateOplockPlan {
     pub(crate) sharing: crate::irp::CreateSharingCheck,
 }
 
+/// Only a resident stream can require FsRtl to run outside the current read pass.
+#[derive(Debug)]
+pub(crate) struct ResidentCreateOplock {
+    /// Share compatibility at stream selection.
+    pub(crate) plan: CreateOplockPlan,
+    /// Locks out new grants until completion or abort.
+    pub(crate) exclusion: crate::state::OplockMutationLease,
+    /// Pins the selected stream for native dispatch.
+    pub(crate) stream: crate::state::OplockStreamLease,
+}
+
 /// Successful break observation that owns its node's grant exclusion through publication.
 #[derive(Debug)]
 pub(crate) struct CheckedCreateOplock {
@@ -104,8 +115,8 @@ fn existing_oplock_plan(
     node: NodeId,
     location: &OpenedLocation,
     operations: &MountedVolumeAccess<'_>,
-    checked: Option<&CheckedCreateOplock>,
-) -> DriverResult<Option<CreateOplockPlan>> {
+    checked: &mut Option<CheckedCreateOplock>,
+) -> DriverResult<Option<ResidentCreateOplock>> {
     let parameters = request.parameters();
     let access = request
         .granted_access()
@@ -129,7 +140,22 @@ fn existing_oplock_plan(
         policy: parameters.oplock_policy(),
         sharing,
     };
-    Ok((!checked.is_some_and(|checked| checked.plan == plan)).then_some(plan))
+    if checked.as_ref().is_some_and(|checked| checked.plan == plan) {
+        return Ok(None);
+    }
+    drop(checked.take());
+    let (exclusion, stream) = operations.acquire_node_oplock_mutation(node)?;
+    if let Some(stream) = stream {
+        return Ok(Some(ResidentCreateOplock {
+            plan,
+            exclusion,
+            stream,
+        }));
+    }
+    // Absence and grant exclusion are established under the same ledger lock.
+    // No native call or suspension separates this observation from share admission.
+    *checked = Some(plan.checked(wdk_sys::STATUS_SUCCESS, exclusion)?);
+    Ok(None)
 }
 
 /// Native image-section work required before an existing handle claim may be published.
@@ -832,7 +858,7 @@ pub(super) fn open_existing_node(
     operations: &MountedVolumeAccess<'_>,
     mutation: &mut impl CreatePass,
     pending_existing: &mut Option<PendingExistingCreateOpen>,
-    checked_oplock: Option<&CheckedCreateOplock>,
+    checked_oplock: &mut Option<CheckedCreateOplock>,
 ) -> DriverResult<CreateResolution> {
     let node = target.node;
     let (mut request, metadata) = owner.authorize_existing(node, &target.location, mutation)?;
@@ -881,7 +907,9 @@ pub(super) fn open_existing_node(
     )? {
         return Ok(CreateResolution::CheckOplock(plan));
     }
-    let checked_oplock = checked_oplock.ok_or(DriverError::InternalInvariantViolation)?;
+    let checked_oplock = checked_oplock
+        .as_ref()
+        .ok_or(DriverError::InternalInvariantViolation)?;
     let deletion = prepare_create_deletion(policy, node, &target.location, mutation)?;
     let target = CommittedOpenTarget::from_snapshot(target, operations, metadata)?;
     let mut pending = PendingExistingCreateOpen::prepare(
@@ -1031,7 +1059,7 @@ pub(super) fn open_target_directory(
     operations: &MountedVolumeAccess<'_>,
     mutation: &mut DriverMutationPass<'_, '_, '_>,
     pending_existing: &mut Option<PendingExistingCreateOpen>,
-    checked_oplock: Option<&CheckedCreateOplock>,
+    checked_oplock: &mut Option<CheckedCreateOplock>,
 ) -> DriverResult<CreateResolution> {
     let ResolvedParentDirectory {
         directory,
@@ -1067,7 +1095,9 @@ pub(super) fn open_target_directory(
         operations,
         mutation,
     )?;
-    let checked = checked_oplock.ok_or(DriverError::InternalInvariantViolation)?;
+    let checked = checked_oplock
+        .as_ref()
+        .ok_or(DriverError::InternalInvariantViolation)?;
     let policy = CreateHandlePolicy::from_authorized(
         parameters,
         request.granted_access(),
