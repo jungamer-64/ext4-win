@@ -53,7 +53,7 @@ impl JournalData {
         let log = self.prepare_log_writes(images, tail)?;
         let base = self.try_clone()?;
         let superblock = match log.published_tail {
-            Some(raw) => base.superblock.replayable(self.cursor, raw),
+            Some((origin, raw)) => base.superblock.replayable(origin, raw),
             None => base.superblock,
         };
         Ok(PreparedJournalCommit {
@@ -118,7 +118,86 @@ impl JournalData {
         Ok((write, successor))
     }
 
-    /// Serializes the log writes of one transaction, preceded by the tail that locates it.
+    /// Full transactions must use the same physical blocks with and without
+    /// the reserved suffix. A wrap at the reservation would have two meanings.
+    /// # Errors
+    /// Rejects invalid credits or an insufficient contiguous span.
+    fn transaction_origin(&self, tail: ReplayTail, count: usize) -> Result<JournalCursor> {
+        let ring = self.geometry.ring;
+        let mut origin = self.cursor;
+        if self.geometry.fast_commits()?.is_none() {
+            return Ok(origin);
+        }
+        let total = self.journal_credits(count, self.geometry.block_size)?.total;
+        match tail {
+            ReplayTail::Advance => {
+                if total > ring.maxlen.saturating_sub(origin.head) {
+                    origin.head = ring.first;
+                }
+            }
+            ReplayTail::Replace { start } => origin.head = start,
+            ReplayTail::Convert => {
+                origin.head = ring.first;
+                // An exact-fit conversion uses the guard for its commit block.
+                // The old scan must not recognize that block's sequence.
+                if total == ring.usable_blocks()? {
+                    origin.sequence = origin.sequence.next();
+                }
+            }
+            ReplayTail::Keep => return Err(Error::JournalCorrupt),
+        }
+        if origin.head < ring.first || total > ring.maxlen.saturating_sub(origin.head) {
+            return Err(Error::JournalCorrupt);
+        }
+        Ok(origin)
+    }
+
+    /// The recovered prefix is at home. First detach it at the scan boundary,
+    /// then give the delta TID an empty ordinary log at the end of the ring.
+    /// This frees a contiguous span even when the previous prefix wrapped.
+    /// # Errors
+    /// Rejects malformed geometry and failures building the ordered writes.
+    fn isolate_recovery_deltas(&self, requests: &mut Vec<StorageRequest>) -> Result<()> {
+        let size = self.geometry.block_size;
+        let target = self.location.storage_target();
+        let guard = self
+            .geometry
+            .ring
+            .maxlen
+            .checked_sub(1)
+            .ok_or(Error::JournalCorrupt)?;
+        let relocate = |requests: &mut Vec<StorageRequest>, start| -> Result<()> {
+            requests.try_push(StorageRequest::Write {
+                target,
+                offset: self.location.superblock_offset(size)?,
+                buffer: self.superblock.encode_dirty(
+                    size,
+                    start,
+                    self.cursor.sequence,
+                    ReplayFormat::Deltas,
+                )?,
+            })?;
+            requests.try_push(StorageRequest::Flush { target })
+        };
+        relocate(requests, self.cursor.head)?;
+        requests.try_push(StorageRequest::Write {
+            target,
+            offset: self.offset_of(guard, size)?,
+            buffer: memory::repeated_vec(
+                0,
+                usize::try_from(size.bytes()).map_err(|_| Error::ArithmeticOverflow)?,
+            )?,
+        })?;
+        requests.try_push(StorageRequest::Flush { target })?;
+        if self.cursor.head != guard {
+            relocate(requests, guard)?;
+        }
+        Ok(())
+    }
+
+    /// A replacement is invisible until a single sector publishes its origin
+    /// and removes the delta replay obligation. Publishing its commit in the
+    /// live interval could expose a stale HEAD to an independent replayer.
     /// # Errors
     /// Returns invalid tail geometry, insufficient space, serialization or allocation failures.
     fn prepare_log_writes(
@@ -127,27 +206,36 @@ impl JournalData {
         tail: ReplayTail,
     ) -> Result<PreparedLogWrites> {
         let block_size = self.geometry.block_size;
-        let prepared = self.prepare_transaction(block_size, images)?;
+        let origin = self.transaction_origin(tail, images.len())?;
+        let prepared = self.prepare_transaction(origin, images)?;
         let journal_target = self.location.storage_target();
         let mut precommit = Vec::new();
+        let switching = matches!(tail, ReplayTail::Replace { .. } | ReplayTail::Convert);
+        if tail == ReplayTail::Convert {
+            self.isolate_recovery_deltas(&mut precommit)?;
+        }
         let published_tail = if tail == ReplayTail::Keep {
             None
         } else {
-            let dirty =
-                self.superblock
-                    .encode_dirty(block_size, prepared.descriptor, prepared.sequence)?;
-            precommit.try_push(StorageRequest::Write {
-                target: journal_target,
-                offset: self.location.superblock_offset(block_size)?,
-                buffer: memory::copied_slice(&dirty)?,
-            })?;
-            if tail == ReplayTail::Relocate || self.overwrites_replay_interval(&prepared)? {
-                // Move the replay origin durably before reusing any referenced block.
-                precommit.try_push(StorageRequest::Flush {
+            let dirty = self.superblock.encode_dirty(
+                block_size,
+                prepared.descriptor,
+                prepared.sequence,
+                ReplayFormat::Full,
+            )?;
+            if !switching {
+                precommit.try_push(StorageRequest::Write {
                     target: journal_target,
+                    offset: self.location.superblock_offset(block_size)?,
+                    buffer: memory::copied_slice(&dirty)?,
                 })?;
+                if origin.head != self.cursor.head || self.overwrites_replay_interval(&prepared)? {
+                    precommit.try_push(StorageRequest::Flush {
+                        target: journal_target,
+                    })?;
+                }
             }
-            Some(dirty)
+            Some((origin, dirty))
         };
         // Only finalized descriptor and escaped payload images share a transfer.
         // Logical ring wrap also ends the batch for a physically adjacent internal mapping.
@@ -175,13 +263,25 @@ impl JournalData {
         if cursor != prepared.commit {
             return Err(Error::JournalCorrupt);
         }
+        let record = PlannedStorageWrite::new(
+            journal_target,
+            self.offset_of(cursor, block_size)?,
+            prepared.commit_block,
+        );
+        let commit_write = if switching {
+            precommit.try_push(record.into_request())?;
+            let (_, dirty) = published_tail.as_ref().ok_or(Error::JournalCorrupt)?;
+            PlannedStorageWrite::new(
+                journal_target,
+                self.location.superblock_offset(block_size)?,
+                memory::copied_slice(dirty)?,
+            )
+        } else {
+            record
+        };
         Ok(PreparedLogWrites {
             precommit,
-            commit_write: PlannedStorageWrite::new(
-                journal_target,
-                self.offset_of(cursor, block_size)?,
-                prepared.commit_block,
-            ),
+            commit_write,
             next_cursor: prepared.next_cursor,
             published_tail,
         })
@@ -230,9 +330,10 @@ impl JournalData {
     /// and the commit block can also fail.
     pub(super) fn prepare_transaction(
         &self,
-        block_size: BlockSize,
+        origin: JournalCursor,
         journal_blocks: &[impl Postimage],
     ) -> Result<PreparedJournalTransaction> {
+        let block_size = self.geometry.block_size;
         let credits = self.journal_credits(journal_blocks.len(), block_size)?;
         let block_bytes =
             usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?;
@@ -243,8 +344,8 @@ impl JournalData {
             self.validate_replay_target(metadata.block())?;
         }
         require_distinct_homes(journal_blocks)?;
-        let sequence = self.cursor.sequence;
-        let descriptor = self.cursor.head;
+        let sequence = origin.sequence;
+        let descriptor = origin.head;
         let log_capacity = credits
             .descriptors
             .checked_add(credits.payloads)
@@ -424,7 +525,7 @@ struct PreparedLogWrites {
     /// Append position after the commit record.
     next_cursor: JournalCursor,
     /// Superblock image of a tail moved by this transaction.
-    published_tail: Option<Vec<u8>>,
+    published_tail: Option<(JournalCursor, Vec<u8>)>,
 }
 
 /// Exact log-space accounting for one full-commit transaction.
@@ -535,13 +636,33 @@ impl LoggedJournal {
     /// # Errors
     /// Rejects a malformed ring or descriptor geometry.
     pub(crate) fn fits_replacement(&self, count: usize) -> Result<bool> {
-        match self
-            .data
-            .journal_credits(count, self.data.geometry.block_size)
-        {
-            Ok(credits) => Ok(credits.total <= self.remaining_blocks()?),
-            Err(Error::TransactionTooLarge) => Ok(false),
-            Err(error) => Err(error),
+        Ok(self.replacement_start(count)?.is_some())
+    }
+
+    /// Keep the first unused block intact so the old scan stops before all
+    /// replacement writes, including the commit record, in any persistence order.
+    /// # Errors
+    /// Rejects invalid ring coordinates or an unrepresentable credit count.
+    fn replacement_start(&self, count: usize) -> Result<Option<u32>> {
+        let data = &self.data;
+        let total = match data.journal_credits(count, data.geometry.block_size) {
+            Ok(credits) => credits.total,
+            Err(Error::TransactionTooLarge) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if total > self.remaining_blocks()? {
+            return Ok(None);
+        }
+        let ring = data.geometry.ring;
+        let next = data.next_logical(data.cursor.head)?;
+        let tail = data.superblock.start();
+        let limit = if next < tail { tail } else { ring.maxlen };
+        if total <= limit.saturating_sub(next) {
+            Ok(Some(next))
+        } else if next > tail && total <= tail.saturating_sub(ring.first) {
+            Ok(Some(ring.first))
+        } else {
+            Ok(None)
         }
     }
 
@@ -553,10 +674,17 @@ impl LoggedJournal {
         &self,
         images: &[impl Postimage],
     ) -> Result<PreparedJournalCommit> {
-        if !self.has_deltas() || !self.fits_replacement(images.len())? {
+        if !self.has_deltas() {
             return Err(Error::JournalCorrupt);
         }
-        self.data.prepare_logged_commit(images, ReplayTail::Replace { start: self.replacement_start(images.len())?.ok_or(Error::JournalCorrupt)? })
+        self.data.prepare_logged_commit(
+            images,
+            ReplayTail::Replace {
+                start: self
+                    .replacement_start(images.len())?
+                    .ok_or(Error::JournalCorrupt)?,
+            },
+        )
     }
 
     /// Only the live ring interval counts toward replay. An append must leave one unused block

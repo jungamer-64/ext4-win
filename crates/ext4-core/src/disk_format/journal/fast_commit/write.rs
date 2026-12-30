@@ -6,6 +6,7 @@ use crate::disk_format::extent::{Extent, write_extent_entry};
 use crate::disk_format::inode::InodeId;
 use crate::disk_format::journal::{
     LoggedJournal, PlannedStorageWrite, Postimage, PreparedJournalCommit, PreparedLoggedJournal,
+    ReplayFormat,
 };
 use crate::memory::{self, FallibleVec};
 use crate::{Error, Result};
@@ -199,7 +200,20 @@ impl LoggedJournal {
         } else {
             self.home_writes(base)?
         };
-        let mut activation = None;
+        let mut data = self.data.try_clone()?;
+        // A new suffix stays invisible while its frames and the base homes are
+        // written. The journal header, including its CRC, changes in sector zero.
+        let mut activation = if self.has_deltas() {
+            None
+        } else {
+            let sb = &mut data.superblock;
+            sb.raw = sb.encode_dirty(size, sb.start(), sb.sequence, ReplayFormat::Deltas)?;
+            Some(PlannedStorageWrite::new(
+                target,
+                data.location.superblock_offset(size)?,
+                memory::copied_slice(&sb.raw)?,
+            ))
+        };
         let mut crc = 0;
         let mut position = 0;
         loop {
@@ -272,7 +286,7 @@ impl LoggedJournal {
                     commit_write: activation.ok_or(Error::JournalCorrupt)?,
                     journal_target: target,
                     logged: PreparedLoggedJournal(Self {
-                        data: self.data.try_clone()?,
+                        data,
                         delta_blocks: blocks,
                     }),
                 }));

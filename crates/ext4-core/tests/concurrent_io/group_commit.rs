@@ -928,21 +928,93 @@ fn a_mixed_batch_replaces_all_fast_commits_before_retiring_a_name() -> Result<()
     Ok(())
 }
 
+/// Recovery may itself lose power while moving the replay origin or installing homes.
+#[test]
+fn a_second_crash_preserves_the_entire_fast_commit_during_conversion() -> Result<()> {
+    for internal in [false, true] {
+        let (mut fixture, sb, _) = fast_volume(internal, 8)?;
+        create(&mut fixture, &slot_name(0), &[1; BLOCK])?;
+        fixture.commit()?;
+        create(&mut fixture, &slot_name(1), &[2; BLOCK])?;
+        fixture.commit()?;
+        let mut disk = copy_media(&fixture.disk);
+        let expected = [Some(1), Some(2), None, None, None];
+        let mut stable = copy_media(&disk);
+        let mut switched = false;
+        disk.mount_observing(MountAccess::ReadWrite, |media, boundary, _time| {
+            let MountBoundary::Lower(request) = boundary else {
+                return Ok(());
+            };
+            match request {
+                StorageRequest::Read { .. } => return Ok(()),
+                StorageRequest::Flush { target } => {
+                    let (source, dest) = match target {
+                        StorageTarget::ExternalJournal => (&media.journal, &mut stable.journal),
+                        StorageTarget::Filesystem => (&media.filesystem, &mut stable.filesystem),
+                    };
+                    dest.clone_from(source);
+                }
+                StorageRequest::Write {
+                    target,
+                    offset,
+                    buffer,
+                } => {
+                    let mut cut = copy_media(&stable);
+                    let bytes = match target {
+                        StorageTarget::ExternalJournal => &mut cut.journal,
+                        StorageTarget::Filesystem => &mut cut.filesystem,
+                    };
+                    let start = usize::try_from(offset.get()).map_err(|_| Error::DeviceRange)?;
+                    if start == sb
+                        && internal == (*target == StorageTarget::Filesystem)
+                        && be32(buffer, 0x1c)? != 0
+                        && be32(buffer, 0x28)? & 0x20 == 0
+                    {
+                        switched = true;
+                    }
+                    put(bytes, start, buffer.get(..512).ok_or(Error::DeviceRange)?)?;
+                    assert_eq!(recovered(cut, &fixture)?, expected);
+                }
+            }
+            assert_eq!(recovered(copy_media(media), &fixture)?, expected);
+            Ok(())
+        })?;
+        assert!(switched);
+        assert_eq!(recovered(disk, &fixture)?, expected);
+    }
+    Ok(())
+}
+
 /// # Errors
 /// Every partial transfer into a reused area must still admit a recovery mount.
 #[test]
 fn a_multiblock_fast_commit_cannot_splice_an_old_tail() -> Result<()> {
+    for append in [false, true] {
+        check_multiblock_activation(append)?;
+    }
+    Ok(())
+}
+
+/// The first frame and an append have different publication sectors.
+fn check_multiblock_activation(append: bool) -> Result<()> {
     let (mut fixture, _, first) = fast_volume(false, 8)?;
     create(&mut fixture, b"initial", b"base")?;
     fixture.commit()?;
-    for name in [b"previous", b"obsolete"] {
+    for name in [b"previous", b"obsolete", b"outdated"] {
         create(&mut fixture, name, b"old")?;
         fixture.commit()?;
     }
     fixture.checkpoint()?;
     create(&mut fixture, b"anchor", b"base")?;
     fixture.commit()?;
-    let second = first.checked_add(BLOCK).ok_or(Error::DeviceRange)?;
+    let frame = if append {
+        create(&mut fixture, b"prefix", b"new")?;
+        fixture.commit()?;
+        first.checked_add(BLOCK).ok_or(Error::DeviceRange)?
+    } else {
+        first
+    };
+    let second = frame.checked_add(BLOCK).ok_or(Error::DeviceRange)?;
     let prior = copy_media(&fixture.disk);
     assert_ne!(fixture_u32(&prior.journal, second)?, 0);
     let file = create(&mut fixture, &slot_name(0), &[0x35; BLOCK])?;

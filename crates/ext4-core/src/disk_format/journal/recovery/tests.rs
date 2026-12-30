@@ -38,7 +38,9 @@ fn mmp_home_block_is_excluded_from_commit_and_recovery() {
                     BlockAddress::new(target),
                     vec![0x41; width],
                 )];
-                let prepared = journal.data.prepare_transaction(block_size, &metadata);
+                let prepared = journal
+                    .data
+                    .prepare_transaction(journal.data.cursor, &metadata);
                 if target == 10 {
                     assert_eq!(prepared, Err(Error::JournalCorrupt));
                 } else {

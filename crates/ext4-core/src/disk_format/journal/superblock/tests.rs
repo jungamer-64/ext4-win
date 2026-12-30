@@ -120,6 +120,7 @@ fn journal_superblock_checksum_follows_the_feature_profile() -> Result<()> {
             JournalSequence::new(100),
             0,
             parsed.first,
+            ReplayFormat::Full,
         )?;
         assert_eq!(JournalSuperblock::parse(&encoded)?.sequence.get(), 100);
         assert_eq!(super::be_u32(&encoded, DiskOffset::new(0xfc))?, 0x1234_5678);

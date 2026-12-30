@@ -65,7 +65,7 @@ fn descriptor_capacity_drives_multi_descriptor_credits() {
         }
         let prepared = journal
             .data
-            .prepare_transaction(journal.data.geometry.block_size, &metadata)?;
+            .prepare_transaction(journal.data.cursor, &metadata)?;
         assert_eq!((prepared.descriptor, prepared.commit), (1023, 67));
         assert_eq!(prepared.next_cursor.head, 68);
         assert_eq!(prepared.next_cursor.sequence, JournalSequence::new(0));
@@ -164,7 +164,7 @@ fn transaction_encoding_obeys_64bit_and_wrapping_domains() {
         assert_eq!(
             narrow
                 .data
-                .prepare_transaction(narrow.data.geometry.block_size, &metadata),
+                .prepare_transaction(narrow.data.cursor, &metadata),
             Err(Error::TransactionTooLarge)
         );
 
@@ -179,9 +179,7 @@ fn transaction_encoding_obeys_64bit_and_wrapping_domains() {
                 .checked_add(10)
                 .ok_or(Error::ArithmeticOverflow)?,
         )?;
-        let prepared = wide
-            .data
-            .prepare_transaction(wide.data.geometry.block_size, &metadata)?;
+        let prepared = wide.data.prepare_transaction(wide.data.cursor, &metadata)?;
         assert_eq!(prepared.descriptor, 14);
         assert_eq!(prepared.commit, 3);
         assert_eq!(prepared.next_cursor.head, 4);
@@ -202,22 +200,23 @@ fn commit_rejects_invalid_home_block_sets_before_serialization() {
         assert_eq!(
             external
                 .data
-                .prepare_transaction(external.data.geometry.block_size, &duplicate),
+                .prepare_transaction(external.data.cursor, &duplicate),
             Err(Error::JournalCorrupt)
         );
         let outside = [JournalBlock::new(BlockAddress::new(100), vec![0; 1024])];
         assert_eq!(
             external
                 .data
-                .prepare_transaction(external.data.geometry.block_size, &outside),
+                .prepare_transaction(external.data.cursor, &outside),
             Err(Error::JournalCorrupt)
         );
 
         let internal = internal_journal(1, 16)?;
-        let block_size = internal.data.geometry.block_size;
         let collision = [JournalBlock::new(BlockAddress::new(45), vec![0; 1024])];
         assert_eq!(
-            internal.data.prepare_transaction(block_size, &collision),
+            internal
+                .data
+                .prepare_transaction(internal.data.cursor, &collision),
             Err(Error::JournalCorrupt)
         );
         Ok(())

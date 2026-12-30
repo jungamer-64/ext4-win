@@ -244,25 +244,19 @@ fn checkpoint_only_plans_move_unescaped_images_and_preserve_requests() {
             .into_logged()
             .prepare_checkpoint(source.iter())?
             .into_parts();
-        for tail in [ReplayTail::Advance, ReplayTail::Relocate] {
+        {
             let images = source.clone();
             let [magic, plain] = images.as_slice() else {
                 return Err(Error::DeviceIo);
             };
             let originals = [magic.bytes().as_ptr(), plain.bytes().as_ptr()];
-            let plan = journal.data.prepare_checkpointed_commit(images, tail)?;
+            let plan = journal
+                .data
+                .prepare_checkpointed_commit(images, ReplayTail::Advance)?;
             assert_eq!(plan.commit_write.target, published.journal_target);
-            let (dirty, mut rest) = plan.precommit.split_first().ok_or(Error::DeviceIo)?;
-            if tail == ReplayTail::Relocate {
-                let [StorageRequest::Flush { target }, after_barrier @ ..] = rest else {
-                    return Err(Error::DeviceIo);
-                };
-                assert_eq!(*target, published.journal_target);
-                rest = after_barrier;
-            }
             assert!(
-                core::iter::once(dirty)
-                    .chain(rest)
+                plan.precommit
+                    .iter()
                     .map(wire)
                     .eq(published.precommit.iter().map(wire))
             );

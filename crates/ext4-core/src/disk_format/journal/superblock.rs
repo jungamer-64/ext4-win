@@ -185,7 +185,13 @@ impl JournalSuperblock {
         block_size: BlockSize,
         cursor: JournalCursor,
     ) -> Result<Vec<u8>> {
-        self.encode_with_state(block_size, cursor.sequence.previous(), 0, cursor.head, ReplayFormat::Full)
+        self.encode_with_state(
+            block_size,
+            cursor.sequence.previous(),
+            0,
+            cursor.head,
+            ReplayFormat::Full,
+        )
     }
 
     /// Marks the log dirty with the transaction sequence and descriptor start, also using
@@ -329,7 +335,13 @@ mod owned_image_tests {
             assert_eq!(owned, borrowed);
             let block_size = BlockSize::from_superblock_log(block_log)?;
             let sequence = JournalSequence::new(100);
-            let rewritten = owned.encode_with_state(block_size, sequence, 0, owned.first)?;
+            let rewritten = owned.encode_with_state(
+                block_size,
+                sequence,
+                0,
+                owned.first,
+                ReplayFormat::Full,
+            )?;
             assert_eq!(
                 rewritten.get(JOURNAL_SUPERBLOCK_BYTES..),
                 source.get(JOURNAL_SUPERBLOCK_BYTES..)

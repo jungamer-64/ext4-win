@@ -66,7 +66,7 @@ impl DeltaCandidateJournal {
             return Err(Error::InvalidWriteRange);
         }
         self.base
-            .prepare_checkpointed_commit(blocks, ReplayTail::Relocate)
+            .prepare_checkpointed_commit(blocks, ReplayTail::Convert)
     }
 }
 
