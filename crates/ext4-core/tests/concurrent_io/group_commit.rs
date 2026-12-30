@@ -110,10 +110,15 @@ fn file_metadata() -> Result<NewFileMetadata> {
 /// Creates one file with ordered data in the running transaction.
 /// # Errors
 /// Returns acceptance failure.
-fn create(fixture: &mut Fixture, name: &[u8], data: &[u8]) -> Result<FileNodeId> {
+fn create(
+    fixture: &mut Fixture,
+    parent: DirectoryNodeId,
+    name: &[u8],
+    data: &[u8],
+) -> Result<FileNodeId> {
     fixture.edit(|pass| {
-        let root = pass.directory(DirectoryNodeId::ROOT)?;
-        let file = pass.create_file(root, &Ext4Name::new(name)?, file_metadata()?)?;
+        let directory = pass.directory(parent)?;
+        let file = pass.create_file(directory, &Ext4Name::new(name)?, file_metadata()?)?;
         pass.write_file_range(file, FileOffset::ZERO, data)?;
         Ok(file.id())
     })
@@ -122,10 +127,10 @@ fn create(fixture: &mut Fixture, name: &[u8], data: &[u8]) -> Result<FileNodeId>
 /// Removes one file in the running transaction.
 /// # Errors
 /// Returns acceptance failure.
-fn unlink(fixture: &mut Fixture, name: &[u8]) -> Result<()> {
+fn unlink(fixture: &mut Fixture, parent: DirectoryNodeId, name: &[u8]) -> Result<()> {
     fixture.edit(|pass| {
-        let root = pass.directory(DirectoryNodeId::ROOT)?;
-        pass.unlink_file(root, &Ext4Name::new(name)?)
+        let directory = pass.directory(parent)?;
+        pass.unlink_file(directory, &Ext4Name::new(name)?)
     })
 }
 
@@ -272,7 +277,7 @@ const fn slot_name(slot: u8) -> [u8; 5] {
 /// Mounts crashed media and reads every numbered file, each of which must be uniform.
 /// # Errors
 /// Returns mount or read failure.
-fn recovered(disk: Disk, origin: &Fixture) -> Result<Contents> {
+fn recovered(disk: Disk, origin: &Fixture, parent: DirectoryNodeId) -> Result<Contents> {
     let mut disk = disk;
     let (profile, epoch, coordinator, _mmp) = disk.mount(MountAccess::ReadWrite)?.into_parts();
     let mut fixture = Fixture {
@@ -288,8 +293,7 @@ fn recovered(disk: Disk, origin: &Fixture) -> Result<Contents> {
     let mut contents = Contents::default();
     for (slot, content) in (0..).zip(&mut contents) {
         let name = Ext4Name::new(&slot_name(slot))?;
-        let ChildLookup::Found(child) =
-            fixture.read(|pass| pass.lookup_child(DirectoryNodeId::ROOT, &name))?
+        let ChildLookup::Found(child) = fixture.read(|pass| pass.lookup_child(parent, &name))?
         else {
             continue;
         };
@@ -331,35 +335,49 @@ fn a_crash_recovers_whole_transactions_and_nothing_after_the_flushed_one() -> Re
             for &(slot, content) in edits {
                 match content {
                     Some(value) => {
-                        create(&mut fixture, &slot_name(slot), &[value; BLOCK])?;
+                        create(
+                            &mut fixture,
+                            DirectoryNodeId::ROOT,
+                            &slot_name(slot),
+                            &[value; BLOCK],
+                        )?;
                     }
-                    None => unlink(&mut fixture, &slot_name(slot))?,
+                    None => unlink(&mut fixture, DirectoryNodeId::ROOT, &slot_name(slot))?,
                 }
                 *next
                     .get_mut(usize::from(slot))
                     .ok_or(Error::ArithmeticOverflow)? = content;
                 // Acceptance alone reaches no journal block.
-                assert_eq!(recovered(copy_media(&fixture.disk), &reader)?, durable);
+                assert_eq!(
+                    recovered(copy_media(&fixture.disk), &reader, DirectoryNodeId::ROOT)?,
+                    durable
+                );
             }
             let mut crashes = 0_usize;
             let goal = JournalGoal::Committed(fixture.epoch.sequence());
             stable = reach_observing(&mut fixture, goal, stable, &mut |disk| {
-                let found = recovered(disk, &reader)?;
+                let found = recovered(disk, &reader, DirectoryNodeId::ROOT)?;
                 assert!(found == durable || found == next, "{found:?}");
                 crashes = crashes.saturating_add(1);
                 Ok(())
             })?;
             assert!(crashes > 4);
             durable = next;
-            assert_eq!(recovered(copy_media(&stable), &reader)?, durable);
+            assert_eq!(
+                recovered(copy_media(&stable), &reader, DirectoryNodeId::ROOT)?,
+                durable
+            );
             if checkpoint {
                 let goal = JournalGoal::Checkpointed(fixture.epoch.sequence());
                 stable = reach_observing(&mut fixture, goal, stable, &mut |disk| {
-                    assert_eq!(recovered(disk, &reader)?, durable);
+                    assert_eq!(recovered(disk, &reader, DirectoryNodeId::ROOT)?, durable);
                     Ok(())
                 })?;
                 assert!(fixture.coordinator.publication_is_idle());
-                assert_eq!(recovered(copy_media(&stable), &reader)?, durable);
+                assert_eq!(
+                    recovered(copy_media(&stable), &reader, DirectoryNodeId::ROOT)?,
+                    durable
+                );
             }
         }
     }
@@ -370,7 +388,12 @@ fn a_crash_recovers_whole_transactions_and_nothing_after_the_flushed_one() -> Re
 #[test]
 fn a_commit_makes_an_overwrite_without_metadata_durable() -> Result<()> {
     for mut fixture in [Fixture::new()?, internal_journal()?] {
-        let file = create(&mut fixture, b"in-place", &[0x11; BLOCK])?;
+        let file = create(
+            &mut fixture,
+            DirectoryNodeId::ROOT,
+            b"in-place",
+            &[0x11; BLOCK],
+        )?;
         fixture.checkpoint()?;
         let mut stable = copy_media(&fixture.disk);
         fixture.edit(|pass| {
@@ -450,7 +473,12 @@ fn freed_space_is_reused_only_after_replay_can_no_longer_restore_its_old_image()
             let mut blocks = free;
             while blocks != 0 {
                 let data = vec![0x11; blocks.checked_mul(BLOCK).ok_or(Error::DeviceRange)?];
-                match create(&mut fixture, &[b'f', index | 0x80], &data) {
+                match create(
+                    &mut fixture,
+                    DirectoryNodeId::ROOT,
+                    &[b'f', index | 0x80],
+                    &data,
+                ) {
                     Err(Error::NoSpace) => blocks /= 2,
                     result => {
                         result?;
@@ -467,7 +495,7 @@ fn freed_space_is_reused_only_after_replay_can_no_longer_restore_its_old_image()
             pass.write_file_range(file, FileOffset::ZERO, &[0x22; BLOCK])
         })?;
         fixture.commit()?;
-        unlink(&mut fixture, b"concurrent-a")?;
+        unlink(&mut fixture, DirectoryNodeId::ROOT, b"concurrent-a")?;
         assert_eq!(fixture.epoch.geometry().free_cluster_count().as_u64(), 1);
         for committed in [false, true] {
             if committed {
@@ -475,13 +503,23 @@ fn freed_space_is_reused_only_after_replay_can_no_longer_restore_its_old_image()
             }
             assert!(fixture.epoch.has_pending_releases());
             assert_eq!(
-                create(&mut fixture, b"successor", &[0x33; BLOCK]),
+                create(
+                    &mut fixture,
+                    DirectoryNodeId::ROOT,
+                    b"successor",
+                    &[0x33; BLOCK]
+                ),
                 Err(Error::NoSpace)
             );
         }
         fixture.checkpoint()?;
         assert!(!fixture.epoch.has_pending_releases());
-        let successor = create(&mut fixture, b"successor", &[0x33; BLOCK])?;
+        let successor = create(
+            &mut fixture,
+            DirectoryNodeId::ROOT,
+            b"successor",
+            &[0x33; BLOCK],
+        )?;
         fixture.commit()?;
         fixture.remount()?;
         let mut data = vec![0; BLOCK];
@@ -497,7 +535,13 @@ fn journal_goals_finish_while_changes_keep_arriving() -> Result<()> {
         let mut next = 0_u8;
         let mut arrive = |fixture: &mut Fixture| {
             next = next.wrapping_add(1);
-            create(fixture, &[b'n', next | 0x80], &[next; BLOCK]).map(drop)
+            create(
+                fixture,
+                DirectoryNodeId::ROOT,
+                &[b'n', next | 0x80],
+                &[next; BLOCK],
+            )
+            .map(drop)
         };
         arrive(&mut fixture)?;
         for checkpoint in [false, true, true] {
@@ -700,11 +744,28 @@ fn enable_fast_commits(
     Ok((fixture, offset, first))
 }
 
+/// Stage a non-reserved parent in the base transaction so later name changes
+/// can carry the directory's own inode record.
+/// # Errors
+/// Returns creation or allocation failure.
+fn stage_parent(fixture: &mut Fixture) -> Result<DirectoryNodeId> {
+    fixture.edit(|pass| {
+        let root = pass.directory(DirectoryNodeId::ROOT)?;
+        let directory = pass.create_directory(
+            root,
+            &Ext4Name::new(b"files")?,
+            NewDirectoryMetadata::new(namespace_owner(), Ext4Permissions::new(0o755)?),
+        )?;
+        Ok(directory.id())
+    })
+}
+
 /// A same-directory rename can reuse the source slot on a completely packed
 /// leaf. Recovery must not transiently need room for both names.
 #[test]
 fn fast_commit_rename_preserves_a_packed_directory_allocation() -> Result<()> {
     let (mut fixture, _, _) = fast_volume(false, 8)?;
+    let other = stage_parent(&mut fixture)?;
     let source = Ext4Name::new(&[b'a'; 255])?;
     let target = Ext4Name::new(&[b'z'; 255])?;
     let (parent, child) = fixture.edit(|pass| {
@@ -731,8 +792,8 @@ fn fast_commit_rename_preserves_a_packed_directory_allocation() -> Result<()> {
             NamespaceDestination::Vacant,
         )?;
         // A later eligible edit must not restart logging midway through the mutation.
-        let root = pass.directory(DirectoryNodeId::ROOT)?;
-        pass.create_file(root, &Ext4Name::new(b"other")?, file_metadata()?)?;
+        let second = pass.directory(other)?;
+        pass.create_file(second, &Ext4Name::new(b"other")?, file_metadata()?)?;
         Ok(())
     })?;
     fixture.commit()?;
@@ -740,7 +801,7 @@ fn fast_commit_rename_preserves_a_packed_directory_allocation() -> Result<()> {
     assert_eq!(before.bytes(), 4096);
     fixture.remount()?;
     assert!(matches!(
-        fixture.read(|pass| pass.lookup_child(DirectoryNodeId::ROOT, &Ext4Name::new(b"other")?))?,
+        fixture.read(|pass| pass.lookup_child(other, &Ext4Name::new(b"other")?))?,
         ChildLookup::Found(_)
     ));
     assert!(
@@ -761,7 +822,7 @@ fn fast_commit_rename_preserves_a_packed_directory_allocation() -> Result<()> {
 /// A parent with an older on-disk timestamp must reflect the durable creation.
 #[test]
 fn fast_commit_preserves_parent_times_after_creation() -> Result<()> {
-    let (mut fixture, _, _) = fast_volume(false, 8)?;
+    let (mut fixture, sb, _) = fast_volume(false, 8)?;
     let root = DirectoryNodeId::ROOT;
     fixture.edit(|pass| {
         let node = pass.node(NodeId::Directory(root))?;
@@ -769,8 +830,14 @@ fn fast_commit_preserves_parent_times_after_creation() -> Result<()> {
         pass.set_times(node, Ext4Times::new(earlier, earlier, earlier, None))
     })?;
     fixture.commit()?;
-    create(&mut fixture, b"fresh", b"data")?;
-    fixture.commit()?;
+    for name in [b"fresh", b"again"] {
+        create(&mut fixture, root, name, b"data")?;
+        fixture.commit()?;
+        // A second name in the same clock tick still needs a replayable
+        // root timestamp. The reserved inode cannot appear in a delta.
+        let header = fixture.disk.journal.get(sb..).ok_or(Error::DeviceRange)?;
+        assert_eq!(be32(header, 0x28)? & 0x20, 0);
+    }
     let times = fixture.read(|pass| Ok(pass.load_directory(root)?.times()))?;
     assert_eq!(times.modified(), Ext4Timestamp::from_seconds(2));
     fixture.remount()?;
@@ -848,25 +915,26 @@ fn committed_tags(block: &[u8], tid: u32) -> Result<Vec<u16>> {
 fn fast_commit_tails_survive_repeated_sync_and_full_replacement() -> Result<()> {
     for internal in [false, true] {
         let (mut fixture, sb, first) = fast_volume(internal, 3)?;
-        create(&mut fixture, b"anchor", b"full")?;
+        let parent = stage_parent(&mut fixture)?;
+        create(&mut fixture, parent, b"anchor", b"full")?;
         fixture.commit()?;
         let reader = Fixture::new()?;
         let mut stable = copy_media(&fixture.disk);
         let mut expected = Contents::default();
         for slot in 0..3_u8 {
             let value = slot.wrapping_add(5);
-            create(&mut fixture, &slot_name(slot), &[value; BLOCK])?;
+            create(&mut fixture, parent, &slot_name(slot), &[value; BLOCK])?;
             let prior = expected;
             *expected
                 .get_mut(usize::from(slot))
                 .ok_or(Error::DeviceRange)? = Some(value);
             let goal = JournalGoal::Committed(fixture.epoch.sequence());
             stable = reach_observing(&mut fixture, goal, stable, &mut |disk| {
-                let observed = recovered(disk, &reader)?;
+                let observed = recovered(disk, &reader, parent)?;
                 assert!(observed == prior || observed == expected);
                 Ok(())
             })?;
-            assert_eq!(recovered(copy_media(&stable), &reader)?, expected);
+            assert_eq!(recovered(copy_media(&stable), &reader, parent)?, expected);
             if slot < 2 {
                 let media = if internal {
                     &stable.filesystem
@@ -898,10 +966,10 @@ fn fast_commit_tails_survive_repeated_sync_and_full_replacement() -> Result<()> 
         }
         let goal = JournalGoal::Checkpointed(fixture.epoch.sequence());
         stable = reach_observing(&mut fixture, goal, stable, &mut |disk| {
-            assert_eq!(recovered(disk, &reader)?, expected);
+            assert_eq!(recovered(disk, &reader, parent)?, expected);
             Ok(())
         })?;
-        assert_eq!(recovered(stable, &reader)?, expected);
+        assert_eq!(recovered(stable, &reader, parent)?, expected);
     }
     Ok(())
 }
@@ -911,7 +979,8 @@ fn fast_commit_tails_survive_repeated_sync_and_full_replacement() -> Result<()> 
 #[test]
 fn synchronous_range_updates_and_truncation_survive_a_checkpoint_cut() -> Result<()> {
     let (mut fixture, sb, first) = fast_volume(true, 8)?;
-    let file = create(&mut fixture, &slot_name(0), &[0x71; BLOCK])?;
+    let parent = DirectoryNodeId::ROOT;
+    let file = create(&mut fixture, parent, &slot_name(0), &[0x71; BLOCK])?;
     fixture.commit()?;
     let ticket = fixture.coordinator.admit_mutation()?;
     let (resolved, ()) = fixture.disk.resolve_change(
@@ -974,10 +1043,10 @@ fn synchronous_range_updates_and_truncation_survive_a_checkpoint_cut() -> Result
     let reader = Fixture::new()?;
     let goal = JournalGoal::Checkpointed(fixture.epoch.sequence());
     let stable = reach_observing(&mut fixture, goal, stable, &mut |disk| {
-        assert_eq!(recovered(disk, &reader)?, expected);
+        assert_eq!(recovered(disk, &reader, parent)?, expected);
         Ok(())
     })?;
-    assert_eq!(recovered(stable, &reader)?, expected);
+    assert_eq!(recovered(stable, &reader, parent)?, expected);
     Ok(())
 }
 
@@ -986,26 +1055,27 @@ fn synchronous_range_updates_and_truncation_survive_a_checkpoint_cut() -> Result
 #[test]
 fn a_mixed_batch_replaces_all_fast_commits_before_retiring_a_name() -> Result<()> {
     let (mut fixture, _, first) = fast_volume(false, 8)?;
-    create(&mut fixture, b"anchor", b"base")?;
+    let parent = stage_parent(&mut fixture)?;
+    create(&mut fixture, parent, b"anchor", b"base")?;
     fixture.commit()?;
-    create(&mut fixture, &slot_name(0), &[1; BLOCK])?;
+    create(&mut fixture, parent, &slot_name(0), &[1; BLOCK])?;
     fixture.commit()?;
     let stable = copy_media(&fixture.disk);
-    unlink(&mut fixture, &slot_name(0))?;
-    create(&mut fixture, &slot_name(1), &[2; BLOCK])?;
+    unlink(&mut fixture, parent, &slot_name(0))?;
+    create(&mut fixture, parent, &slot_name(1), &[2; BLOCK])?;
     fixture.edit(|pass| pass.set_volume_label(Ext4VolumeLabel::new(b"label")?))?;
     let old = [Some(1), None, None, None, None];
     let next = [None, Some(2), None, None, None];
     let reader = Fixture::new()?;
     let goal = JournalGoal::Committed(fixture.epoch.sequence());
     let durable = reach_observing(&mut fixture, goal, stable, &mut |disk| {
-        let seen = recovered(disk, &reader)?;
+        let seen = recovered(disk, &reader, parent)?;
         assert!(seen == old || seen == next);
         Ok(())
     })?;
     let second = first.checked_add(BLOCK).ok_or(Error::DeviceRange)?;
     assert_eq!(fixture_u32(&durable.journal, second)?, 0);
-    assert_eq!(recovered(durable, &reader)?, next);
+    assert_eq!(recovered(durable, &reader, parent)?, next);
     Ok(())
 }
 
@@ -1032,9 +1102,10 @@ fn full_transactions_near_the_fast_commit_boundary_survive_reactivation() -> Res
         fixture.remount()?;
 
         let mut expected = Contents::default();
+        let parent = stage_parent(&mut fixture)?;
         for slot in 0..4_u8 {
             let value = slot.wrapping_add(1);
-            create(&mut fixture, &slot_name(slot), &[value; BLOCK])?;
+            create(&mut fixture, parent, &slot_name(slot), &[value; BLOCK])?;
             if slot == 2 {
                 fixture.edit(|pass| pass.set_volume_label(Ext4VolumeLabel::new(b"wrapped")?))?;
             }
@@ -1044,7 +1115,10 @@ fn full_transactions_near_the_fast_commit_boundary_survive_reactivation() -> Res
             *expected
                 .get_mut(usize::from(slot))
                 .ok_or(Error::DeviceRange)? = Some(value);
-            assert_eq!(recovered(copy_media(&fixture.disk), &fixture)?, expected);
+            assert_eq!(
+                recovered(copy_media(&fixture.disk), &fixture, parent)?,
+                expected
+            );
         }
     }
     Ok(())
@@ -1055,9 +1129,10 @@ fn full_transactions_near_the_fast_commit_boundary_survive_reactivation() -> Res
 fn a_second_crash_preserves_the_entire_fast_commit_during_conversion() -> Result<()> {
     for internal in [false, true] {
         let (mut fixture, sb, _) = fast_volume(internal, 8)?;
-        create(&mut fixture, &slot_name(0), &[1; BLOCK])?;
+        let parent = stage_parent(&mut fixture)?;
+        create(&mut fixture, parent, &slot_name(0), &[1; BLOCK])?;
         fixture.commit()?;
-        create(&mut fixture, &slot_name(1), &[2; BLOCK])?;
+        create(&mut fixture, parent, &slot_name(1), &[2; BLOCK])?;
         fixture.commit()?;
         let mut disk = copy_media(&fixture.disk);
         let expected = [Some(1), Some(2), None, None, None];
@@ -1095,14 +1170,14 @@ fn a_second_crash_preserves_the_entire_fast_commit_during_conversion() -> Result
                         switched = true;
                     }
                     put(bytes, start, buffer.get(..512).ok_or(Error::DeviceRange)?)?;
-                    assert_eq!(recovered(cut, &fixture)?, expected);
+                    assert_eq!(recovered(cut, &fixture, parent)?, expected);
                 }
             }
-            assert_eq!(recovered(copy_media(media), &fixture)?, expected);
+            assert_eq!(recovered(copy_media(media), &fixture, parent)?, expected);
             Ok(())
         })?;
         assert!(switched);
-        assert_eq!(recovered(disk, &fixture)?, expected);
+        assert_eq!(recovered(disk, &fixture, parent)?, expected);
     }
     Ok(())
 }
@@ -1120,17 +1195,18 @@ fn a_multiblock_fast_commit_cannot_splice_an_old_tail() -> Result<()> {
 /// The first frame and an append have different publication sectors.
 fn check_multiblock_activation(append: bool) -> Result<()> {
     let (mut fixture, _, first) = fast_volume(false, 8)?;
-    create(&mut fixture, b"initial", b"base")?;
+    let parent = stage_parent(&mut fixture)?;
+    create(&mut fixture, parent, b"initial", b"base")?;
     fixture.commit()?;
     for name in [b"previous", b"obsolete", b"outdated"] {
-        create(&mut fixture, name, b"old")?;
+        create(&mut fixture, parent, name, b"old")?;
         fixture.commit()?;
     }
     fixture.checkpoint()?;
-    create(&mut fixture, b"anchor", b"base")?;
+    create(&mut fixture, parent, b"anchor", b"base")?;
     fixture.commit()?;
     let frame = if append {
-        create(&mut fixture, b"prefix", b"new")?;
+        create(&mut fixture, parent, b"prefix", b"new")?;
         fixture.commit()?;
         first.checked_add(BLOCK).ok_or(Error::DeviceRange)?
     } else {
@@ -1139,7 +1215,7 @@ fn check_multiblock_activation(append: bool) -> Result<()> {
     let second = frame.checked_add(BLOCK).ok_or(Error::DeviceRange)?;
     let prior = copy_media(&fixture.disk);
     assert_ne!(fixture_u32(&prior.journal, second)?, 0);
-    let file = create(&mut fixture, &slot_name(0), &[0x35; BLOCK])?;
+    let file = create(&mut fixture, parent, &slot_name(0), &[0x35; BLOCK])?;
     for _ in 0..26 {
         fixture.edit(|pass| {
             let file = pass.file(file)?;
@@ -1154,7 +1230,7 @@ fn check_multiblock_activation(append: bool) -> Result<()> {
         stable: copy_media(&prior),
     };
     let mut before = |disk| {
-        assert_eq!(recovered(disk, &reader)?, Contents::default());
+        assert_eq!(recovered(disk, &reader, parent)?, Contents::default());
         Ok(())
     };
     let payload = observer.sequence(transaction, &mut before)?;
@@ -1181,7 +1257,7 @@ fn check_multiblock_activation(append: bool) -> Result<()> {
             start,
             buffer.get(..length).ok_or(Error::DeviceRange)?,
         )?;
-        assert_eq!(recovered(cut, &reader)?, expected);
+        assert_eq!(recovered(cut, &reader, parent)?, expected);
     }
     Ok(())
 }

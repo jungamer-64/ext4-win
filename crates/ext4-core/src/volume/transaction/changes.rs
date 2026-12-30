@@ -27,7 +27,11 @@ impl MetadataMutation<'_, '_> {
         child: InodeId,
         name: &Ext4Name,
     ) -> Result<()> {
-        if let Some(bindings) = &mut self.bindings {
+        // Replay changes parent timestamps, but the reserved root cannot
+        // be the subject of an INODE record in a Linux fast commit.
+        if parent == InodeId::ROOT {
+            self.bindings = None;
+        } else if let Some(bindings) = &mut self.bindings {
             bindings.try_push(Binding {
                 change,
                 parent,
@@ -89,37 +93,6 @@ impl MetadataMutation<'_, '_> {
             return Ok(DeltaBatch::Full);
         }
         let mut batch = DeltaBatch::empty();
-        // A parent image must precede its name changes. Only the timestamps
-        // may differ, so the image cannot undo a replayed layout change.
-        for record in self.inode_updates.records() {
-            let id = record.id();
-            if !bindings.iter().any(|entry| entry.parent == id) {
-                continue;
-            }
-            if bindings
-                .iter()
-                .any(|entry| entry.child == id && entry.change == NamespaceChange::Create)
-            {
-                return Ok(DeltaBatch::Full);
-            }
-            let StagedInodeRecord::Live(live) = record else {
-                return Ok(DeltaBatch::Full);
-            };
-            let mut prior = self.volume.read_live_inode_record(id)?;
-            if prior.raw().bytes() == live.raw().bytes() {
-                continue;
-            }
-            // The root is a reserved inode. A Linux replay rejects an INODE
-            // operand for it, even though a binding can name it as parent.
-            if id == InodeId::ROOT {
-                return Ok(DeltaBatch::Full);
-            }
-            prior.touch_contents(now)?;
-            if prior.raw().bytes() != live.raw().bytes() {
-                return Ok(DeltaBatch::Full);
-            }
-            batch.inode(id, prefix(live)?)?;
-        }
         for binding in bindings {
             if binding.change == NamespaceChange::Create {
                 let Some(StagedInodeRecord::Live(inode)) = self.inode_updates.find(binding.child)
@@ -172,6 +145,10 @@ impl MetadataMutation<'_, '_> {
             {
                 return Ok(DeltaBatch::Full);
             }
+            let parent = bindings.iter().any(|entry| entry.parent == id);
+            if parent && created {
+                return Ok(DeltaBatch::Full);
+            }
             let base = if created {
                 if live.xattr_block()?.is_some()
                     || live.inline_xattr_region()?.iter().any(|byte| *byte != 0)
@@ -180,15 +157,21 @@ impl MetadataMutation<'_, '_> {
                 }
                 None
             } else {
+                let mut prior = self.volume.read_live_inode_record(id)?;
                 if inode.kind() == InodeKind::Directory {
-                    if bindings.iter().any(|entry| entry.parent == id)
-                        && !self.aliases_unlink(&inode, bindings)?
-                    {
-                        continue;
+                    // A Linux replay updates the parent on each name change.
+                    // Restore its timestamps after the last binding, even for
+                    // repeated edits within one clock tick.
+                    if !parent || self.aliases_unlink(&inode, bindings)? {
+                        return Ok(DeltaBatch::Full);
                     }
-                    return Ok(DeltaBatch::Full);
+                    prior.touch_contents(now)?;
+                    if prior.raw().bytes() != live.raw().bytes() {
+                        return Ok(DeltaBatch::Full);
+                    }
+                    batch.inode(id, prefix(live)?)?;
+                    continue;
                 }
-                let prior = self.volume.read_live_inode_record(id)?;
                 let before = prior.parse()?;
                 if before.flags() != inode.flags()
                     || before.kind() != inode.kind()

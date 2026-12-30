@@ -184,6 +184,24 @@ pub(super) fn verify_recovery(linux: LinuxEnvironment, root: &Path) -> TaskResul
     verify_snapshot(linux, root, &retired, Anchor::Retired)
 }
 
+/// The rename and data write share one mutation timestamp. Compare all
+/// encoded time bits to distinguish that clock from the replay clock.
+/// # Errors
+/// Rejects missing observations and parent timestamps changed during recovery.
+fn verify_rename_times(linux: LinuxEnvironment, image: &Path, engine: &str) -> TaskResult<()> {
+    let parent = debugfs_request_output(linux, image, "stat /dir")?;
+    let payload = debugfs_request_output(linux, image, "stat /dir/payload")?;
+    for field in ["mtime:", "ctime:"] {
+        if timestamp(&parent, field)? != timestamp(&payload, field)? {
+            return Err(io::Error::other(format!(
+                "{engine} replay changed parent {field} {parent} {payload}"
+            ))
+            .into());
+        }
+    }
+    Ok(())
+}
+
 /// The last-link removal must also release the inode's storage during recovery.
 #[derive(Clone, Copy, Debug)]
 enum Anchor {
@@ -223,6 +241,7 @@ fn verify_snapshot(
         if matches!(state, Anchor::Retired) {
             super::debugfs::debugfs_require_absent(linux, path, "/dir/anchor")?;
         } else {
+            verify_rename_times(linux, path, &label)?;
             debugfs_require_file(
                 linux,
                 root,
@@ -262,6 +281,7 @@ pub(super) fn verify_kernel(linux: LinuxEnvironment, root: &Path) -> TaskResult<
     if recovered.as_deref() != Some(PAYLOAD) {
         return Err(io::Error::other("kernel failed to recover the committed file").into());
     }
+    verify_rename_times(linux, &image, "kernel")?;
     verify_internal_e2fsck_clean(linux, &image, "kernel recovery of fast commit")?;
 
     format_image(linux, &image)?;
