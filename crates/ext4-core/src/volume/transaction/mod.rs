@@ -443,8 +443,9 @@ struct MetadataMutation<'storage, 'epoch> {
     unchanged_block_dependencies: Vec<BlockAddress>,
     /// Inode bitmap images staged for allocation changes.
     inode_bitmap_updates: Vec<BlockImage>,
-    /// Names before directory packing loses the individual edits and their order.
-    bindings: Vec<changes::Binding>,
+    /// Ordered names while every edit is representable. Discarding the log
+    /// requires complete block images for the rest of this resolution pass.
+    bindings: Option<Vec<changes::Binding>>,
     /// Directory block images staged after dirent mutation.
     directory_updates: StagedBlocks,
     /// External extent tree blocks staged after extent mutation.
@@ -1143,6 +1144,11 @@ impl<'storage, 'epoch> MetadataMutation<'storage, 'epoch> {
         volume: EpochReadView<'storage, 'epoch>,
         allocation: AllocationExclusionSource,
     ) -> Self {
+        let bindings = volume
+            .superblock
+            .features()
+            .contains(crate::FilesystemFeature::FastCommit)
+            .then(Vec::new);
         Self {
             allocation,
             volume,
@@ -1153,7 +1159,7 @@ impl<'storage, 'epoch> MetadataMutation<'storage, 'epoch> {
             widest_placement: None,
             unchanged_block_dependencies: Vec::new(),
             inode_bitmap_updates: Vec::new(),
-            bindings: Vec::new(),
+            bindings,
             directory_updates: StagedBlocks::default(),
             extent_updates: StagedBlocks::default(),
             xattr_updates: StagedBlocks::default(),
