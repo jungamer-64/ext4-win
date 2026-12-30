@@ -1144,10 +1144,12 @@ impl<'storage, 'epoch> MetadataMutation<'storage, 'epoch> {
         volume: EpochReadView<'storage, 'epoch>,
         allocation: AllocationExclusionSource,
     ) -> Self {
-        let bindings = volume
-            .superblock
-            .features()
-            .contains(crate::FilesystemFeature::FastCommit)
+        // Range replay can count blocks instead of whole allocation clusters,
+        // even when rebuilding a directory's i_blocks after a name change.
+        // Keep the journal reservation but publish exact accounting in full images.
+        let sb = volume.superblock;
+        let bindings = (sb.features().contains(crate::FilesystemFeature::FastCommit)
+            && sb.blocks_per_cluster().as_u32() == 1)
             .then(Vec::new);
         Self {
             allocation,

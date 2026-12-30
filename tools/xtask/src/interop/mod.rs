@@ -1665,6 +1665,20 @@ fn checkpoint_core_epoch<S: HostStorage>(
     epoch: &ext4_core::CommittedEpoch,
 ) -> TaskResult<ext4_core::CommittedEpoch> {
     let goal = ext4_core::JournalGoal::Checkpointed(epoch.sequence());
+    reach_journal_goal(storage, coordinator, epoch, goal)?
+        .ok_or_else(|| io::Error::other("expected a pending checkpoint").into())
+}
+
+/// A full transaction can require checkpointing its predecessor before it can
+/// commit. Only a checkpoint replaces the caller's view of pending home blocks.
+/// # Errors
+/// Propagates preparation, I/O and publication failures or unexpected concurrent work.
+fn reach_journal_goal<S: HostStorage>(
+    storage: &mut S,
+    coordinator: &mut ext4_core::MutationCoordinatorState,
+    epoch: &ext4_core::CommittedEpoch,
+    goal: ext4_core::JournalGoal,
+) -> TaskResult<Option<ext4_core::CommittedEpoch>> {
     let mut published = None;
     loop {
         let current = published.as_ref().unwrap_or(epoch);
@@ -1677,12 +1691,9 @@ fn checkpoint_core_epoch<S: HostStorage>(
                 continue;
             }
             ext4_core::JournalWork::Checkpoint(sequence) => sequence,
-            ext4_core::JournalWork::Reached => {
-                return published
-                    .ok_or_else(|| io::Error::other("expected a pending checkpoint").into());
-            }
+            ext4_core::JournalWork::Reached => return Ok(published),
             ext4_core::JournalWork::Busy => {
-                return Err(io::Error::other("unexpected concurrent verifier checkpoint").into());
+                return Err(io::Error::other("unexpected concurrent journal work").into());
             }
         };
         let home = complete_storage_sequence(storage, sequence)?;

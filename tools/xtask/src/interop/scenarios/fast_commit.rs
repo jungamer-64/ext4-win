@@ -7,12 +7,22 @@ use super::mutation::mutation_file_metadata;
 use super::*;
 
 const PAYLOAD: &[u8] = b"ordered file data";
+const CLUSTER_BYTES: u32 = 16_384;
 
 /// # Errors
 /// Propagates creation and formatting failures for the internal journal image.
-fn format_image(linux: LinuxEnvironment, image: &Path) -> TaskResult<()> {
+fn format_image(
+    linux: LinuxEnvironment,
+    image: &Path,
+    cluster_bytes: Option<u32>,
+) -> TaskResult<()> {
     File::create(image)?.set_len(64 * 1024 * 1024)?;
     let mut command = linux.command("mke2fs");
+    let mut features = String::from("fast_commit,metadata_csum,64bit,^metadata_csum_seed");
+    if let Some(bytes) = cluster_bytes {
+        command.args(["-C", &bytes.to_string()]);
+        features.push_str(",bigalloc");
+    }
     command.args([
         "-q",
         "-F",
@@ -21,7 +31,7 @@ fn format_image(linux: LinuxEnvironment, image: &Path) -> TaskResult<()> {
         "-b",
         "4096",
         "-O",
-        "fast_commit,metadata_csum,64bit,^metadata_csum_seed",
+        &features,
         "-E",
         "lazy_itable_init=0,lazy_journal_init=0",
         "-J",
@@ -58,8 +68,9 @@ fn commit<R>(
         prepare_core_mutation(storage, profile, epoch, coordinator, ticket, edit)?;
     let prepared =
         prepared.ok_or_else(|| io::Error::other("missing fast commit fixture mutation"))?;
-    *epoch = accept_prepared_mutation(storage, coordinator, epoch, prepared)?.epoch;
-    commit_core_epoch(storage, coordinator, epoch)?;
+    let accepted = accept_prepared_mutation(storage, coordinator, epoch, prepared)?.epoch;
+    let goal = ext4_core::JournalGoal::Committed(accepted.sequence());
+    *epoch = reach_journal_goal(storage, coordinator, &accepted, goal)?.unwrap_or(accepted);
     Ok(output)
 }
 
@@ -168,9 +179,16 @@ fn stage_core_log(image: &Path, before_unlink: Option<&Path>) -> TaskResult<()> 
 /// Fails on missing tails, divergent file bytes or inconsistent allocation after replay.
 pub(super) fn verify_recovery(linux: LinuxEnvironment, root: &Path) -> TaskResult<()> {
     verify_reused_slot(linux, root)?;
+    let clustered = root.join("fast-commit-bigalloc");
+    fs::create_dir(&clustered)?;
+    let image = clustered.join("filesystem.img");
+    format_image(linux, &image, Some(CLUSTER_BYTES))?;
+    stage_core_log(&image, None)?;
+    verify_snapshot(linux, &clustered, &image, Anchor::Linked)?;
+
     let image = root.join("fast-commit.img");
     let retired = root.join("fast-commit-unlink.img");
-    format_image(linux, &retired)?;
+    format_image(linux, &retired, None)?;
     stage_core_log(&retired, Some(&image))?;
     let dump = require_log(linux, &image)?;
     if dump.matches("tag TAIL,").count() != 2
@@ -193,7 +211,7 @@ pub(super) fn verify_recovery(linux: LinuxEnvironment, root: &Path) -> TaskResul
 /// Requires evidence of the old value, reuse of that slot and a clean recovered file.
 fn verify_reused_slot(linux: LinuxEnvironment, root: &Path) -> TaskResult<()> {
     let image = root.join("fast-commit-reuse.img");
-    format_image(linux, &image)?;
+    format_image(linux, &image, None)?;
     for name in ["one", "two"] {
         request(linux, &image, &format!("write /dev/null /{name}"))?;
     }
@@ -322,21 +340,25 @@ pub(super) fn verify_kernel(linux: LinuxEnvironment, root: &Path) -> TaskResult<
     let directory = root.join("fast-mount");
     let payload = root.join("fast-data");
     fs::write(&payload, PAYLOAD)?;
-    format_image(linux, &image)?;
-    stage_core_log(&image, None)?;
-    require_log(linux, &image)?;
-    let recovered = with_loop_mount(linux, &image, &directory, Writable, "rw", |mount| {
-        let mut cat = linux.command("cat");
-        cat.arg(format!("{mount}/dir/payload"));
-        Ok(run_checked_output(cat, "kernel fast commit recovery")?.stdout)
-    })?;
-    if recovered.as_deref() != Some(PAYLOAD) {
-        return Err(io::Error::other("kernel failed to recover the committed file").into());
+    for cluster_bytes in [None, Some(CLUSTER_BYTES)] {
+        format_image(linux, &image, cluster_bytes)?;
+        stage_core_log(&image, None)?;
+        if cluster_bytes.is_none() {
+            require_log(linux, &image)?;
+        }
+        let recovered = with_loop_mount(linux, &image, &directory, Writable, "rw", |mount| {
+            let mut cat = linux.command("cat");
+            cat.arg(format!("{mount}/dir/payload"));
+            Ok(run_checked_output(cat, "kernel fast commit recovery")?.stdout)
+        })?;
+        if recovered.as_deref() != Some(PAYLOAD) {
+            return Err(io::Error::other("kernel failed to recover the committed file").into());
+        }
+        verify_rename_times(linux, &image, "kernel")?;
+        verify_internal_e2fsck_clean(linux, &image, "kernel recovery of fast commit")?;
     }
-    verify_rename_times(linux, &image, "kernel")?;
-    verify_internal_e2fsck_clean(linux, &image, "kernel recovery of fast commit")?;
 
-    format_image(linux, &image)?;
+    format_image(linux, &image, None)?;
     with_loop_mount(
         linux,
         &image,
