@@ -217,15 +217,15 @@ impl VolumeRuntime {
             return None;
         }
         let due = self.journal.poll(monotonic_millis())?;
-        let mut demand = JournalDemand::default();
-        for goal in waits.filter(|goal| !self.coordinator.has_reached(*goal)) {
-            demand.add(goal);
-        }
         let everything = self.checkpoint_everything();
         // Repeated synchronous writes must not indefinitely postpone the full
         // commit which retires a fast-commit suffix.
         if due && self.fast_commit_enabled() {
             return Some(everything);
+        }
+        let mut demand = JournalDemand::default();
+        for goal in waits.filter(|goal| !self.coordinator.has_reached(*goal)) {
+            demand.add(goal);
         }
         demand
             .goal()

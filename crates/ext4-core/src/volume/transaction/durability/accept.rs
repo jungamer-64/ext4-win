@@ -201,6 +201,13 @@ impl WrittenMutation {
         drop(resolved.cluster_deltas);
         let mut installed = Vec::new();
         let mut images = Vec::new();
+        let count = resolved.journal_blocks.len();
+        installed
+            .try_reserve_exact(count)
+            .map_err(|_| Error::OutOfMemory)?;
+        images
+            .try_reserve_exact(count)
+            .map_err(|_| Error::OutOfMemory)?;
         for block in resolved.journal_blocks {
             installed.try_push(block.block())?;
             images.try_push(PendingImage::seal(block, sequence)?)?;

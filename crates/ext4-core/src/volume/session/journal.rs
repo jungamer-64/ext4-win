@@ -175,6 +175,11 @@ impl JournalState {
     ) -> Result<Option<usize>> {
         let capacity = self.capacity()?;
         capacity.require_transaction(blocks.len())?;
+        // At a seal every pending image belongs to an older transaction. There
+        // is nothing in the running set to deduplicate against until the first join.
+        if self.running.images == 0 {
+            return Ok(Some(blocks.len()));
+        }
         let added = blocks
             .filter(|block| {
                 current
@@ -188,10 +193,7 @@ impl JournalState {
             .images
             .checked_add(added)
             .ok_or(Error::ArithmeticOverflow)?;
-        Ok(
-            (self.running.images == 0 || joined <= capacity.shared_transaction_images())
-                .then_some(joined),
-        )
+        Ok((joined <= capacity.shared_transaction_images()).then_some(joined))
     }
 
     /// Records the images of one accepted epoch.

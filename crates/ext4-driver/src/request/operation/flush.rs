@@ -189,28 +189,42 @@ impl FlushRequestOperation {
         scope: crate::state::VolumeFlushScope,
         access: &mut MountedVolumeAccess<'_>,
     ) -> OperationTransition {
-        if let crate::state::VolumeFlushScope::RawDevice(_) = scope {
-            let request = StorageRequest::Flush {
-                target: ext4_core::StorageTarget::Filesystem,
-            };
-            let expected = StorageRequestIdentity::from_request(&request);
-            self.state = FlushOperationState::InFlight {
-                owned,
-                expected,
-                scope,
-            };
-            return OperationTransition::SubmitLower {
-                devices: self.devices,
-                request,
-                suspended: self,
-            };
+        if matches!(scope, crate::state::VolumeFlushScope::Filesystem) {
+            if let Err(error) = access.authorize_durability() {
+                return Self::complete(owned, Err(error));
+            }
+            // Wait only for changes visible after cache writeback. A clean stream
+            // still owes the caller its physical filesystem flush.
+            let goal = JournalGoal::Committed(access.current_epoch_sequence());
+            if !access.has_reached(goal) {
+                self.state = FlushOperationState::Waiting { owned };
+                return OperationTransition::Wait {
+                    condition: WaitCondition::Barrier(Barrier::Journal(goal)),
+                    suspended: self,
+                };
+            }
         }
-        self.state = FlushOperationState::Waiting { owned };
-        OperationTransition::Wait {
-            // Later changes are not part of this flush, so they cannot postpone its end.
-            condition: WaitCondition::Barrier(Barrier::Journal(JournalGoal::Committed(
-                access.current_epoch_sequence(),
-            ))),
+        self.submit_physical_flush(owned, scope)
+    }
+
+    /// A raw target retains its own uncertainty reporting through lower completion.
+    fn submit_physical_flush(
+        mut self: Box<Self>,
+        owned: OwnedIrp,
+        scope: crate::state::VolumeFlushScope,
+    ) -> OperationTransition {
+        let request = StorageRequest::Flush {
+            target: ext4_core::StorageTarget::Filesystem,
+        };
+        let expected = StorageRequestIdentity::from_request(&request);
+        self.state = FlushOperationState::InFlight {
+            owned,
+            expected,
+            scope,
+        };
+        OperationTransition::SubmitLower {
+            devices: self.devices,
+            request,
             suspended: self,
         }
     }
@@ -276,20 +290,8 @@ impl MountedVolumeOperation for FlushRequestOperation {
                 ) {
                     return Self::complete(owned, Err(DriverError::InternalInvariantViolation));
                 }
-                let request = StorageRequest::Flush {
-                    target: ext4_core::StorageTarget::Filesystem,
-                };
-                let expected = StorageRequestIdentity::from_request(&request);
-                self.state = FlushOperationState::InFlight {
-                    owned,
-                    expected,
-                    scope: crate::state::VolumeFlushScope::Filesystem,
-                };
-                return OperationTransition::SubmitLower {
-                    devices: self.devices,
-                    request,
-                    suspended: self,
-                };
+                return self
+                    .submit_physical_flush(owned, crate::state::VolumeFlushScope::Filesystem);
             }
             CompletionEvent::PassiveCompleted(completion) => {
                 let state = core::mem::replace(&mut self.state, FlushOperationState::Terminal);
