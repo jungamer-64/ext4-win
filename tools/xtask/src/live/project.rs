@@ -324,19 +324,16 @@ pub(super) fn staging_directory(root: &Path, id: &SessionId) -> io::Result<PathB
         .join(format!("ext4win-build-{}", id.as_str())))
 }
 
-/// Recorded input files that every location receives.
-pub(super) enum Sources {
-    /// This repository at the revision of the signed driver.
-    Repository(SourceSnapshot),
-    /// Checkout of a pinned release.
-    Upstream {
-        /// Release recorded in the report.
-        upstream: Upstream,
-        /// Reusable files of that release.
-        checkout: PathBuf,
-        /// Digest of those files.
-        snapshot: SourceSnapshot,
-    },
+/// All locations build one fixed checkout independently of the measured driver.
+pub(super) struct Sources {
+    /// Workload revision shared by baseline and candidate measurements.
+    upstream: Upstream,
+    /// Session-independent, detached input directory.
+    checkout: PathBuf,
+    /// Verified tracked files to copy onto each filesystem.
+    snapshot: SourceSnapshot,
+    /// Separate digest of the driver under test.
+    driver: SourceSnapshot,
 }
 impl Sources {
     /// Prepares sources before the session acquires storage.

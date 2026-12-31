@@ -199,26 +199,6 @@ fn measure(
 ) -> TaskResult<Value> {
     let outputs = session.directory().join(HOST_OUTPUTS);
     fs::create_dir(&outputs)?;
-    let staged = match sources {
-        Sources::Repository(_) => root.to_owned(),
-        Sources::Upstream { .. } => {
-            let staging = staging_directory(root, session.id())?;
-            fs::create_dir(&staging)?;
-            let workspace = staging.join("src");
-            sources.stage(root, &workspace)?;
-            workspace
-        }
-    };
-    // Building the signed driver has already loaded this repository's toolchain.
-    let warm_up = matches!(sources, Sources::Upstream { .. });
-    prepare_tools(
-        &Tools::Windows,
-        project,
-        &staged,
-        &outputs.join("warm-up"),
-        warm_up,
-    )?;
-
     let verifier = VerifierPlan::Inactive;
     let artifact = activate_driver(root, session, verifier)?;
     let (volume, ext4win, images) = measure_ext4win(root, session, project, sources, &outputs)?;
