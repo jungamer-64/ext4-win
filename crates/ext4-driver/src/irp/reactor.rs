@@ -2107,7 +2107,7 @@ impl CompletionReactor {
 
     /// Rechecks every wait after a change that can satisfy it.
     fn grant_all_available_waits(&self) {
-        for index in self.with_scheduler(|scheduler| scheduler.active_indices()) {
+        for index in self.with_scheduler(|scheduler| scheduler.waiting_indices()) {
             self.grant_wait_if_ready(index);
         }
     }

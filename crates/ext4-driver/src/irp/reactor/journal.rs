@@ -38,7 +38,7 @@ impl CompletionReactor {
             self.with_mounted_access(|access| {
                 let current = access.current_epoch_sequence();
                 let waits = scheduler
-                    .active_indices()
+                    .waiting_indices()
                     .filter_map(|index| required_goal(scheduler.wait_condition(index)?, current));
                 access.next_journal_goal(waits, draining)
             })

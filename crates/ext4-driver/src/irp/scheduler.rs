@@ -575,11 +575,12 @@ impl Scheduler {
         let Some(slot) = self.slot_mut(identity) else {
             return false;
         };
-        if !matches!(slot.phase, Phase::Retry) {
+        if !matches!(slot.phase.get(), Phase::Retry) {
             return false;
         }
-        slot.phase = Phase::Actor;
-        true
+        self.slots
+            .transition(identity.index, Phase::Actor)
+            .is_some()
     }
 
     /// Consumes only a preflight device admission before the same captured request is classified.
@@ -587,7 +588,7 @@ impl Scheduler {
         let Some(slot) = self.slot_mut(identity) else {
             return false;
         };
-        if !matches!(slot.phase, Phase::Actor)
+        if !matches!(slot.phase.get(), Phase::Actor)
             || slot.admission != Some(Admission::Device)
             || slot.intent.is_some()
         {
@@ -615,7 +616,9 @@ impl Scheduler {
             })
             .fold(0_u64, |mask, (index, _)| mask | (1_u64 << index));
         let slot = self.slot_mut(identity)?;
-        if !matches!(slot.phase, Phase::Actor) || slot.intent.is_some() || slot.admission.is_some()
+        if !matches!(slot.phase.get(), Phase::Actor)
+            || slot.intent.is_some()
+            || slot.admission.is_some()
         {
             return None;
         }
@@ -631,10 +634,11 @@ impl Scheduler {
         } else {
             AdmissionStart::Admitted
         };
-        slot.phase = match start {
+        let phase = match start {
             AdmissionStart::Cancelled | AdmissionStart::Admitted => Phase::Ready,
             AdmissionStart::HandleTurn => Phase::HandleTurn,
         };
+        self.slots.transition(identity.index, phase)?;
         Some(start)
     }
 
@@ -643,11 +647,12 @@ impl Scheduler {
         let Some(slot) = self.slot_mut(identity) else {
             return false;
         };
-        if !matches!(slot.phase, Phase::Actor) || slot.intent.is_some() {
+        if !matches!(slot.phase.get(), Phase::Actor) || slot.intent.is_some() {
             return false;
         }
-        slot.phase = Phase::Retry;
-        true
+        self.slots
+            .transition(identity.index, Phase::Retry)
+            .is_some()
     }
 
     /// Moves one ready slot to the actor. Physical ownership and the journal cannot wait behind
@@ -665,14 +670,13 @@ impl Scheduler {
         let Some(slot) = self.slot_mut(identity) else {
             return false;
         };
-        if !matches!(slot.phase, Phase::Actor) {
+        if !matches!(slot.phase.get(), Phase::Actor) {
             return false;
         }
         if matches!(phase, Phase::Passive) {
             slot.intent = None;
         }
-        slot.phase = phase;
-        true
+        self.slots.transition(identity.index, phase).is_some()
     }
 
     /// Moves a phase selected by the shell into actor ownership.
@@ -694,11 +698,12 @@ impl Scheduler {
         let Some(slot) = self.slot_mut(identity) else {
             return false;
         };
-        if !expected(&slot.phase) {
+        if !expected(slot.phase.get()) {
             return false;
         }
-        slot.phase = Phase::Actor;
-        true
+        self.slots
+            .transition(identity.index, Phase::Actor)
+            .is_some()
     }
 
     /// Returns an FsRtl-owned slot to the actor after synchronous return or callback completion.
@@ -709,11 +714,12 @@ impl Scheduler {
         let Some(slot) = self.slot_mut(identity) else {
             return false;
         };
-        if !matches!(slot.phase, Phase::Oplock) {
+        if !matches!(slot.phase.get(), Phase::Oplock) {
             return false;
         }
-        slot.phase = Phase::Actor;
-        true
+        self.slots
+            .transition(identity.index, Phase::Actor)
+            .is_some()
     }
 
     /// Completes and vacates one actor-owned slot.
@@ -812,10 +818,13 @@ impl Scheduler {
             return CancelDisposition::Ignored;
         }
         slot.cancel_pending = true;
-        match slot.phase {
+        match slot.phase.get() {
             Phase::Ready | Phase::HandleTurn | Phase::Intent(_) | Phase::Waiting(_) => {
-                slot.phase = Phase::Ready;
-                CancelDisposition::ResumeOperation
+                if self.slots.transition(index, Phase::Ready).is_some() {
+                    CancelDisposition::ResumeOperation
+                } else {
+                    CancelDisposition::Ignored
+                }
             }
             Phase::Lower => CancelDisposition::CancelLower,
             Phase::Oplock => CancelDisposition::CancelOplock,
@@ -834,7 +843,7 @@ impl Scheduler {
         request: IntentRequest,
     ) -> Option<IntentDisposition> {
         let slot = self.slot_mut(identity)?;
-        if !matches!(slot.phase, Phase::Actor) {
+        if !matches!(slot.phase.get(), Phase::Actor) {
             return None;
         }
         if slot
@@ -842,11 +851,12 @@ impl Scheduler {
             .as_ref()
             .is_some_and(|held| held_intent_matches_request(held, &request))
         {
-            slot.phase = Phase::Ready;
+            self.slots.transition(identity.index, Phase::Ready)?;
             return Some(IntentDisposition::Retained);
         }
         slot.intent = None;
-        slot.phase = Phase::Intent(request);
+        self.slots
+            .transition(identity.index, Phase::Intent(request))?;
         Some(IntentDisposition::Queued)
     }
 
@@ -854,24 +864,20 @@ impl Scheduler {
     pub(crate) fn grant_next_intent(&mut self) -> Option<(SlotId, u64)> {
         // The oldest request has no FIFO predecessors. Only a held conflict requires
         // probing younger requests, including their overlap with blocked predecessors.
-        let mut oldest = None;
-        let mut held = false;
-        for (index, slot) in self.slots.iter() {
-            held |= slot.intent.is_some();
-            if let Phase::Intent(request) = &slot.phase
-                && oldest.is_none_or(|(ticket, _)| request.ticket() < ticket)
-            {
-                oldest = Some((request.ticket(), index));
-            }
-        }
-        let (ticket, index) = oldest?;
-        let (ticket, index) = if held
-            && let Phase::Intent(request) = &self.slots.get(index)?.phase
-            && intent_conflicts_with_held(&self.slots, request)
-        {
+        let (ticket, index, request) = self
+            .slots
+            .queued()
+            .filter_map(|(index, slot)| {
+                let Phase::Intent(request) = slot.phase.get() else {
+                    return None;
+                };
+                Some((request.ticket(), index, request))
+            })
+            .min_by_key(|(ticket, _, _)| *ticket)?;
+        let (ticket, index) = if intent_conflicts_with_held(&self.slots, request) {
             let mut eligible = None;
-            for (other, slot) in self.slots.iter() {
-                let Phase::Intent(queued) = &slot.phase else {
+            for (other, slot) in self.slots.queued() {
+                let Phase::Intent(queued) = slot.phase.get() else {
                     continue;
                 };
                 if other == index || eligible.is_some_and(|(best, _)| best <= queued.ticket()) {
@@ -887,11 +893,11 @@ impl Scheduler {
         } else {
             (ticket, index)
         };
-        let slot = self.slots.get_mut(index)?;
-        let phase = core::mem::replace(&mut slot.phase, Phase::Actor);
+        let phase = self.slots.transition(index, Phase::Actor)?;
         let Phase::Intent(request) = phase else {
             return None;
         };
+        let slot = self.slots.get_mut(index)?;
         slot.intent = Some(HeldIntent {
             ticket,
             resources: request.resources,
@@ -930,14 +936,14 @@ impl Scheduler {
     pub(super) fn has_oplock_wait(&self) -> bool {
         self.slots
             .iter()
-            .any(|(_, slot)| matches!(slot.phase, Phase::Oplock))
+            .any(|(_, slot)| matches!(slot.phase.get(), Phase::Oplock))
     }
 
     /// At most the unique snapshot lease holder can be draining the journal.
     pub(super) fn snapshot_waiter(&self) -> Option<usize> {
         self.slots.iter().find_map(|(index, slot)| {
             matches!(
-                slot.phase,
+                slot.phase.get(),
                 Phase::Waiting(WaitCondition::Barrier(Barrier::SnapshotDrain))
             )
             .then_some(index)
@@ -980,18 +986,19 @@ impl Scheduler {
         let Some(slot) = self.slot_mut(identity) else {
             return false;
         };
-        if !matches!(slot.phase, Phase::Actor) {
+        if !matches!(slot.phase.get(), Phase::Actor) {
             return false;
         }
         slot.cancel_pending = false;
         slot.cancel_enabled = false;
-        slot.phase = Phase::Waiting(condition);
-        true
+        self.slots
+            .transition(identity.index, Phase::Waiting(condition))
+            .is_some()
     }
 
     /// Returns one fixed slot's current wait condition.
     pub(crate) fn wait_condition(&self, index: usize) -> Option<WaitCondition> {
-        let Phase::Waiting(condition) = self.slots.get(index)?.phase else {
+        let Phase::Waiting(condition) = *self.slots.get(index)?.phase.get() else {
             return None;
         };
         Some(condition)
@@ -1004,12 +1011,7 @@ impl Scheduler {
 
     /// Returns handle-turn slots whose required earlier operations relinquished their lanes.
     pub(crate) fn ready_handle_turns(&self) -> u64 {
-        self.slots
-            .iter()
-            .filter(|(_, slot)| {
-                matches!(slot.phase, Phase::HandleTurn) && slot.handle_dependencies == 0
-            })
-            .fold(0_u64, |mask, (index, _)| mask | (1_u64 << index))
+        self.slots.ready_handle_turns()
     }
 
     /// Grants one handle turn and enters actor ownership.
@@ -1060,8 +1062,8 @@ fn held_intent_matches_request(held: &HeldIntent, request: &IntentRequest) -> bo
 
 /// Prevents a later ticket from bypassing an earlier overlapping request.
 fn earlier_queued_intent_conflicts(slots: &SlotTable, request: &IntentRequest) -> bool {
-    slots.iter().any(|(_, slot)| {
-        let Phase::Intent(earlier) = &slot.phase else {
+    slots.queued().any(|(_, slot)| {
+        let Phase::Intent(earlier) = slot.phase.get() else {
             return false;
         };
         earlier.ticket() < request.ticket() && earlier.resources.conflicts_with(&request.resources)

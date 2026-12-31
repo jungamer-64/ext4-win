@@ -6,12 +6,61 @@ use core::ops::Range;
 
 const _: () = assert!(MAX_OPERATIONS == 64);
 
+/// The table alone can change a phase and its scheduling index together.
+#[derive(Debug)]
+pub(super) struct IndexedPhase(Phase);
+
+impl IndexedPhase {
+    pub(super) const fn initial() -> Self {
+        Self(Phase::Actor)
+    }
+
+    pub(super) const fn get(&self) -> &Phase {
+        &self.0
+    }
+}
+
+/// Derived from live phases. Vacant entries are always in actor state.
+#[derive(Debug, Default)]
+struct PhaseIndex {
+    /// Dispatch candidates.
+    ready: u64,
+    /// Barrier and snapshot waiters.
+    waiting: u64,
+    /// Mutations seeking reservation.
+    queued: u64,
+    /// Admissions blocked by earlier operations on the same handle.
+    turns: u64,
+}
+
+impl PhaseIndex {
+    /// Phases with an external completion source require no polling.
+    fn members(&mut self, phase: &Phase) -> Option<&mut u64> {
+        match phase {
+            Phase::Ready => Some(&mut self.ready),
+            Phase::Waiting(_) => Some(&mut self.waiting),
+            Phase::Intent(_) => Some(&mut self.queued),
+            Phase::HandleTurn => Some(&mut self.turns),
+            Phase::Actor
+            | Phase::Retry
+            | Phase::Lower
+            | Phase::Passive
+            | Phase::Oplock
+            | Phase::Registering
+            | Phase::Verifying
+            | Phase::JoiningTransfers => None,
+        }
+    }
+}
+
 /// Only the actor reserves or retires entries. Inactive storage retains the
 /// generation needed to distinguish a late callback from a subsequent owner.
 #[derive(Debug)]
 pub(super) struct SlotTable {
     /// Sole membership authority. No lookup may expose inactive storage.
     occupied: u64,
+    /// Only transitions on occupied slots can change these sets.
+    phases: PhaseIndex,
     /// Initialized in place to keep the table off the kernel stack.
     entries: [Slot; MAX_OPERATIONS],
 }
@@ -31,6 +80,8 @@ impl SlotTable {
         unsafe {
             // SAFETY: The occupancy field is exclusively borrowed and unpublished.
             occupied.write(0);
+            // SAFETY: This distinct field belongs to the same unpublished table.
+            core::ptr::addr_of_mut!((*table).phases).write(PhaseIndex::default());
         }
         let entries = unsafe {
             // SAFETY: The entire fixed array is disjoint from the initialized scalar.
@@ -45,9 +96,10 @@ impl SlotTable {
         }
         let Self {
             occupied: _,
+            phases: _,
             entries: _,
         } = unsafe {
-            // SAFETY: All entries and the membership word are initialized.
+            // SAFETY: All entries and their membership indices are initialized.
             storage.assume_init_mut()
         };
     }
@@ -97,7 +149,7 @@ impl SlotTable {
             return false;
         };
         if slot.generation != identity.generation
-            || !matches!(slot.phase, Phase::Actor)
+            || !matches!(slot.phase.get(), Phase::Actor)
             || slot.intent.is_some()
         {
             return false;
@@ -125,7 +177,59 @@ impl SlotTable {
     /// A snapshot of indices in priority order. Callers that change membership
     /// must revalidate identities before resuming work.
     pub(super) fn indices(&self) -> impl Iterator<Item = usize> + use<> {
-        let mut remaining = self.occupied;
+        Self::members(self.occupied)
+    }
+
+    /// Generation checks belong to the transition's caller, while the actor owns the slot.
+    pub(super) fn transition(&mut self, index: usize, next: Phase) -> Option<Phase> {
+        let slot = self.entries.get_mut(index)?;
+        let bit = 1_u64 << index;
+        if self.occupied & bit == 0 {
+            return None;
+        }
+        let previous = core::mem::replace(&mut slot.phase.0, next);
+        if let Some(mask) = self.phases.members(&previous) {
+            *mask &= !bit;
+        }
+        if let Some(mask) = self.phases.members(slot.phase.get()) {
+            *mask |= bit;
+        }
+        Some(previous)
+    }
+
+    /// Ownership and durability take priority over ordinary continuations.
+    pub(super) fn next_ready(&self) -> Option<usize> {
+        let ready = self.phases.ready;
+        if ready == 0 {
+            return None;
+        }
+        for index in super::OWNERSHIP_SLOTS.chain(super::JOURNAL_SLOTS) {
+            if ready & (1_u64 << index) != 0 {
+                return Some(index);
+            }
+        }
+        usize::try_from(ready.trailing_zeros()).ok()
+    }
+
+    pub(super) fn waiting_indices(&self) -> impl Iterator<Item = usize> + use<> {
+        Self::members(self.phases.waiting)
+    }
+
+    pub(super) fn queued(&self) -> impl Iterator<Item = (usize, &Slot)> {
+        Self::members(self.phases.queued).filter_map(|index| Some((index, self.get(index)?)))
+    }
+
+    pub(super) fn ready_handle_turns(&self) -> u64 {
+        Self::members(self.phases.turns)
+            .filter(|index| {
+                self.get(*index)
+                    .is_some_and(|slot| slot.handle_dependencies == 0)
+            })
+            .fold(0_u64, |mask, index| mask | (1_u64 << index))
+    }
+
+    /// Iteration consumes a snapshot, so the actor can grant a candidate as it walks.
+    fn members(mut remaining: u64) -> impl Iterator<Item = usize> + use<> {
         core::iter::from_fn(move || {
             let rest = remaining.checked_sub(1)?;
             let index = usize::try_from(remaining.trailing_zeros()).ok()?;
