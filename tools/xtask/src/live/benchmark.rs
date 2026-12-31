@@ -1,5 +1,8 @@
 //! Deterministic offset I/O against the disposable session's independently populated files.
 
+#[path = "benchmark/layout.rs"]
+mod layout;
+
 use crate::process::combine_verification_and_cleanup;
 use core::time::Duration;
 use serde::{Deserialize, Serialize};
@@ -111,6 +114,8 @@ impl Dataset {
 pub(super) enum Case {
     /// Namespace churn and offline Cargo builds.
     Development,
+    /// Verified dense files with sequential or dispersed physical allocation.
+    Layout,
     /// Random transfers against one dataset with one completion policy.
     Random(Dataset, TransferMode),
 }
@@ -128,6 +133,7 @@ impl Case {
     ) -> crate::TaskResult<()> {
         let output = reports.join(format!("io-{location}.jsonl"));
         match self {
+            Self::Layout => layout::run(files, &output, artifact),
             Self::Development => super::workloads::run(repository, files, &output, artifact),
             Self::Random(dataset, mode) => Ok(run(files, &output, artifact, dataset, mode)?),
         }
@@ -150,7 +156,8 @@ impl Case {
     }
 
     /// Every part under its command-line name.
-    const NAMES: [(&'static str, Self); 11] = [
+    const NAMES: [(&'static str, Self); 12] = [
+        ("layout", Self::Layout),
         ("development", Self::Development),
         (
             "single-unbuffered",
@@ -193,6 +200,12 @@ impl Case {
             Self::Random(Dataset::Fragmented, TransferMode::Direct),
         ),
     ];
+    /// Binds the completed report to its requested workload.
+    pub(super) fn name(self) -> Option<&'static str> {
+        Self::NAMES
+            .iter()
+            .find_map(|(name, case)| (*case == self).then_some(*name))
+    }
     /// Selects one part by its exact name.
     /// # Errors
     /// Rejects any other spelling and lists the accepted names.
@@ -390,7 +403,7 @@ fn transfer(file: &File, bytes: &mut [u8], offset: u64, write: bool) -> io::Resu
     } else {
         file.seek_read(bytes, offset)?
     };
-    if count != TRANSFER {
+    if count != bytes.len() {
         return Err(io::Error::other("random I/O returned a short transfer"));
     }
     Ok(())
@@ -914,6 +927,7 @@ mod tests {
     fn case_names_select_distinct_parts() -> io::Result<()> {
         for (index, (name, case)) in Case::NAMES.iter().enumerate() {
             assert_eq!(Case::parse(OsStr::new(name))?, *case);
+            assert_eq!(case.name(), Some(*name));
             assert!(
                 Case::NAMES
                     .iter()

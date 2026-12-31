@@ -175,6 +175,7 @@ jobs:
           - files-1024-direct
           - files-8192-cached
           - files-8192-direct
+          - layout
           - fragmented-cached
           - fragmented-direct
     # A running measurement completes; a newer revision replaces one that is still waiting,
@@ -235,6 +236,7 @@ jobs:
           path: |
             target/file-io-benchmark.log
             target/live-vhdx-sessions/*/io-*.jsonl
+            target/live-vhdx-sessions/*/io-complete.json
             target/live-vhdx-sessions/*/ntfs-geometry.json
             target/live-vhdx-sessions/*/record-*.json
             target/live-vhdx-sessions/*/verifier-*.txt

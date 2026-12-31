@@ -78,6 +78,61 @@ pub(super) fn fsctl(
     Ok((iosb.Information != usize::MAX).then_some(iosb.Information))
 }
 
+/// Counts physically disjoint runs in a fully allocated benchmark fixture.
+/// The caller supplies an upper bound on clusters to size the retrieval output.
+/// # Errors
+/// Rejects holes, invalid VCN ranges, partial output and failed file controls.
+pub fn dense_file_runs(path: &Path, clusters: usize) -> io::Result<usize> {
+    let capacity = clusters
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(16))
+        .ok_or_else(|| io::Error::other("retrieval buffer overflow"))?;
+    let mut buffer = Vec::new();
+    buffer
+        .try_reserve_exact(capacity)
+        .map_err(io::Error::other)?;
+    buffer.resize(capacity, 0);
+    let file = FileHandle::open(path, 0x8000_0000, 0)?;
+    let query = fsctl(&file, 0x0009_0073, &[0; 8], &mut buffer, STATUS_SUCCESS);
+    let written = completed(query, file.close())?
+        .ok_or_else(|| io::Error::other("missing retrieval length"))?;
+    let bytes = buffer
+        .get(..written)
+        .ok_or_else(|| io::Error::other("invalid retrieval length"))?;
+    let count = usize::try_from(u32::from_le_bytes(field(bytes, 0)?)).map_err(io::Error::other)?;
+    let entries = bytes
+        .get(16..)
+        .ok_or_else(|| io::Error::other("short retrieval header"))?;
+    if i64::from_le_bytes(field(bytes, 8)?) != 0 || count.checked_mul(16) != Some(entries.len()) {
+        return Err(io::Error::other("partial retrieval output"));
+    }
+    let mut cursor = 0_i64;
+    let mut end = None;
+    let mut runs = 0_usize;
+    for entry in entries.as_chunks::<16>().0 {
+        let next = i64::from_le_bytes(field(entry, 0)?);
+        let start = i64::from_le_bytes(field(entry, 8)?);
+        if next <= cursor || start < 0 {
+            return Err(io::Error::other("missing or nonmonotonic fixture extent"));
+        }
+        if end != Some(start) {
+            runs = runs
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("run count overflow"))?;
+        }
+        end = Some(
+            next.checked_sub(cursor)
+                .and_then(|len| start.checked_add(len))
+                .ok_or_else(|| io::Error::other("invalid fixture extent"))?,
+        );
+        cursor = next;
+    }
+    if runs == 0 {
+        return Err(io::Error::other("empty fixture allocation"));
+    }
+    Ok(runs)
+}
+
 /// Issues a synchronous mutation with a fixed expected native result.
 /// # Errors
 /// Returns input size, handle or status disagreements.

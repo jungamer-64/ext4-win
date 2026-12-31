@@ -138,14 +138,17 @@ each attachment.
 
 The [benchmark workflow](.github/workflows/benchmark.yml) runs every `benchmark-multi-file`
 case in its own job without gating a revision. The `development` case measures
-namespace operations and a small offline Cargo build. Each other case measures
+namespace operations and a small offline Cargo build. The `layout` case checks the
+physical runs of two fully initialized files before timing unbuffered 4 KiB and
+64 KiB reads. The remaining cases measure
 random transfers on one file set, through the cache or with unbuffered I/O. Single-file and 1,024-file
 traces separate unbuffered transfers from write-through completion. Each case runs
 on ext4win, host NTFS and a fixed NTFS VHDX. The synchronization latency excludes
 open and close, while the flush window covers the entire file set including both. When revisions arrive faster
 than a case completes, only the newest waiting revision is measured. The
 `ext4-win-live-file-io-<case>` artifacts hold the individual runs; an interrupted run
-keeps its completed repetitions but publishes no summary.
+keeps its completed repetitions but publishes no summary. Ratios pair the same
+repetition at each location and report the median and range.
 
 ## Random-read measurement
 

@@ -2387,6 +2387,17 @@ pub(crate) fn verify_live_vhdx(root: &Path, id: &OsStr, verifier: VerifierPlan) 
     let operation = combine_verification_and_cleanup(operation, resources);
     let completion = finish_mount_capture(trace, session.directory(), &timing).map(|_| ());
     combine_verification_and_cleanup(operation, completion)?;
+    if let LiveWorkload::FileIo(case) = session.state().workload {
+        let evidence = serde_json::json!({
+            "session": session.id().as_str(),
+            "case": case.name(),
+            "artifact_id": timing.artifact,
+        });
+        fs::write(
+            session.directory().join("io-complete.json"),
+            serde_json::to_vec(&evidence)?,
+        )?;
+    }
     println!("live VHDX driver assurance: PASS");
     Ok(())
 }
