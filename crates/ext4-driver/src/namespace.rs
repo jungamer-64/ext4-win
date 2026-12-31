@@ -291,21 +291,19 @@ impl WindowsName {
         Ok(Self { utf16 })
     }
 
-    /// Counts all UTF-8 bytes while retaining the same decoder for optional serialization.
     /// # Errors
-    /// Returns an unpaired surrogate or a byte count overflow before any ext4 length error.
-    fn ext4_chars(
-        units: impl Iterator<Item = u16> + Clone,
-    ) -> DriverResult<(usize, impl Iterator<Item = DriverResult<char>>)> {
-        // Decode the whole component before applying ext4's byte limit, even for long names.
-        let chars =
-            char::decode_utf16(units).map(|item| item.map_err(|_| DriverError::InvalidName));
-        let length = chars.clone().try_fold(0_usize, |length, item| {
-            length
-                .checked_add(item?.len_utf8())
-                .ok_or(DriverError::InvalidBufferSize)
-        })?;
-        Ok((length, chars))
+    /// Decode the entire name before enforcing the byte limit so a trailing
+    /// unpaired surrogate is reported even after an overlong prefix.
+    fn ext4_len(units: impl Iterator<Item = u16>) -> DriverResult<usize> {
+        let mut length = 0_usize;
+        for item in char::decode_utf16(units) {
+            let ch = item.map_err(|_| DriverError::InvalidName)?;
+            length = length
+                .checked_add(ch.len_utf8())
+                .ok_or(DriverError::InvalidBufferSize)?;
+        }
+        u8::try_from(length).map_err(|_| ext4_core::Error::InvalidName)?;
+        Ok(length)
     }
 
     /// Checks a borrowed little-endian component without materializing either encoding.
@@ -314,10 +312,7 @@ impl WindowsName {
     pub(crate) fn validate_le_component(component: &[[u8; 2]]) -> DriverResult<()> {
         let units = component.iter().copied().map(u16::from_le_bytes);
         Self::validate_units(units.clone())?;
-        let (length, _) = Self::ext4_chars(units)?;
-        // Nonempty UTF-16 without NUL or slash cannot encode either byte in UTF-8.
-        // Only ext4's one-byte component length remains to be checked.
-        u8::try_from(length).map_err(|_| ext4_core::Error::InvalidName)?;
+        Self::ext4_len(units)?;
         Ok(())
     }
 
@@ -327,11 +322,25 @@ impl WindowsName {
     /// Reports unpaired surrogates and length overflow during the first pass. Reserving the
     /// encoded bytes, writing them and transferring them to the validated ext4 owner can fail.
     pub(crate) fn to_ext4(&self) -> DriverResult<Ext4Name> {
-        let (length, chars) = Self::ext4_chars(self.utf16.iter().copied())?;
+        let units = self.utf16();
+        if units.iter().all(|&unit| unit <= 0x7f) {
+            // Every unit is its own UTF-8 byte. Reject overlong names before
+            // reserving nonpaged storage, just as for multi-byte components.
+            u8::try_from(units.len()).map_err(|_| ext4_core::Error::InvalidName)?;
+            let mut bytes = DriverVec::try_zeroed(units.len())?;
+            for (byte, unit) in bytes.as_mut_slice().iter_mut().zip(units) {
+                let [low, _] = unit.to_le_bytes();
+                *byte = low;
+            }
+            return bytes.into_ext4_name();
+        }
+
+        let length = Self::ext4_len(units.iter().copied())?;
         let mut bytes = DriverVec::try_with_capacity(length)?;
-        for item in chars {
+        for item in char::decode_utf16(units.iter().copied()) {
+            let ch = item.map_err(|_| DriverError::InvalidName)?;
             let mut encoded = [0_u8; 4];
-            for &byte in item?.encode_utf8(&mut encoded).as_bytes() {
+            for &byte in ch.encode_utf8(&mut encoded).as_bytes() {
                 bytes
                     .push_reserved_owned(byte)
                     .map_err(|error| error.into_parts().0)?;
@@ -749,6 +758,29 @@ mod tests {
         units.try_push(0xd800)?;
         let unpaired = WindowsName::from_utf16(units.as_slice())?;
         assert_eq!(unpaired.to_ext4(), Err(super::DriverError::InvalidName));
+        Ok(())
+    }
+
+    #[test]
+    fn ext4_byte_limit_preserves_complete_scalars() -> super::DriverResult<()> {
+        for (count, suffix) in [(255, ""), (253, "\u{80}"), (251, "\u{10000}")] {
+            let text = std::format!("{}{suffix}", "a".repeat(count));
+            let mut units = text.encode_utf16().collect::<alloc::vec::Vec<_>>();
+            assert_eq!(
+                WindowsName::from_utf16(&units)?.to_ext4()?.bytes(),
+                text.as_bytes()
+            );
+            units.push(0x7f);
+            assert_eq!(
+                WindowsName::from_utf16(&units)?.to_ext4(),
+                Err(super::DriverError::Core(ext4_core::Error::InvalidName))
+            );
+            units.push(0xdfff);
+            assert_eq!(
+                WindowsName::from_utf16(&units)?.to_ext4(),
+                Err(super::DriverError::InvalidName)
+            );
+        }
         Ok(())
     }
 
