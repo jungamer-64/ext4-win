@@ -546,6 +546,15 @@ impl VolumeRuntime {
         self.ticket_and_activity()
     }
 
+    /// Joins the coordinator's ticket order without admitting any mutation.
+    /// The existing read IRP and handle lane still own completion and cleanup.
+    /// # Errors
+    /// Refuses unreadable media, revoked ownership or ticket exhaustion.
+    pub(super) fn read_retry_ticket(&mut self) -> DriverResult<u64> {
+        self.authorize_media_read()?;
+        Ok(self.coordinator.admit_mutation()?)
+    }
+
     /// Assigns FIFO identity and a close-drain reference, but no staging or media rights.
     /// # Errors
     /// Rejects exhausted activity or ticket counters and revoked session ownership.

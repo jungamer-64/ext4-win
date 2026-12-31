@@ -1322,7 +1322,7 @@ fn cancellation_wins_only_before_publication() -> Result<(), DriverError> {
                 reactor.apply_transition(
                     index,
                     OperationTransition::RequestIntent {
-                        request: super::IntentRequest::new(ticket, resources),
+                        request: super::IntentRequest::mutation(ticket, resources),
                         suspended: operation,
                     },
                 );

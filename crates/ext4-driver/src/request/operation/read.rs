@@ -427,18 +427,13 @@ impl ReadRequestOperation {
 
     /// Discards stale observations and the prefix copied under them, while retaining the same
     /// handle or paging-stream authority.
-    /// No file position has been published, and committed versions stay stable for this actor turn.
-    fn restart_current_read(
-        &mut self,
-        owned: OwnedIrp,
-        access: &mut MountedVolumeAccess<'_>,
-    ) -> CompletionEvent {
+    /// No file position has been published. The next admission selects the current epoch.
+    fn restart_current_read(&mut self, owned: OwnedIrp, access: &mut MountedVolumeAccess<'_>) {
         self.direct_scratch.restart();
         self.state = ReadOperationState::Running {
             owned,
             read: EpochReadOperation::new(access.mounted_profile()),
         };
-        CompletionEvent::Dispatch(DispatchEvent::Admitted)
     }
 }
 
@@ -532,7 +527,8 @@ impl MountedVolumeOperation for ReadRequestOperation {
                     }),
                 ) => {
                     if result == Err(DriverError::PlanRevalidationRequired) {
-                        event = self.restart_current_read(owned, access);
+                        self.restart_current_read(owned, access);
+                        event = CompletionEvent::Dispatch(DispatchEvent::Admitted);
                         continue;
                     }
                     let result = crate::request::file_info::finish_cached_read(
@@ -552,7 +548,8 @@ impl MountedVolumeOperation for ReadRequestOperation {
                 ) => match result {
                     Ok(()) => (owned, read, DispatchEvent::Admitted, true),
                     Err(DriverError::PlanRevalidationRequired) => {
-                        event = self.restart_current_read(owned, access);
+                        self.restart_current_read(owned, access);
+                        event = CompletionEvent::Dispatch(DispatchEvent::Admitted);
                         continue;
                     }
                     Err(error) => {
@@ -694,7 +691,31 @@ impl MountedVolumeOperation for ReadRequestOperation {
                 }
                 ReadTransition::Complete(Err(error)) => {
                     if error == Error::ReadConflict {
-                        event = self.restart_current_read(owned, access);
+                        // Only a direct handle read can reach this path with data.
+                        // Paging must remain free to reenter from Cc/MM. Recheck
+                        // coherency on admission; entering Passive releases the
+                        // slot's claim before any potentially reentrant work.
+                        if let PreparedReadRequest::Data(
+                            crate::request::file_info::RegularFileDataAuthority::Handle,
+                        ) = &self.request
+                        {
+                            let intent = owned.request().with_active(|active| {
+                                let file = active.current_stack()?.file_object()?;
+                                let opened = crate::state::OpenedRegularFile::decode(file)?;
+                                access.read_retry_intent(opened.id())
+                            });
+                            let request = match intent {
+                                Ok(request) => request,
+                                Err(error) => return Self::complete(owned, Err(error)),
+                            };
+                            self.restart_current_read(owned, access);
+                            return OperationTransition::RequestIntent {
+                                request,
+                                suspended: self,
+                            };
+                        }
+                        self.restart_current_read(owned, access);
+                        event = CompletionEvent::Dispatch(DispatchEvent::Admitted);
                         continue;
                     }
                     let result = Err(DriverError::from(error));

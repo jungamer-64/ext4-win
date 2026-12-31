@@ -162,7 +162,7 @@ impl KeyRequestOperation {
             resolved,
         };
         OperationTransition::RequestIntent {
-            request: IntentRequest::new(self.ticket, requested),
+            request: IntentRequest::mutation(self.ticket, requested),
             suspended: self,
         }
     }

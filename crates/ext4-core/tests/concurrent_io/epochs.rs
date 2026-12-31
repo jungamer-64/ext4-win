@@ -274,6 +274,10 @@ fn shared_metadata_images_revalidate_before_overwriting_neighbors() -> Result<()
         },
     )?;
     let a_resources = a_update.observed_resources().intents()?;
+    let read_a = MutationIntents::observe_file(a)?;
+    assert!(read_a.conflicts_with(&a_resources));
+    assert!(!read_a.conflicts_with(&MutationIntents::observe_file(a)?));
+    assert!(!read_a.conflicts_with(&b_update.observed_resources().intents()?));
     assert!(a_resources.conflicts_with(&b_update.observed_resources().intents()?));
     let a_reserved = fixture.reserve(a_update)?;
     fixture.apply(a_reserved)?;
@@ -351,6 +355,36 @@ fn block_reuse_revokes_the_suspended_read_before_copying_data() -> Result<()> {
         ReadTransition::SubmitLower { .. } => return Err(Error::DeviceIo),
     }
     assert_eq!(output, [0]);
+    Ok(())
+}
+
+#[test]
+fn repeated_overwrites_invalidate_in_flight_payloads_before_retry() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let file = fixture.a;
+    let mut output = [0_u8; 1];
+    for byte in *b"XY" {
+        let (read, request) = fixture.suspend_payload(file, &mut output)?;
+        let old = fixture.disk.complete(request)?;
+        fixture.mutate(|pass| {
+            let target = pass.file(file)?;
+            pass.write_file_range(target, FileOffset::ZERO, &[byte])
+        })?;
+        assert!(matches!(
+            read.run(
+                StorageEvent::StorageCompleted(old),
+                fixture
+                    .coordinator
+                    .read_context(fixture.cache.access(&fixture.epoch))?,
+                &mut PlainCrypto,
+                |pass| pass.read_file(file, FileOffset::ZERO, &mut output),
+            ),
+            ReadTransition::Complete(Err(Error::ReadConflict))
+        ));
+        assert_eq!(output, [0]);
+    }
+    fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut output))?;
+    assert_eq!(output, [b'Y']);
     Ok(())
 }
 

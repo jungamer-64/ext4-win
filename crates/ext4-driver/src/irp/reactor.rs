@@ -82,7 +82,8 @@ use super::oplock::{OplockEnvelope, OplockSubmission, PublishedOplockRequest};
 #[cfg(not(test))]
 use super::passive::PassiveWorkEnvelope;
 use super::scheduler::{
-    Admission as SchedulerAdmission, AdmissionStart, CancelDisposition, HandleId, IntentDisposition,
+    Admission as SchedulerAdmission, AdmissionStart, CancelDisposition, HandleId,
+    IntentDisposition, IntentGrant,
 };
 pub(crate) use super::scheduler::{
     Barrier, HandleOperationLane, IntentRequest, MAX_OPERATIONS, StreamId, WaitCondition,
@@ -550,7 +551,7 @@ pub(crate) enum OperationTransition {
         /// Operation that can accept the IRP again only after FsRtl returns it.
         suspended: Box<dyn OplockContinuation>,
     },
-    /// Atomically acquire a resolved mutation's full resource set.
+    /// Order a read retry or acquire the complete set of a resolved mutation.
     RequestIntent {
         /// Stable FIFO/resource request.
         request: IntentRequest,
@@ -1755,7 +1756,7 @@ impl CompletionReactor {
                         drop(request);
                         return;
                     };
-                    let ticket = request.ticket();
+                    let grant = request.grant();
                     let Some(identity) = self.with_scheduler(|scheduler| scheduler.identity(index))
                     else {
                         KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
@@ -1766,11 +1767,7 @@ impl CompletionReactor {
                             Some(match disposition {
                                 IntentDisposition::Retained => SlotPayload::Ready {
                                     operation: suspended,
-                                    event: CompletionEvent::Dispatch(DispatchEvent::IntentGranted(
-                                        self.with_mounted_access(|access| {
-                                            access.grant_intent(ticket)
-                                        }),
-                                    )),
+                                    event: self.intent_event(grant),
                                 },
                                 IntentDisposition::Queued => SlotPayload::Waiting(suspended),
                             })
@@ -2112,23 +2109,28 @@ impl CompletionReactor {
         }
     }
 
+    /// The slot owns the shared read claim. Only a resolved mutation needs a
+    /// mount-bound grant, which it must consume at core reservation.
+    fn intent_event(&self, grant: IntentGrant) -> CompletionEvent {
+        CompletionEvent::Dispatch(match grant {
+            IntentGrant::Mutation(ticket) => DispatchEvent::IntentGranted(
+                self.with_mounted_access(|access| access.grant_intent(ticket)),
+            ),
+            IntentGrant::ReadRetry(_) => DispatchEvent::Admitted,
+        })
+    }
+
     /// Grants every resource request that is conflict-free without bypassing an earlier
     /// conflicting FIFO ticket.
     fn grant_intents_in_fifo_order(&self) {
         loop {
-            let Some((identity, ticket, operation)) = self.with_slots(|slots| {
-                let (identity, ticket) = slots.scheduler.grant_next_intent()?;
-                Some((identity, ticket, slots.take_waiting(identity)))
+            let Some((identity, grant, operation)) = self.with_slots(|slots| {
+                let (identity, grant) = slots.scheduler.grant_next_intent()?;
+                Some((identity, grant, slots.take_waiting(identity)))
             }) else {
                 return;
             };
-            self.set_ready_operation_event(
-                identity.index(),
-                operation,
-                CompletionEvent::Dispatch(DispatchEvent::IntentGranted(
-                    self.with_mounted_access(|access| access.grant_intent(ticket)),
-                )),
-            );
+            self.set_ready_operation_event(identity.index(), operation, self.intent_event(grant));
         }
     }
 

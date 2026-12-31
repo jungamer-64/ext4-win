@@ -179,6 +179,17 @@ impl MutationIntent {
 pub struct MutationIntents(Vec<MutationIntent>);
 
 impl MutationIntents {
+    /// Shared claim for retrying a file read invalidated by a concurrent publication.
+    /// The scheduler must order it with updates of the same inode. This neither pins
+    /// a storage image nor replaces epoch validation when an I/O completes.
+    /// # Errors
+    /// Returns [`Error::OutOfMemory`] if the claim cannot be retained.
+    pub fn observe_file(file: super::node::FileNodeId) -> Result<Self> {
+        Self::collect(core::iter::once(MutationIntent::Observe(
+            MutationResource::inode(file.inode()),
+        )))
+    }
+
     /// Combines observations and updates of one identity into a single exclusive claim.
     /// # Errors
     /// Returns capacity or allocation failure before any claim can be granted.

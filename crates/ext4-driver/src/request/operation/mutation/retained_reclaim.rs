@@ -164,7 +164,7 @@ impl RetainedReclaimOperation {
     /// # Errors
     /// Returns allocation failure before the scheduler accepts any inode or bitmap intent.
     fn intent_request(ticket: u64, resolved: &ResolvedMutation) -> DriverResult<IntentRequest> {
-        Ok(IntentRequest::new(
+        Ok(IntentRequest::mutation(
             ticket,
             resolved.observed_resources().intents()?,
         ))

@@ -2337,6 +2337,20 @@ impl MountedVolumeAccess<'_> {
         self.volume.file_control_blocks.resume_reclaim(next);
     }
 
+    /// Orders a conflicting handle read with the writers of this file only.
+    /// # Errors
+    /// Propagates loss of volume access, ticket exhaustion and claim allocation failure.
+    pub(crate) fn read_retry_intent(
+        &mut self,
+        file: ext4_core::FileNodeId,
+    ) -> DriverResult<crate::irp::reactor::IntentRequest> {
+        self.authorize_storage()?;
+        Ok(crate::irp::reactor::IntentRequest::read_retry(
+            self.runtime.read_retry_ticket()?,
+            file,
+        )?)
+    }
+
     /// Allocates one mutation ticket and active-mutation lifetime lease.
     /// # Errors
     ///

@@ -264,7 +264,20 @@ pub(crate) struct IntentRequest {
 impl IntentRequest {
     /// Builds an intent request before any lower write exists.
     pub(crate) const fn mutation(ticket: u64, resources: MutationIntents) -> Self {
-        Self { grant: IntentGrant::Mutation(ticket), resources }
+        Self {
+            grant: IntentGrant::Mutation(ticket),
+            resources,
+        }
+    }
+
+    /// The retry may share its turn with other readers but cannot publish changes.
+    /// # Errors
+    /// Returns the allocation failure for the inode observation.
+    pub(crate) fn read_retry(ticket: u64, file: ext4_core::FileNodeId) -> ext4_core::Result<Self> {
+        Ok(Self {
+            grant: IntentGrant::ReadRetry(ticket),
+            resources: MutationIntents::observe_file(file)?,
+        })
     }
 
     /// Both protocols use tickets from the same coordinator.
@@ -346,7 +359,8 @@ pub(crate) enum Phase {
 struct Slot {
     /// Monotonic reuse generation.
     generation: u64,
-    /// Resource set held until the mutation joins the running transaction.
+    /// A mutation releases its claims at transaction join. A read retry holds its
+    /// observation through lower I/O, relinquishing it before passive work or retirement.
     intent: Option<IntentRequest>,
     /// Published cancellation not yet consumed.
     cancel_pending: bool,
@@ -853,11 +867,7 @@ impl Scheduler {
         if !matches!(slot.phase.get(), Phase::Actor) {
             return None;
         }
-        if slot
-            .intent
-            .as_ref()
-            .is_some_and(|held| *held == request)
-        {
+        if slot.intent.as_ref().is_some_and(|held| *held == request) {
             self.slots.transition(identity.index, Phase::Ready)?;
             return Some(IntentDisposition::Retained);
         }
@@ -871,7 +881,7 @@ impl Scheduler {
     pub(super) fn grant_next_intent(&mut self) -> Option<(SlotId, IntentGrant)> {
         // The oldest request has no FIFO predecessors. Only a held conflict requires
         // probing younger requests, including their overlap with blocked predecessors.
-        let (ticket, index, request) = self
+        let (_, index, request) = self
             .slots
             .queued()
             .filter_map(|(index, slot)| {
@@ -881,7 +891,7 @@ impl Scheduler {
                 Some((request.ticket(), index, request))
             })
             .min_by_key(|(ticket, _, _)| *ticket)?;
-        let (_, index) = if intent_conflicts_with_held(&self.slots, request) {
+        let index = if intent_conflicts_with_held(&self.slots, request) {
             let mut eligible = None;
             for (other, slot) in self.slots.queued() {
                 let Phase::Intent(queued) = slot.phase.get() else {
@@ -896,9 +906,9 @@ impl Scheduler {
                     eligible = Some((queued.ticket(), other));
                 }
             }
-            eligible?
+            eligible?.1
         } else {
-            (ticket, index)
+            index
         };
         let phase = self.slots.transition(index, Phase::Actor)?;
         let Phase::Intent(request) = phase else {
@@ -1143,7 +1153,8 @@ mod tests {
     }
 
     #[test]
-    fn shared_observations_run_together_and_respect_a_waiting_writer() {
+    fn read_retries_share_their_turn_without_bypassing_a_waiting_writer() {
+        use super::IntentGrant::{Mutation, ReadRetry};
         use ext4_core::{
             MutationIntent::{Observe, Update},
             MutationIntents,
@@ -1151,11 +1162,11 @@ mod tests {
         let mut scheduler = initialized_scheduler();
         let resource = MutationResource::VOLUME_METADATA;
         let mut slots = [None; 4];
-        for ((ticket, intent), slot) in [
-            (1, Observe(resource)),
-            (2, Observe(resource)),
-            (3, Update(resource)),
-            (4, Observe(resource)),
+        for ((grant, intent), slot) in [
+            (ReadRetry(1), Observe(resource)),
+            (ReadRetry(2), Observe(resource)),
+            (Mutation(3), Update(resource)),
+            (ReadRetry(4), Observe(resource)),
         ]
         .into_iter()
         .zip(&mut slots)
@@ -1163,7 +1174,13 @@ mod tests {
             let id = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
             let claims = require_some!(MutationIntents::collect(core::iter::once(intent)).ok());
             assert_eq!(
-                scheduler.request_intent(id, IntentRequest::new(ticket, claims)),
+                scheduler.request_intent(
+                    id,
+                    IntentRequest {
+                        grant,
+                        resources: claims
+                    }
+                ),
                 Some(super::IntentDisposition::Queued)
             );
             *slot = Some(id);
@@ -1173,16 +1190,20 @@ mod tests {
         let b = require_some!(b);
         let writer = require_some!(writer);
         let last = require_some!(last);
-        assert_eq!(scheduler.grant_next_intent(), Some((a, 1)));
-        assert_eq!(scheduler.grant_next_intent(), Some((b, 2)));
+        assert_eq!(scheduler.grant_next_intent(), Some((a, ReadRetry(1))));
+        assert_eq!(scheduler.grant_next_intent(), Some((b, ReadRetry(2))));
         assert!(scheduler.grant_next_intent().is_none());
-        assert!(scheduler.release_intent(a));
+        assert!(!scheduler.holds_intent(a, 1));
+        assert!(scheduler.holds_mutation_resources(a.index()));
+        // Native cache work can require a paging write to make progress.
+        assert!(scheduler.set_phase(a, Phase::Passive));
+        assert!(!scheduler.holds_mutation_resources(a.index()));
         assert!(scheduler.grant_next_intent().is_none());
         assert!(scheduler.release_intent(b));
-        assert_eq!(scheduler.grant_next_intent(), Some((writer, 3)));
+        assert_eq!(scheduler.grant_next_intent(), Some((writer, Mutation(3))));
         assert!(scheduler.grant_next_intent().is_none());
         assert!(scheduler.release_intent(writer));
-        assert_eq!(scheduler.grant_next_intent(), Some((last, 4)));
+        assert_eq!(scheduler.grant_next_intent(), Some((last, ReadRetry(4))));
     }
 
     #[test]
@@ -1369,19 +1390,25 @@ mod tests {
         let second_resources = require_some!(resources(&[MutationResource::VOLUME_METADATA]));
         let disjoint_resources = require_some!(resources(&[MutationResource::KEY_SET]));
         assert_eq!(
-            scheduler.request_intent(second, IntentRequest::new(2, second_resources),),
+            scheduler.request_intent(second, IntentRequest::mutation(2, second_resources),),
             Some(super::IntentDisposition::Queued)
         );
         assert_eq!(
-            scheduler.request_intent(first, IntentRequest::new(1, first_resources),),
+            scheduler.request_intent(first, IntentRequest::mutation(1, first_resources),),
             Some(super::IntentDisposition::Queued)
         );
         assert_eq!(
-            scheduler.request_intent(disjoint, IntentRequest::new(3, disjoint_resources),),
+            scheduler.request_intent(disjoint, IntentRequest::mutation(3, disjoint_resources),),
             Some(super::IntentDisposition::Queued)
         );
-        assert_eq!(scheduler.grant_next_intent(), Some((first, 1)));
-        assert_eq!(scheduler.grant_next_intent(), Some((disjoint, 3)));
+        assert_eq!(
+            scheduler.grant_next_intent(),
+            Some((first, super::IntentGrant::Mutation(1)))
+        );
+        assert_eq!(
+            scheduler.grant_next_intent(),
+            Some((disjoint, super::IntentGrant::Mutation(3)))
+        );
         assert_eq!(scheduler.grant_next_intent(), None);
     }
 
@@ -1400,17 +1427,26 @@ mod tests {
         ] {
             let set = require_some!(resources(scope));
             assert_eq!(
-                scheduler.request_intent(id, IntentRequest::new(ticket, set)),
+                scheduler.request_intent(id, IntentRequest::mutation(ticket, set)),
                 Some(super::IntentDisposition::Queued)
             );
         }
-        assert_eq!(scheduler.grant_next_intent(), Some((holder, 1)));
+        assert_eq!(
+            scheduler.grant_next_intent(),
+            Some((holder, super::IntentGrant::Mutation(1)))
+        );
         assert!(scheduler.grant_next_intent().is_none());
         assert!(scheduler.release_intent(holder));
-        assert_eq!(scheduler.grant_next_intent(), Some((early, 2)));
+        assert_eq!(
+            scheduler.grant_next_intent(),
+            Some((early, super::IntentGrant::Mutation(2)))
+        );
         assert!(scheduler.grant_next_intent().is_none());
         assert!(scheduler.release_intent(early));
-        assert_eq!(scheduler.grant_next_intent(), Some((late, 3)));
+        assert_eq!(
+            scheduler.grant_next_intent(),
+            Some((late, super::IntentGrant::Mutation(3)))
+        );
     }
 
     #[test]
@@ -1421,11 +1457,14 @@ mod tests {
         assert!(scheduler.enter_retry(slot));
         let scope = require_some!(resources(&[MutationResource::VOLUME_METADATA]));
         assert_eq!(
-            scheduler.request_intent(slot, IntentRequest::new(1, scope)),
+            scheduler.request_intent(slot, IntentRequest::mutation(1, scope)),
             Some(super::IntentDisposition::Queued)
         );
         assert!(!scheduler.holds_mutation_resources(slot.index()));
-        assert_eq!(scheduler.grant_next_intent(), Some((slot, 1)));
+        assert_eq!(
+            scheduler.grant_next_intent(),
+            Some((slot, super::IntentGrant::Mutation(1)))
+        );
         assert!(scheduler.holds_mutation_resources(slot.index()));
         assert!(!scheduler.begin_observation_timer(slot));
         assert!(scheduler.release_intent(slot));
@@ -1449,30 +1488,42 @@ mod tests {
         let preparation_resources = require_some!(resources(&[MutationResource::VOLUME_METADATA]));
         let paging_resources = require_some!(resources(&[MutationResource::VOLUME_METADATA]));
         assert_eq!(
-            scheduler.request_intent(preparation, IntentRequest::new(1, preparation_resources),),
+            scheduler.request_intent(
+                preparation,
+                IntentRequest::mutation(1, preparation_resources),
+            ),
             Some(super::IntentDisposition::Queued)
         );
         assert_eq!(
-            scheduler.request_intent(paging, IntentRequest::new(2, paging_resources)),
+            scheduler.request_intent(paging, IntentRequest::mutation(2, paging_resources)),
             Some(super::IntentDisposition::Queued)
         );
-        assert_eq!(scheduler.grant_next_intent(), Some((preparation, 1)));
+        assert_eq!(
+            scheduler.grant_next_intent(),
+            Some((preparation, super::IntentGrant::Mutation(1)))
+        );
         assert_eq!(scheduler.grant_next_intent(), None);
         assert!(scheduler.set_phase(preparation, Phase::Passive));
-        assert_eq!(scheduler.grant_next_intent(), Some((paging, 2)));
+        assert_eq!(
+            scheduler.grant_next_intent(),
+            Some((paging, super::IntentGrant::Mutation(2)))
+        );
         assert_eq!(
             scheduler.enter_phase(preparation.index(), |phase| matches!(phase, Phase::Passive)),
             Some(preparation)
         );
         let fresh_resources = require_some!(resources(&[MutationResource::VOLUME_METADATA]));
         assert_eq!(
-            scheduler.request_intent(preparation, IntentRequest::new(1, fresh_resources)),
+            scheduler.request_intent(preparation, IntentRequest::mutation(1, fresh_resources)),
             Some(super::IntentDisposition::Queued)
         );
         assert_eq!(scheduler.grant_next_intent(), None);
         assert!(scheduler.release_intent(paging));
         assert!(scheduler.complete(paging));
-        assert_eq!(scheduler.grant_next_intent(), Some((preparation, 1)));
+        assert_eq!(
+            scheduler.grant_next_intent(),
+            Some((preparation, super::IntentGrant::Mutation(1)))
+        );
     }
 
     /// The journal writer never competes with requests and outlives closed admission.
@@ -1576,7 +1627,7 @@ mod tests {
         let intent = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
         let intent_resources = require_some!(resources(&[MutationResource::VOLUME_METADATA]));
         assert_eq!(
-            scheduler.request_intent(intent, IntentRequest::new(9, intent_resources),),
+            scheduler.request_intent(intent, IntentRequest::mutation(9, intent_resources),),
             Some(super::IntentDisposition::Queued)
         );
         assert_eq!(
@@ -1711,11 +1762,14 @@ mod tests {
             let waiter = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
             let scope = require_some!(resources(&[MutationResource::VOLUME_METADATA]));
             assert_eq!(
-                scheduler.request_intent(waiter, IntentRequest::new(2, scope)),
+                scheduler.request_intent(waiter, IntentRequest::mutation(2, scope)),
                 Some(super::IntentDisposition::Queued)
             );
             if granted {
-                assert_eq!(scheduler.grant_next_intent(), Some((waiter, 2)));
+                assert_eq!(
+                    scheduler.grant_next_intent(),
+                    Some((waiter, super::IntentGrant::Mutation(2)))
+                );
                 assert!(
                     scheduler
                         .request_wait(waiter, WaitCondition::Barrier(Barrier::CheckpointDrain))
@@ -2213,10 +2267,13 @@ mod tests {
         let mutation = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
         let mutation_resources = require_some!(resources(&[MutationResource::VOLUME_METADATA]));
         assert_eq!(
-            scheduler.request_intent(mutation, IntentRequest::new(7, mutation_resources),),
+            scheduler.request_intent(mutation, IntentRequest::mutation(7, mutation_resources),),
             Some(super::IntentDisposition::Queued)
         );
-        assert_eq!(scheduler.grant_next_intent(), Some((mutation, 7)));
+        assert_eq!(
+            scheduler.grant_next_intent(),
+            Some((mutation, super::IntentGrant::Mutation(7)))
+        );
         // The first data write consumes the cancellation boundary before media verification.
         assert!(!scheduler.consume_cancel_before_effect(mutation.index(), false));
         assert!(scheduler.set_phase(mutation, Phase::Verifying));
