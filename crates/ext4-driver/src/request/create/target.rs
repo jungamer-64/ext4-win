@@ -646,12 +646,8 @@ fn resolve_path<R: CommittedReadPass>(
         };
         ensure_directory_openable(parent_id)?;
         authorize_traverse(parent_id, read)?;
-        let child = match crate::namespace::lookup_child(
-            read,
-            parent_id,
-            name_case.lookup(component.name()),
-            names,
-        ) {
+        let lookup = name_case.lookup(component.name()).encode()?;
+        let child = match crate::namespace::lookup_child(read, parent_id, &lookup, names) {
             Ok(ChildLookup::Found(child)) => child,
             Ok(ChildLookup::NotFound)
                 if position == PathComponentPosition::Final
@@ -672,7 +668,7 @@ fn resolve_path<R: CommittedReadPass>(
                 }
                 return Ok(CreateTargetLookup::Missing {
                     parent: parent_id,
-                    name: component.name().to_ext4()?,
+                    name: lookup.into_requested(),
                 });
             }
             Ok(ChildLookup::Special(_))
@@ -974,9 +970,11 @@ mod tests {
 
     #[test]
     fn missing_leaf_respects_disposition_after_traversal() -> DriverResult<()> {
+        let leaf = "Cafe\u{301}-\u{1f4c1}.rs";
+        let units: Vec<_> = leaf.encode_utf16().collect();
         let resolve = |disposition, target_selection, traversal: DriverResult<()>| {
             resolve_path(
-                CreatePathName::decode(&[u16::from(b'x')])?,
+                CreatePathName::decode(&units)?,
                 CreatePathAnchor::VolumeRoot,
                 LookupOptions {
                     names: &crate::namespace::NameIndex::default(),
@@ -1016,7 +1014,7 @@ mod tests {
                 resolve(disposition, named, Ok(())),
                 Ok(CreateTargetLookup::Missing {
                     parent: DirectoryNodeId::ROOT,
-                    name: Ext4Name::new(b"x")?,
+                    name: Ext4Name::new(leaf.as_bytes())?,
                 })
             );
         }

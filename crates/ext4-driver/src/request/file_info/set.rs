@@ -1985,8 +1985,7 @@ impl PreparedHardLinkMutation {
             namespace_replacement,
         } = request;
         let source_node = NodeId::from(source);
-        let (target_parent, target_name) =
-            resolve_namespace_target(read, &target, operations.names())?;
+        let (target_parent, lookup) = resolve_namespace_target(read, &target, operations.names())?;
         operations.ensure_directory_openable(target_parent)?;
         require_namespace_insertion(namespace_replacement, read, owned, target_parent, mapping)?;
         let source_metadata = metadata_from_node(read, source_node)?;
@@ -1995,13 +1994,13 @@ impl PreparedHardLinkMutation {
             read,
             source_node,
             target_parent,
-            &target_name,
-            target.target_name(),
+            &lookup,
             target_collision,
             namespace_replacement,
             owned,
             mapping,
         )?;
+        let target_name = lookup.into_requested();
         destination
             .hard_link_count_effect()
             .validate(source_metadata.links_count)?;
@@ -2124,19 +2123,14 @@ fn prepare_hard_link_destination(
     read: &mut impl CommittedReadPass,
     source_node: NodeId,
     target_parent: DirectoryNodeId,
-    target_name: &Ext4Name,
-    target_windows_name: &WindowsName,
+    lookup: &crate::namespace::ComponentLookup<'_>,
     target_collision: NamespaceTargetPolicy,
     namespace_replacement: NamespaceReplacementAccess,
     owned: &PendingIrpLease<'_>,
     mapping: &ext4_security::IdentityMap,
 ) -> DriverResult<(PreparedNamespaceDestination, HardLinkDirectoryChanges)> {
-    let target = crate::namespace::lookup_child(
-        read,
-        target_parent,
-        NameCase::Insensitive.lookup(target_windows_name),
-        operations.names(),
-    )?;
+    let target = crate::namespace::lookup_child(read, target_parent, lookup, operations.names())?;
+    let target_name = lookup.requested();
     let target = match target {
         ChildLookup::NotFound => {
             return Ok((
@@ -2513,21 +2507,17 @@ impl PreparedRenameMutation {
             namespace_replacement,
         } = request;
         validate_rename_source(read, source_parent, &source_name, source_node)?;
-        let (target_parent, target_name) =
-            resolve_namespace_target(read, &target, operations.names())?;
+        let (target_parent, lookup) = resolve_namespace_target(read, &target, operations.names())?;
         operations.ensure_directory_openable(source_parent)?;
         operations.ensure_directory_openable(target_parent)?;
-        if source_parent == target_parent && source_name == target_name {
+        if source_parent == target_parent && &source_name == lookup.requested() {
             return Ok(None);
         }
         require_namespace_insertion(namespace_replacement, read, owned, target_parent, mapping)?;
-        let target = crate::namespace::lookup_child(
-            read,
-            target_parent,
-            NameCase::Insensitive.lookup(&WindowsName::from_ext4(&target_name)?),
-            operations.names(),
-        )?;
-        let (destination, replaced_target) = match target {
+        let child =
+            crate::namespace::lookup_child(read, target_parent, &lookup, operations.names())?;
+        let target_name = lookup.into_requested();
+        let (destination, replaced_target) = match child {
             ChildLookup::NotFound => (
                 RenameNamespaceAction::Move(PreparedNamespaceDestination::Vacant),
                 None,
@@ -2691,7 +2681,7 @@ impl PreparedRenameMutation {
         {
             operations.name_tunnel().find(
                 crate::kernel::name_tunnel::directory_key(parent_metadata),
-                &WindowsName::from_ext4(&target_name)?,
+                target.target_name(),
             )?
         } else {
             None
@@ -3492,11 +3482,11 @@ fn has_root_directory(bytes: &[u8]) -> DriverResult<bool> {
 ///
 /// Returns an error when any parent component is absent or not a directory, or the target Windows
 /// name cannot be converted to an ext4 name.
-fn resolve_namespace_target(
+fn resolve_namespace_target<'name>(
     read: &mut impl CommittedReadPass,
-    target: &NamespaceTargetPath,
+    target: &'name NamespaceTargetPath,
     names: &crate::namespace::NameIndex,
-) -> DriverResult<(DirectoryNodeId, Ext4Name)> {
+) -> DriverResult<(DirectoryNodeId, crate::namespace::ComponentLookup<'name>)> {
     let mut parent_id = target.parent();
     for component in target.parents() {
         let parent = read
@@ -3505,7 +3495,7 @@ fn resolve_namespace_target(
         let child = crate::namespace::lookup_child(
             read,
             parent.id(),
-            NameCase::Insensitive.lookup(component),
+            &NameCase::Insensitive.lookup(component).encode()?,
             names,
         )?;
         match child {
@@ -3523,7 +3513,12 @@ fn resolve_namespace_target(
             }
         };
     }
-    Ok((parent_id, target.target_name().to_ext4()?))
+    Ok((
+        parent_id,
+        NameCase::Insensitive
+            .lookup(target.target_name())
+            .encode()?,
+    ))
 }
 
 /// Distinguishes an invalid directory identity from failures of the parent read itself.

@@ -108,6 +108,18 @@ pub(crate) struct ComponentLookup<'name> {
     exact: Ext4Name,
 }
 
+impl ComponentLookup<'_> {
+    /// Bytes to use for a new link, independent of any matched directory entry.
+    pub(crate) const fn requested(&self) -> &Ext4Name {
+        &self.exact
+    }
+
+    /// Transfers the requested spelling to the mutation without re-encoding it.
+    pub(crate) fn into_requested(self) -> Ext4Name {
+        self.exact
+    }
+}
+
 /// Tries the parent's ext4 lookup first, including its own casefold rules. Only an allowed
 /// insensitive fallback scans visible names, then short aliases if no visible name matched.
 /// Each scan and final lookup use the same restart-local read pass.
@@ -367,6 +379,15 @@ pub(crate) enum WindowsNameLookup<'name> {
 }
 
 impl<'name> WindowsNameLookup<'name> {
+    /// # Errors
+    /// Reports malformed UTF-16, an invalid ext4 byte length or allocation failure.
+    pub(crate) fn encode(self) -> DriverResult<ComponentLookup<'name>> {
+        Ok(ComponentLookup {
+            windows: self,
+            exact: self.name().to_ext4()?,
+        })
+    }
+
     /// Borrows the original spelling independently of fallback comparison policy.
     pub(crate) const fn name(self) -> &'name WindowsName {
         match self {

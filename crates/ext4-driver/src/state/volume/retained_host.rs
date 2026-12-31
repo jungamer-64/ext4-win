@@ -1749,12 +1749,13 @@ fn lookup_spelling(
     use crate::kernel::name_expression::NameCase;
     use crate::namespace::{NameIndex, WindowsName, lookup_child};
     let name = WindowsName::from_ext4(&Ext4Name::new(spelling)?)?;
+    let lookup = NameCase::Insensitive.lookup(&name).encode()?;
     read(access, disk, |pass, actor| {
         let cold = NameIndex::default();
         let result = lookup_child(
             pass,
             parent,
-            NameCase::Insensitive.lookup(&name),
+            &lookup,
             if reuse { actor.names() } else { &cold },
         );
         match result {
