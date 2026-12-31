@@ -1761,20 +1761,25 @@ impl ExtentMappingCursor {
                 if self.path.iter().any(|node| node.block == Some(block)) {
                     return Err(Error::InvalidExtentTree);
                 }
-                let mut bytes = memory::repeated_vec(
-                    0,
-                    usize::try_from(self.block_size.bytes())
-                        .map_err(|_| Error::ArithmeticOverflow)?,
-                )?;
-                reader.read_extent_bytes(self.block_size.offset_of(block)?, &mut bytes)?;
-                verify_external_extent_block_checksum(self.context, &bytes)?;
+                let owned;
+                let bytes =
+                    if let Some(resident) = reader.resident_extent_block(block, self.block_size) {
+                        resident
+                    } else {
+                        let length = usize::try_from(self.block_size.bytes())
+                            .map_err(|_| Error::ArithmeticOverflow)?;
+                        let mut image = memory::repeated_vec(0, length)?;
+                        reader.read_extent_bytes(self.block_size.offset_of(block)?, &mut image)?;
+                        owned = image;
+                        owned.as_slice()
+                    };
+                verify_external_extent_block_checksum(self.context, bytes)?;
                 let child = MappingNode::decode(
-                    &bytes,
+                    bytes,
                     Some(block),
                     NodeRoute::indexed(lower, upper),
                     Some(depth),
                 )?;
-                drop(bytes);
                 self.path.try_push(child)?;
             }
             level = child_level;

@@ -26,6 +26,12 @@ const EXTENT_HEADER_SIZE: usize = 12;
 /// The two concrete implementations are the operation device and a mutation-local view that
 /// overlays already staged extent blocks.
 pub(crate) trait ExtentNodeReader {
+    /// Only readers that can account for every overlay may lend a whole block.
+    /// A mutation-local reader can have newer staged bytes than the volume cache.
+    fn resident_extent_block(&self, _block: BlockAddress, _size: BlockSize) -> Option<&[u8]> {
+        None
+    }
+
     /// Reads one exact extent-node range.
     /// # Errors
     ///
@@ -34,6 +40,10 @@ pub(crate) trait ExtentNodeReader {
 }
 
 impl ExtentNodeReader for OperationDevice<'_> {
+    fn resident_extent_block(&self, block: BlockAddress, size: BlockSize) -> Option<&[u8]> {
+        self.resident_metadata_block(block, size)
+    }
+
     fn read_extent_bytes(&mut self, offset: ByteOffset, out: &mut [u8]) -> Result<()> {
         self.read_metadata_exact_at(offset, out)
     }
@@ -1228,13 +1238,11 @@ fn parse_node(
     {
         return Err(Error::InvalidExtentTree);
     }
-    let capacity = raw
-        .len()
-        .checked_sub(EXTENT_HEADER_SIZE)
+    let (slots, _) = raw
+        .get(EXTENT_HEADER_SIZE..)
         .ok_or(Error::InvalidExtentTree)?
-        .checked_div(EXTENT_ENTRY_SIZE)
-        .ok_or(Error::ArithmeticOverflow)?;
-    if max_entries == 0 || max_entries > capacity || entries > max_entries {
+        .as_chunks::<EXTENT_ENTRY_SIZE>();
+    if max_entries == 0 || max_entries > slots.len() || entries > max_entries {
         return Err(Error::InvalidExtentTree);
     }
     if depth != 0 && entries == 0 {
@@ -1242,9 +1250,9 @@ fn parse_node(
     }
     // First logical block the next entry may claim.
     let mut admissible = route.start.map_or(0, u64::from);
-    for entry_index in 0..entries {
-        let offset = entry_offset(entry_index)?;
-        let start = le_u32(raw, disk_offset(offset))?;
+    let occupied = slots.get(..entries).ok_or(Error::InvalidExtentTree)?;
+    for (entry_index, entry) in occupied.iter().enumerate() {
+        let start = le_u32(entry, disk_offset(0))?;
         if entry_index == 0 && route.start.is_some_and(|required| required != start) {
             return Err(Error::InvalidExtentTree);
         }
@@ -1252,7 +1260,7 @@ fn parse_node(
             return Err(Error::InvalidExtentTree);
         }
         if depth == 0 {
-            let extent = parse_extent(raw, offset)?;
+            let extent = parse_extent(entry, 0)?;
             if extent.end_logical() > route.end {
                 return Err(Error::InvalidExtentTree);
             }
@@ -1312,6 +1320,7 @@ pub(crate) fn inode_root_covers_initialized(root: &InodeExtentRoot, blocks: u64)
 /// # Errors
 ///
 /// Returns an error when any extent field is outside `raw` or the encoded extent length is zero.
+#[inline]
 pub(super) fn parse_extent(raw: &[u8], offset: usize) -> Result<Extent> {
     let logical_start = LogicalBlock::from_u32(le_u32(raw, disk_offset(offset))?);
     let raw_len = le_u16(
