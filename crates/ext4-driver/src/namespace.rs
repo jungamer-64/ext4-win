@@ -99,6 +99,15 @@ pub(crate) fn literal_dos(name: &Ext4Name) -> Option<ShortName> {
     }
 }
 
+/// A single Windows spelling and its validated ext4 encoding. The requested bytes
+/// remain available for insertion even when an insensitive search misses.
+pub(crate) struct ComponentLookup<'name> {
+    /// Comparison policy bound to the unmodified Windows name.
+    windows: WindowsNameLookup<'name>,
+    /// Exact bytes derived from that same name.
+    exact: Ext4Name,
+}
+
 /// Tries the parent's ext4 lookup first, including its own casefold rules. Only an allowed
 /// insensitive fallback scans visible names, then short aliases if no visible name matched.
 /// Each scan and final lookup use the same restart-local read pass.
@@ -107,10 +116,11 @@ pub(crate) fn literal_dos(name: &Ext4Name) -> Option<ShortName> {
 pub(crate) fn lookup_child(
     read: &mut impl CommittedReadPass,
     parent: DirectoryNodeId,
-    lookup: WindowsNameLookup<'_>,
+    component: &ComponentLookup<'_>,
     names: &NameIndex,
 ) -> DriverResult<ChildLookup> {
-    let exact = read.lookup_child(parent, &lookup.name().to_ext4()?)?;
+    let lookup = component.windows;
+    let exact = read.lookup_child(parent, &component.exact)?;
     if !matches!(exact, ChildLookup::NotFound) || matches!(lookup, WindowsNameLookup::Exact(_)) {
         return Ok(exact);
     }
