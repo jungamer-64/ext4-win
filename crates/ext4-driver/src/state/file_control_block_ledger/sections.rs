@@ -2,8 +2,8 @@
 
 use super::{
     DeferredStreamLease, FileControlBlock, FileControlBlockLedger, NodeStreamMetadata,
-    ReservedRetainedRecipient, StreamCacheLease, StreamMetadataUpdates, StreamProjectionFailure,
-    StreamProjectionOutcome, find_file_control_block_in_table,
+    ReservedRetainedRecipient, StreamCacheLease, StreamKey, StreamMetadataUpdates,
+    StreamProjectionFailure, StreamProjectionOutcome,
 };
 use crate::kernel::{
     fatal::KernelWideInconsistency,
@@ -611,10 +611,6 @@ impl FileControlBlockLedger {
     /// Rejects inconsistent reset or requester identities, duplicate live file updates and size
     /// changes the requester cannot cover. Propagates allocation, lease and size snapshot failures
     /// before submitting native gate work.
-    #[expect(
-        unsafe_code,
-        reason = "the ledger resource serializes FCB lookup and deferred-lease acquisition"
-    )]
     fn prepare_stream_size_changes(
         &self,
         updates: &StreamMetadataUpdates,
@@ -667,13 +663,11 @@ impl FileControlBlockLedger {
                     result = Err(DriverError::InternalInvariantViolation);
                     break;
                 }
-                let Some(fcb) = find_file_control_block_in_table(table, update.node()) else {
+                let Some((fcb_ref, state)) = table.entry_mut(StreamKey::Current(update.node()))
+                else {
                     continue;
                 };
-                let fcb_ref = unsafe {
-                    // SAFETY: The owning table retains this FCB while the resource is held.
-                    fcb.as_ref()
-                };
+                let fcb = NonNull::from(fcb_ref);
                 let current = match fcb_ref.observed_stream_sizes() {
                     Ok(current) => current,
                     Err(error) => {
@@ -695,7 +689,7 @@ impl FileControlBlockLedger {
                         break;
                     }
                 };
-                if let Err(error) = table.open_state_mut(fcb).acquire_deferred_lease() {
+                if let Err(error) = state.acquire_deferred_lease() {
                     result = Err(error);
                     break;
                 }
@@ -825,10 +819,6 @@ impl FileControlBlockLedger {
     /// # Errors
     ///
     /// Returns a native size snapshot failure or an ownership invariant error.
-    #[expect(
-        unsafe_code,
-        reason = "the ledger resource serializes FCB lookup while retained gates keep matched streams live"
-    )]
     fn prepared_stream_size_changes_match(
         &self,
         updates: &StreamMetadataUpdates,
@@ -850,14 +840,10 @@ impl FileControlBlockLedger {
             if !matches!(update.node(), NodeId::File(_)) || deletion == Some(update.node()) {
                 continue;
             }
-            let Some(fcb) = find_file_control_block_in_table(table, update.node()) else {
+            let Some(stream) = table.stream(StreamKey::Current(update.node())) else {
                 continue;
             };
-            let current = unsafe {
-                // SAFETY: The owning table retains this FCB while the ledger resource is held.
-                fcb.as_ref()
-            }
-            .observed_stream_sizes()?;
+            let current = stream.observed_stream_sizes()?;
             let Some(kind) =
                 StreamSizeChangeKind::select(update.node(), current, update.sizes(), intent)
             else {
@@ -895,10 +881,10 @@ impl FileControlBlockLedger {
         }
         let mut tables = self.lock.acquire();
         let table = &mut tables.table;
-        if find_file_control_block_in_table(table, node) != Some(fcb) {
-            return Err(DriverError::InternalInvariantViolation);
-        }
-        table.open_state_mut(fcb).acquire_deferred_lease()?;
+        table
+            .current_state_mut(node, fcb)
+            .ok_or(DriverError::InternalInvariantViolation)?
+            .acquire_deferred_lease()?;
         Ok(Some(StreamDeletionLease {
             check,
             stream: StreamCacheLease {
@@ -1021,10 +1007,11 @@ impl FileControlBlockLedger {
     ) -> DriverResult<Option<StreamPublicationLease>> {
         let mut tables = self.lock.acquire();
         let table = &mut tables.table;
-        let Some(fcb) = find_file_control_block_in_table(table, node) else {
+        let Some((stream, state)) = table.entry_mut(StreamKey::Current(node)) else {
             return Ok(None);
         };
-        table.open_state_mut(fcb).acquire_deferred_lease()?;
+        state.acquire_deferred_lease()?;
+        let fcb = NonNull::from(stream);
         Ok(Some(StreamPublicationLease {
             retained: DeferredStreamLease {
                 owner: NonNull::from(self),

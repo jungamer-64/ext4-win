@@ -325,10 +325,7 @@ impl FcbRegistry {
     reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
 )]
 mod index_tests {
-    use super::super::{
-        FileControlBlockLedger, StagedNodeStreamMetadata, StreamKey,
-        find_file_control_block_in_table,
-    };
+    use super::super::{FileControlBlockLedger, StagedNodeStreamMetadata, StreamKey};
     use super::*;
     use crate::kernel::{
         operational_trace::OperationalTrace,
@@ -482,7 +479,7 @@ mod index_tests {
             .try_push_owned(second)
             .map_err(|failure| failure.into_parts().0)?;
         assert_eq!(
-            find_file_control_block_in_table(&table, node),
+            table.stream(StreamKey::Current(node)).map(NonNull::from),
             Some(second_pointer)
         );
         assert_eq!(
@@ -490,6 +487,7 @@ mod index_tests {
             Err(DriverError::FileClosed)
         );
         assert_eq!(table.current_node(second_pointer), Ok(node));
+        assert!(table.current_state_mut(node, first_pointer).is_none());
         // A current-node mutation must leave the retired allocation's state intact.
         let (_, state) = table
             .entry_mut(StreamKey::Current(node))
@@ -515,14 +513,14 @@ mod index_tests {
             .try_push_owned(third)
             .map_err(|failure| failure.into_parts().0)?;
         assert_eq!(
-            find_file_control_block_in_table(&table, node),
+            table.stream(StreamKey::Current(node)).map(NonNull::from),
             Some(third_pointer)
         );
         drop(table.swap_remove(0));
         assert_eq!(table.pointer_index(first_pointer), None);
         assert_eq!(table.pointer_index(third_pointer), Some(0));
         assert_eq!(
-            find_file_control_block_in_table(&table, node),
+            table.stream(StreamKey::Current(node)).map(NonNull::from),
             Some(third_pointer)
         );
 

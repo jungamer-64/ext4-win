@@ -1118,7 +1118,7 @@ impl FileControlBlockLedger {
         let result = {
             let mut tables = self.lock.acquire();
             let table = &mut tables.table;
-            if find_file_control_block_in_table(table, node).is_some() {
+            if table.node_index(node).is_some() {
                 discarded = Some(candidate);
                 Err(DriverError::InternalInvariantViolation)
             } else {
@@ -1809,10 +1809,9 @@ impl FileControlBlockLedger {
     ) -> DriverResult<StreamRelocationLease> {
         let mut tables = self.lock.acquire();
         let table = &mut tables.table;
-        if find_file_control_block_in_table(table, NodeId::File(file)) != Some(fcb) {
-            return Err(DriverError::FileClosed);
-        }
-        let state = table.open_state_mut(fcb);
+        let state = table
+            .current_state_mut(NodeId::File(file), fcb)
+            .ok_or(DriverError::FileClosed)?;
         let lifetime = state.lifetime.with_additional_deferred_lease()?;
         state.cluster_mobility.begin_move()?;
         state.lifetime = lifetime;
@@ -1844,10 +1843,10 @@ impl FileControlBlockLedger {
         }
         let mut tables = self.lock.acquire();
         let table = &mut tables.table;
-        if find_file_control_block_in_table(table, node) != Some(fcb) {
-            return Err(DriverError::InternalInvariantViolation);
-        }
-        table.open_state_mut(fcb).acquire_deferred_lease()?;
+        table
+            .current_state_mut(node, fcb)
+            .ok_or(DriverError::InternalInvariantViolation)?
+            .acquire_deferred_lease()?;
         Ok(StreamCacheLease {
             retained: DeferredStreamLease {
                 owner: NonNull::from(self),
@@ -2600,6 +2599,17 @@ impl FcbRegistry {
             &mut *stream.open_state.get()
         };
         Some((stream, state))
+    }
+
+    /// A stream retained across suspension may no longer own the current
+    /// allocation. Bind the mutation to both identities under this guard.
+    fn current_state_mut(
+        &mut self,
+        node: NodeId,
+        expected: NonNull<FileControlBlock>,
+    ) -> Option<&mut FileControlBlockOpenState> {
+        let (stream, state) = self.entry_mut(StreamKey::Current(node))?;
+        (NonNull::from(stream) == expected).then_some(state)
     }
 
     /// A retained owner losing its registry membership is a lifetime violation.

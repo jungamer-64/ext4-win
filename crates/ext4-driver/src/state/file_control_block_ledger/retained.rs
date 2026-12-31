@@ -522,14 +522,16 @@ impl FileControlBlockLedger {
         if table.retained.owns_unlinked_inode(node.inode()) {
             return Err(DriverError::FileClosed);
         }
-        let fcb =
-            super::find_file_control_block_in_table(table, node).ok_or(DriverError::FileClosed)?;
-        if !origin.matches_allocation(node, table.resident(fcb).allocation_generation()) {
+        let (stream, state) = table
+            .entry(super::StreamKey::Current(node))
+            .ok_or(DriverError::FileClosed)?;
+        if !origin.matches_allocation(node, stream.allocation_generation()) {
             return Err(DriverError::FileClosed);
         }
+        let fcb = NonNull::from(stream);
         // Another name can admit a handle between disposition and Cleanup. Only the
         // last-link transaction needs a closed cohort at the point it reserves ownership.
-        if !table.open_state(fcb).retained_cohort_ready() {
+        if !state.retained_cohort_ready() {
             return Err(DriverError::ShareAccessConflict);
         }
         let wake = self.acquire_reactor_wake()?;
