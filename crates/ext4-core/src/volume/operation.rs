@@ -1,6 +1,5 @@
 //! Completion-driven reads with current metadata and revalidated inode dependencies.
 
-use crate::disk::storage::OperationDevice;
 use crate::disk_format::acl::Ext4Access;
 use crate::disk_format::inode::{Ext4Security, Ext4Timestamp, FileOffset, InodeId, ReadBytes};
 use crate::disk_format::name::Ext4Name;
@@ -620,9 +619,8 @@ impl<'storage, 'epoch, Pass: ReadSource<'storage, 'epoch>> CommittedReadPass for
 
     fn lookup_child(&mut self, parent: DirectoryNodeId, name: &Ext4Name) -> Result<ChildLookup> {
         self.observe_directory(parent)?;
-        let parent = self.parts().0.load_directory(parent)?;
         let (view, crypto) = self.parts();
-        view.lookup_child(&parent, name, crypto)
+        view.lookup_child(parent, name, crypto)
     }
 }
 
@@ -896,12 +894,7 @@ impl MutationResolveReady {
         {
             return Err(Error::StaleReadContext);
         }
-        let device = OperationDevice::with_overlay(
-            &mut self.0.filesystem,
-            epoch,
-            Some(cache.into_block_access()),
-        );
-        let mut view = EpochReadView::committed(device, epoch);
+        let mut view = EpochReadView::cached(&mut self.0.filesystem, cache);
         Ok(open(&mut EpochReadPass {
             quota_visibility: epoch.quota_visibility,
             view: &mut view,
@@ -926,13 +919,8 @@ impl MutationResolveReady {
         let epoch = cache.epoch();
         epoch.require_writable()?;
         self.enter_epoch(&cache, context.versions)?;
-        let device = OperationDevice::with_overlay(
-            &mut self.0.filesystem,
-            epoch,
-            Some(cache.into_block_access()),
-        );
         Ok(MutationResolvePass::begin(
-            EpochReadView::resolving(device, epoch, &mut self.0.dependencies),
+            EpochReadView::resolving(&mut self.0.filesystem, cache, &mut self.0.dependencies),
             now,
             crypto,
             context.exclusions,

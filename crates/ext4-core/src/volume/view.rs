@@ -86,18 +86,6 @@ impl<'storage, 'epoch> EpochReadView<'storage, 'epoch> {
         }
     }
 
-    /// Builds a view for one mutation pass whose payload reads can outlive its epoch.
-    pub(super) fn resolving(
-        device: OperationDevice<'storage>,
-        epoch: &'epoch CommittedEpoch,
-        dependencies: &'storage mut Vec<MutationResource>,
-    ) -> Self {
-        Self {
-            origin: ViewOrigin::Resolving(epoch, Some(dependencies)),
-            ..Self::committed(device, epoch)
-        }
-    }
-
     /// Borrows validated mount-private metadata before the first live epoch exists.
     pub(super) const fn recovery(
         device: OperationDevice<'storage>,
