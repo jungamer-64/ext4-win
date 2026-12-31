@@ -178,6 +178,8 @@ jobs:
           - single-cached
           - single-direct
           - single-unbuffered
+          - overlap-unbuffered
+          - overlap-direct
           - files-1024-unbuffered
           - files-1024-cached
           - files-1024-direct

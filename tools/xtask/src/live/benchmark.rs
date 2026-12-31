@@ -35,6 +35,8 @@ enum Handles {
 pub(super) enum Dataset {
     /// One contiguous inode shared by every worker.
     Single,
+    /// One inode with the same sixteen hot blocks for every worker.
+    Overlap,
     /// 1,024 contiguous inodes.
     Files1024,
     /// 8,192 contiguous inodes.
@@ -46,7 +48,7 @@ impl Dataset {
     /// Directory containing the independent seed files for this dataset.
     const fn directory(self) -> &'static str {
         match self {
-            Self::Single => "single",
+            Self::Single | Self::Overlap => "single",
             Self::Fragmented => "fragmented",
             Self::Files1024 | Self::Files8192 => "files",
         }
@@ -101,7 +103,7 @@ impl Dataset {
     /// File count and presence of an unwritten gap between initialized blocks.
     const fn geometry(self) -> (usize, bool) {
         match self {
-            Self::Single => (1, false),
+            Self::Single | Self::Overlap => (1, false),
             Self::Files1024 => (1024, false),
             Self::Files8192 => (8192, false),
             Self::Fragmented => (64, true),
@@ -156,9 +158,17 @@ impl Case {
     }
 
     /// Every part under its command-line name.
-    const NAMES: [(&'static str, Self); 12] = [
+    const NAMES: [(&'static str, Self); 14] = [
         ("layout", Self::Layout),
         ("development", Self::Development),
+        (
+            "overlap-unbuffered",
+            Self::Random(Dataset::Overlap, TransferMode::Unbuffered),
+        ),
+        (
+            "overlap-direct",
+            Self::Random(Dataset::Overlap, TransferMode::Direct),
+        ),
         (
             "single-unbuffered",
             Self::Random(Dataset::Single, TransferMode::Unbuffered),
@@ -233,7 +243,7 @@ enum Workload {
     /// Seven reads followed by three writes per ten operations.
     Mixed,
 }
-/// One repeatable performance case, with independent files assigned to workers.
+/// One repeatable performance case with explicit block sharing and handle lifetimes.
 #[derive(Clone, Copy, Debug, Serialize)]
 struct Profile {
     /// Distinct inodes in the active set.
@@ -409,11 +419,11 @@ fn transfer(file: &File, bytes: &mut [u8], offset: u64, write: bool) -> io::Resu
     Ok(())
 }
 
-/// Selects disjoint block coordinates for workers sharing the single control inode.
+/// Interleaves the single-inode control while keeping shared hot blocks at identical offsets.
 /// # Errors
 /// Returns trace-coordinate overflow.
 fn trace_offset(profile: Profile, worker: usize, block: usize) -> io::Result<u64> {
-    let logical = if profile.files == 1 {
+    let logical = if matches!(profile.dataset, Dataset::Single) {
         block
             .checked_mul(profile.workers)
             .and_then(|block| block.checked_add(worker))
@@ -431,7 +441,7 @@ fn trace_offset(profile: Profile, worker: usize, block: usize) -> io::Result<u64
         .ok_or_else(|| io::Error::other("offset overflow"))
 }
 
-/// Owns one disjoint inode set, verifies every observed block, and restores the fixture.
+/// Verifies observed data and restores the fixture once all participants have flushed.
 /// # Errors
 /// Returns allocation, native operation, data mismatch, flush or explicit close failures.
 fn worker(
@@ -454,6 +464,7 @@ fn worker(
     } else {
         16_usize
     };
+    let overlap = matches!(profile.dataset, Dataset::Overlap);
     let directory = profile.dataset.directory();
     let paths: Vec<PathBuf> = ids
         .iter()
@@ -569,7 +580,9 @@ fn worker(
                 Workload::Write => true,
                 Workload::Mixed => operation % 10 >= 7,
             };
-            let next = u64::try_from(operation)
+            // Concurrent writers agree on one payload per block. A reader may see
+            // the seed until it first observes or completes a write to that block.
+            let next = u64::try_from(if overlap { block } else { operation })
                 .map_err(io::Error::other)?
                 .checked_add(1)
                 .ok_or_else(|| io::Error::other("stamp overflow"))?;
@@ -605,9 +618,15 @@ fn worker(
             if write {
                 *stamp = next;
             } else if buffer != expected {
-                return Err(io::Error::other(
-                    "random read differs from independent trace",
-                ));
+                if overlap && *stamp == 0 && matches!(profile.workload, Workload::Mixed) {
+                    stamp_header(&mut expected, id, next)?;
+                    *stamp = next;
+                }
+                if buffer != expected {
+                    return Err(io::Error::other(
+                        "random read differs from independent trace",
+                    ));
+                }
             }
         }
         let completed = Instant::now();
@@ -630,7 +649,16 @@ fn worker(
         }
         let flushed = Instant::now();
         participant.flushed();
-        for (selected, path) in paths.iter().enumerate() {
+        // Only one participant may restore shared blocks. Require full coverage
+        // before doing so instead of silently skipping an unobserved block.
+        if overlap
+            && worker == 0
+            && !matches!(profile.workload, Workload::Read)
+            && stamps.contains(&0)
+        {
+            return Err(io::Error::other("incomplete shared write trace"));
+        }
+        for (selected, path) in paths.iter().enumerate().filter(|_| !overlap || worker == 0) {
             let file = open(path, profile.mode)?;
             let validation = (|| {
                 for block in 0..blocks {
@@ -906,6 +934,23 @@ mod tests {
                     .count(),
                 1227
             );
+            let shared = Profile {
+                dataset: Dataset::Overlap,
+                workers: 2,
+                ..profile
+            };
+            let barriers = TraceBarriers {
+                start: Barrier::new(2),
+                finish: Barrier::new(2),
+                flushed: Barrier::new(2),
+            };
+            std::thread::scope(|scope| -> io::Result<()> {
+                let peer = scope.spawn(|| worker(&dir, shared, 1, &barriers));
+                worker(&dir, shared, 0, &barriers)?;
+                peer.join()
+                    .map_err(|_| io::Error::other("shared trace panicked"))??;
+                Ok(())
+            })?;
             let mut block = vec![0; TRANSFER];
             seed(&mut block)?;
             let restored = fs::read(dir.join("single/file-00000"))?;

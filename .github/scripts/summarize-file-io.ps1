@@ -93,8 +93,8 @@ foreach ($location in $locations) {
         foreach ($sample in $samples) {
             $m = $sample.measurement
             $p = $m.profile
-            $dataset = @{ Single = 'single'; Files1024 = 'files-1024'; Files8192 = 'files-8192'; Fragmented = 'fragmented' }
-            $files = @{ Single = 1; Files1024 = 1024; Files8192 = 8192; Fragmented = 64 }
+            $dataset = @{ Single = 'single'; Overlap = 'overlap'; Files1024 = 'files-1024'; Files8192 = 'files-8192'; Fragmented = 'fragmented' }
+            $files = @{ Single = 1; Overlap = 1; Files1024 = 1024; Files8192 = 8192; Fragmented = 64 }
             if ($sample.transfer_bytes -ne 4096 -or $sample.operations_per_worker -ne 4096 -or
                 $p.files -ne $files[$p.dataset] -or "$($dataset[$p.dataset])-$($p.mode)" -ne $Case -or
                 $p.workers -notin 1,8,32 -or $p.handles -cnotin 'Retained','Reopened' -or $p.workload -cnotin 'Read','Write','Mixed') {
