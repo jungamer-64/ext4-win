@@ -36,10 +36,12 @@ fn execute(arguments: Vec<String>) -> io::Result<()> {
         [command, program, arguments @ ..] if command == "timed-command" => {
             timed_command(program, arguments)
         }
-        [command, root] if command == "live-random-files" => random_files(Path::new(root)),
+        [command, root, dataset] if command == "live-random-files" => {
+            random_files(Path::new(root), dataset)
+        }
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "ext4-fixture <populate-mounted ROOT COUNT NAME_BYTES|encryption-namespace IMAGE PATH...|live-directory MOUNT_ROOT|live-random-files MOUNT_ROOT|timed-command PROGRAM ARGUMENT...>",
+            "ext4-fixture <populate-mounted ROOT COUNT NAME_BYTES|encryption-namespace IMAGE PATH...|live-directory MOUNT_ROOT|live-random-files MOUNT_ROOT DATASET|timed-command PROGRAM ARGUMENT...>",
         )),
     }
 }
@@ -63,19 +65,28 @@ fn timed_command(program: &str, arguments: &[String]) -> io::Result<()> {
 /// # Errors
 /// Returns creation, write or ownership failures. The caller discards the image after partial
 /// population.
-fn random_files(root: &Path) -> io::Result<()> {
+fn random_files(root: &Path, dataset: &str) -> io::Result<()> {
+    // Directory occupancy affects lookup and creation even for an untouched sibling.
+    // Sparse files end with a gap, with enough extents to span multiple leaves.
+    let population = match dataset {
+        "empty" => None,
+        "single" => Some(("single", 1, 512, 4096)),
+        "files-1024" => Some(("files", 1024, 16, 4096)),
+        "files-8192" => Some(("files", 8192, 16, 4096)),
+        "fragmented" => Some(("fragmented", 64, 512, 8192)),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unknown file population",
+            ));
+        }
+    };
     let root = root.join("live-ci").join("random-io");
     let payload: Vec<_> = (0_usize..4096)
         .map(|position| u8::try_from(position % 251).map_err(io::Error::other))
         .collect::<io::Result<_>>()?;
     fs::create_dir(&root)?;
-    for (name, count, blocks, stride) in [
-        ("files", 8192, 16, 4096),
-        ("single", 1, 512, 4096),
-        // The hole after every block keeps each one in its own extent, and 512 extents exceed
-        // one extent-tree leaf.
-        ("fragmented", 64, 512, 8192),
-    ] {
+    if let Some((name, count, blocks, stride)) = population {
         let directory = root.join(name);
         fs::create_dir(&directory)?;
         for index in 0..count {

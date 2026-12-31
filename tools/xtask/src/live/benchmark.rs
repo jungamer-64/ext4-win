@@ -122,6 +122,17 @@ pub(super) enum Case {
     Random(Dataset, TransferMode),
 }
 impl Case {
+    /// Selects the independent Linux population before any Windows handles are opened.
+    pub(super) const fn population(self) -> &'static str {
+        match self {
+            Self::Layout | Self::Development => "empty",
+            Self::Random(Dataset::Single | Dataset::Overlap, _) => "single",
+            Self::Random(Dataset::Files1024, _) => "files-1024",
+            Self::Random(Dataset::Files8192, _) => "files-8192",
+            Self::Random(Dataset::Fragmented, _) => "fragmented",
+        }
+    }
+
     /// Replays identical workers and verification for each filesystem.
     /// # Errors
     /// Rejects duplicate reports or incomplete workload execution.

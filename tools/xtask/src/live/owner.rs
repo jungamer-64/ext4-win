@@ -1001,8 +1001,14 @@ chown 1000:100 shared/own"#,
             mount,
         ])?;
     }
-    if matches!(workload, LiveWorkload::FileIo(_)) {
-        wsl_words(&["--exec", helper, "live-random-files", mount])?;
+    if let LiveWorkload::FileIo(case) = workload {
+        wsl_words(&[
+            "--exec",
+            helper,
+            "live-random-files",
+            mount,
+            case.population(),
+        ])?;
     }
     wsl_words(&["--exec", "umount", mount])?;
     wsl_words(&["--exec", "e2fsck", "-fn", target])?;
