@@ -6,7 +6,7 @@ use crate::kernel::configuration_registry::{
 use crate::kernel::status::{DriverError, DriverResult};
 use crate::memory::{DriverVec, ShortLock};
 use alloc::vec::Vec;
-use core::cell::Cell;
+use core::cell::RefCell;
 use core::sync::atomic::{AtomicPtr, Ordering};
 use ext4_core::FilesystemUuid;
 use ext4_security::{IdentityMap, MappingReply, MappingSnapshot, PublicationOutcome, Replacement};
@@ -130,13 +130,22 @@ impl IdentitySlot {
         });
     }
 }
+/// An encoded mode is meaningful only within the exact mapping that resolved
+/// its principals. Replacing this pin retires both together, even at equal generation.
+struct PinnedMapping {
+    /// The mount owns this reference independently of admitted operations.
+    snapshot: IdentitySnapshot,
+    /// Only a complete, ACL-free projection can be identified by inode security alone.
+    mode: Option<(ext4_core::Ext4Security, ext4_security::Descriptor)>,
+}
+
 /// One immutable table retained by the sole mounted actor between admissions.
 /// Control workers publish independently and never access this actor's local pin.
 pub(crate) struct MountedIdentity {
     /// The UUID slot outlives all captures from this mount.
     slot: Shared<IdentitySlot>,
     /// Empty until the first request needs a mapping.
-    pinned: Cell<Option<IdentitySnapshot>>,
+    pinned: RefCell<Option<PinnedMapping>>,
 }
 
 impl core::fmt::Debug for MountedIdentity {
@@ -234,7 +243,7 @@ impl IdentityDirectory {
     pub(crate) fn mount(&mut self, uuid: FilesystemUuid) -> DriverResult<MountedIdentity> {
         Ok(MountedIdentity {
             slot: self.binding(uuid)?,
-            pinned: Cell::new(None),
+            pinned: RefCell::new(None),
         })
     }
 
