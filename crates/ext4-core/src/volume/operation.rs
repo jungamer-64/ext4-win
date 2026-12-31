@@ -714,11 +714,14 @@ impl EpochReadOperation {
             self.observed.retain_directory(directory);
         }
         event.accept(&mut self.filesystem)?;
-        if !context.versions.revalidate_read(&self.observed) {
-            return Err(Error::ReadConflict);
-        }
         let stamp = context.cache.stamp();
         if self.metadata_stamp != Some(stamp) {
+            // The coordinator admits only its current mount and sequence. Resource
+            // publication (including key changes) always advances that sequence.
+            // Forked entry projections start without a stamp and must validate once.
+            if !context.versions.revalidate_read(&self.observed) {
+                return Err(Error::ReadConflict);
+            }
             let epoch = context.cache.epoch();
             self.filesystem
                 .refresh_metadata(stamp, |admitted, offset, length| {

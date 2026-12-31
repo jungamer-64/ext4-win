@@ -1043,12 +1043,15 @@ impl ReadObservations {
     pub(super) fn include(
         &mut self,
         resource: MutationResource,
-        version: ResourceVersion,
+        version: impl FnOnce() -> ResourceVersion,
     ) -> Result<()> {
         if self.entries().any(|entry| entry.resource == resource) {
             return Ok(());
         }
-        let entry = ObservedResourceVersion { resource, version };
+        let entry = ObservedResourceVersion {
+            resource,
+            version: version(),
+        };
         if let Some(slot) = self.inline.iter_mut().find(|slot| slot.is_none()) {
             *slot = Some(entry);
         } else {
@@ -1074,7 +1077,7 @@ impl ReadObservations {
                 || entry.resource == MutationResource::inode(node.inode())
                 || entry.resource == MutationResource::KEY_SET
         }) {
-            observed.include(entry.resource, entry.version)?;
+            observed.include(entry.resource, || entry.version)?;
         }
         Ok(observed)
     }
@@ -1579,9 +1582,9 @@ mod tests {
             observed.include(committed, ResourceVersion(1))?;
             observed.include(initial, ResourceVersion::INITIAL)?;
             let mut affected_read = ReadObservations::new();
-            affected_read.include(committed, ResourceVersion(1))?;
+            affected_read.include(committed, || ResourceVersion(1))?;
             let mut unrelated_read = ReadObservations::new();
-            unrelated_read.include(unrelated, ResourceVersion(1))?;
+            unrelated_read.include(unrelated, || ResourceVersion(1))?;
             let publication = coordinator.prepare_version_publication(&observed)?;
             assert_eq!(coordinator.resource_versions.slots.len(), 16384);
             assert_eq!(coordinator.resource_versions.occupied, 8192);

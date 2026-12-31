@@ -162,7 +162,7 @@ impl<'storage, 'epoch> EpochReadView<'storage, 'epoch> {
         match &mut self.origin {
             ViewOrigin::Reading(_, observation) => observation
                 .observed
-                .include(resource, observation.versions.version(resource))?,
+                .include(resource, || observation.versions.version(resource))?,
             ViewOrigin::Resolving(_, Some(dependencies)) => {
                 if !dependencies.contains(&resource) {
                     dependencies.try_push(resource)?;
