@@ -31,6 +31,27 @@ use super::reactor::{CompletionReactor, PassiveContinuation};
 #[cfg(not(test))]
 use super::scheduler::SlotId;
 
+/// Cleanup always releases the private cache map. Failure to prepare lock
+/// release still permits independent cache teardown on the retained file.
+#[derive(Debug)]
+pub(crate) enum HandleRelease {
+    /// One stream lease spans byte locks, oplock cleanup and cache teardown.
+    LocksAndCache(super::CleanupOplock),
+    /// Lock preparation already failed and the actor retained the first error.
+    CacheOnly(FileObjectCacheLease),
+}
+
+impl HandleRelease {
+    /// # Errors
+    /// Rejects another FILE_OBJECT. A lock failure takes precedence over cache failure.
+    pub(crate) fn execute(self, active: &super::ActiveIrp<'_>) -> DriverResult<()> {
+        match self {
+            Self::LocksAndCache(cleanup) => cleanup.execute(active),
+            Self::CacheOnly(cache) => cache.uninitialize(active.current_stack()?.file_object()?),
+        }
+    }
+}
+
 /// One captured native call whose resource lease owns every identity through worker completion.
 #[derive(Debug)]
 pub(crate) enum PassiveWork {
@@ -575,25 +596,11 @@ impl PassiveWork {
             Self::PrepareRelocation { stream } => {
                 PassiveWorkCompletion::PrepareRelocation(stream.execute())
             }
-            Self::ReleaseHandle {
-                oplock,
-                cache,
-                mut owned,
-            } => {
-                let oplock = oplock.map_or(Ok(()), |check| {
-                    owned
-                        .request()
-                        .with_active(|active| check.execute(active.irp))
-                });
-                let cache = cache.map_or(Ok(()), |file_object| {
-                    owned.request().with_active(|active| {
-                        file_object.uninitialize(active.current_stack()?.file_object()?)
-                    })
-                });
-                PassiveWorkCompletion::ReleaseHandle {
-                    owned,
-                    result: oplock.and(cache),
-                }
+            Self::ReleaseHandle { release, mut owned } => {
+                let result = owned
+                    .request()
+                    .with_active(|active| release.execute(active));
+                PassiveWorkCompletion::ReleaseHandle { owned, result }
             }
         }
     }
@@ -843,6 +850,10 @@ impl PassiveWorkEnvelope {
     }
 
     /// Consumes ordinary work before submission; finalization reserves are non-cancellable.
+    #[expect(
+        clippy::boxed_local,
+        reason = "cancellation consumes the bound worker allocation and drops its IO_WORKITEM and rundown lease in place without moving the envelope onto the kernel stack"
+    )]
     pub(super) fn cancel_before_queue(
         mut envelope: Box<Self>,
     ) -> (PassiveWork, PassiveContinuation) {

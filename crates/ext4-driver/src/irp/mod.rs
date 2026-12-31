@@ -55,7 +55,7 @@ pub(crate) use oplock::{
     AtomicOplockReservation, CleanupOplock, NamespaceOplockPlan, NamespaceOplockRequirement,
     NamespaceParentOplockEffect, OplockCheck, OplockContinuation,
 };
-pub(crate) use passive::{PassiveWork, PassiveWorkCompletion};
+pub(crate) use passive::{HandleRelease, PassiveWork, PassiveWorkCompletion};
 pub(crate) use reactor::CompletionReactor;
 pub(crate) use stack::*;
 

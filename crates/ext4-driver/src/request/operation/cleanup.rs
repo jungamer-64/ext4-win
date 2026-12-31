@@ -148,23 +148,28 @@ impl CleanupOperation {
         mut owned: OwnedIrp,
         access: &mut MountedVolumeAccess<'_>,
     ) -> OperationTransition {
-        let prepared = Self::prepare_oplock(&mut owned, access);
-        let oplock = self.retain_prepared(prepared).map(|prepared| {
-            match prepared.exclusion {
-                CleanupGrantExclusion::Reserved(mutation) => self.mutation = Some(mutation),
-                CleanupGrantExclusion::Rejected(error) => self.record_failure(Err(error)),
+        let release = match Self::prepare_oplock(&mut owned, access) {
+            Ok(Some(prepared)) => {
+                match prepared.exclusion {
+                    CleanupGrantExclusion::Reserved(mutation) => self.mutation = Some(mutation),
+                    CleanupGrantExclusion::Rejected(error) => self.record_failure(Err(error)),
+                }
+                crate::irp::HandleRelease::LocksAndCache(prepared.check)
             }
-            prepared.check
-        });
-        let prepared =
-            crate::request::file_info::prepare_cleanup_cache_lease(owned.request(), access);
-        let cache = self.retain_prepared(prepared);
-        if oplock.is_none() && cache.is_none() {
-            return self.release(owned, access);
-        }
+            Ok(None) => return self.release(owned, access),
+            Err(error) => {
+                self.record_failure(Err(error));
+                let prepared =
+                    crate::request::file_info::prepare_cleanup_cache_lease(owned.request(), access);
+                let Some(cache) = self.retain_prepared(prepared) else {
+                    return self.release(owned, access);
+                };
+                crate::irp::HandleRelease::CacheOnly(cache)
+            }
+        };
         self.state = CleanupState::ReleasingNative;
         OperationTransition::SubmitPassiveWork {
-            work: crate::irp::PassiveWork::release_handle(oplock, cache, owned),
+            work: crate::irp::PassiveWork::ReleaseHandle { release, owned },
             suspended: self,
         }
     }

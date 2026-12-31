@@ -849,6 +849,15 @@ fn raw_transfer_checks_sector_geometry_selected_extent_and_checked_offsets() {
     );
 }
 
+fn with_active_file_object<R>(
+    file: &mut wdk_sys::FILE_OBJECT,
+    operation: impl for<'view> FnOnce(ActiveFileObject<'view>) -> Result<R, DriverError>,
+) -> Result<R, DriverError> {
+    with_active_irp(file, |active| {
+        operation(active.current_stack()?.file_object()?)
+    })
+}
+
 /// Runs one decoder against a FILE_OBJECT whose lifetime is owned by an active test IRP.
 /// # Errors
 ///
@@ -857,9 +866,9 @@ fn raw_transfer_checks_sector_geometry_selected_extent_and_checked_offsets() {
     unsafe_code,
     reason = "the helper wraps stack-local device and FILE_OBJECT fixtures as the raw kernel handles an active operation consumes"
 )]
-fn with_active_file_object<R>(
+fn with_active_irp<R>(
     file: &mut wdk_sys::FILE_OBJECT,
-    operation: impl for<'view> FnOnce(ActiveFileObject<'view>) -> Result<R, DriverError>,
+    operation: impl FnOnce(&crate::irp::ActiveIrp<'_>) -> Result<R, DriverError>,
 ) -> Result<R, DriverError> {
     let mut device = wdk_sys::DEVICE_OBJECT::default();
     let mut stack = wdk_sys::IO_STACK_LOCATION {
@@ -879,7 +888,7 @@ fn with_active_file_object<R>(
             core::ptr::from_mut(&mut irp),
         )?
     };
-    received.with_active(|active| operation(active.current_stack()?.file_object()?))
+    received.with_active(|active| operation(active))
 }
 
 /// Builds an isolated FCB for tests that exercise only immutable data-plane fields.
@@ -1975,40 +1984,37 @@ fn private_cache_teardown_requires_the_retained_file_object() -> Result<(), Driv
     )?;
     let mut ledger = FileControlBlockLedger::try_new()?;
     let volume = NonNull::<VolumeControlBlock>::dangling();
-    let fcb = ledger.staged_file_control_block(
-        volume,
-        &volume_stream,
-        super::StagedNodeStreamMetadata {
-            node: NodeId::Directory(DirectoryNodeId::ROOT),
-            generation: ext4_core::InodeGeneration::from_u32(0),
-            sizes: crate::kernel::stream::StreamSizes::EMPTY,
-        },
-        crate::kernel::operational_trace::OperationalTrace::host_test(),
-    )?;
-    let fcb_pointer = NonNull::from(fcb.as_ref().get_ref());
-    let header = fcb.stream_header().as_ptr();
-    let sections = fcb.stream_section_objects()?.as_ptr();
-    ledger
-        .tables_mut()
-        .table
-        .try_push_owned(fcb)
-        .map_err(|failure| failure.into_parts().0)?;
-    let mut retained = file_object_with_contexts(header, core::ptr::null_mut());
-    retained.SectionObjectPointer = sections;
-    let mut other = file_object_with_contexts(header, core::ptr::null_mut());
-    other.SectionObjectPointer = sections;
-    let lease = with_active_file_object(&mut retained, |active| {
-        ledger.acquire_file_object_cache_lease(active, volume)
-    })?;
-    assert_eq!(
-        with_active_file_object(&mut other, |active| lease.uninitialize(active)),
-        Err(DriverError::InternalInvariantViolation)
-    );
-    assert_eq!(
-        with_active_file_object(&mut retained, |active| lease.uninitialize(active)),
-        Ok(())
-    );
-    drop(lease);
+    let (fcb_pointer, mut retained) = stage_cache_stream(&mut ledger, volume, &volume_stream)?;
+    let mut other = file_object_with_contexts(retained.FsContext, core::ptr::null_mut());
+    other.SectionObjectPointer = retained.SectionObjectPointer;
+    let prepare = |file: &mut wdk_sys::FILE_OBJECT| {
+        with_active_irp(file, |active| {
+            let object = active.current_stack()?.file_object()?;
+            Ok([
+                crate::irp::HandleRelease::LocksAndCache(crate::irp::CleanupOplock::new(
+                    ledger.acquire_oplock_stream_lease(object, volume)?,
+                    CreateDeletion::Retain,
+                    object.address(),
+                    active.requestor_process()?,
+                )),
+                crate::irp::HandleRelease::CacheOnly(
+                    ledger.acquire_file_object_cache_lease(object, volume)?,
+                ),
+            ])
+        })
+    };
+    for release in prepare(&mut retained)? {
+        assert_eq!(
+            with_active_irp(&mut other, |active| release.execute(active)),
+            Err(DriverError::InternalInvariantViolation)
+        );
+    }
+    for release in prepare(&mut retained)? {
+        assert_eq!(
+            with_active_irp(&mut retained, |active| release.execute(active)),
+            Ok(())
+        );
+    }
     ledger.close(fcb_pointer);
     assert!(ledger.is_empty());
     Ok(())

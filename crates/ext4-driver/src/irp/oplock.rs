@@ -321,6 +321,21 @@ impl CleanupOplock {
             requestor,
         }
     }
+    /// Retains the same stream until all three native releases return. Cache
+    /// teardown is mandatory even when FsRtl rejects a lock release.
+    /// # Errors
+    /// Rejects a different file before touching the stream. Reports the lock error
+    /// first, or the cache status if both lock releases succeeded.
+    pub(super) fn execute(self, active: &super::ActiveIrp<'_>) -> Result<(), DriverError> {
+        let file = active.current_stack()?.file_object()?;
+        if file.address() != self.file {
+            return Err(DriverError::InternalInvariantViolation);
+        }
+        let locks = self.release_locks(active.irp);
+        let cache = self.stream.stream_context().uninitialize_cache_map(file);
+        locks.and(cache)
+    }
+
     /// Releases byte-range locks, then runs oplock cleanup even if unlocking failed. The
     /// worker keeps completion authority and continues with the cache-map release.
     /// # Errors
@@ -333,7 +348,7 @@ impl CleanupOplock {
             reason = "the passive envelope retains both the cleanup IRP and exact stream through this synchronous call"
         )
     )]
-    pub(super) fn execute(self, irp: NonNull<wdk_sys::IRP>) -> Result<(), DriverError> {
+    fn release_locks(&self, irp: NonNull<wdk_sys::IRP>) -> Result<(), DriverError> {
         let unlocked = self
             .stream
             .stream_context()
