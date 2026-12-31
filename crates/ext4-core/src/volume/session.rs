@@ -163,8 +163,8 @@ pub struct ObservedResourceVersionSet {
     pub(super) mount: MountIdentity,
     /// FIFO ticket retained across version-mismatch re-resolution.
     ticket: u64,
-    /// Unique resources in discovery order.
-    entries: Vec<ObservedResourceVersion>,
+    /// Unique claims ordered by resource identity.
+    entries: Vec<ObservedIntent>,
 }
 
 impl ObservedResourceVersionSet {
@@ -199,22 +199,6 @@ impl ObservedResourceVersionSet {
         self.ticket
     }
 
-    /// Returns true when both sets describe the same resources, independent of discovery order.
-    pub fn has_same_resources(&self, other: &Self) -> bool {
-        self.mount == other.mount
-            && self.entries.len() == other.entries.len()
-            && self.entries.iter().all(|left| {
-                other
-                    .entries
-                    .iter()
-                    .any(|right| right.resource == left.resource)
-            })
-    }
-
-    /// Iterates opaque resources for scheduler intent acquisition.
-    pub fn resources(&self) -> impl ExactSizeIterator<Item = MutationResource> + '_ {
-        self.entries.iter().map(|entry| entry.resource)
-    }
 }
 
 /// One populated entry in the fixed resource-version table.

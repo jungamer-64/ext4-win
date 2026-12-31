@@ -250,12 +250,12 @@ pub(crate) struct IntentRequest {
     /// Stable FIFO mutation ticket.
     ticket: u64,
     /// Complete resource set acquired atomically or not at all.
-    resources: DriverVec<MutationResource>,
+    resources: ext4_core::MutationIntents,
 }
 
 impl IntentRequest {
     /// Builds an intent request before any lower write exists.
-    pub(crate) const fn new(ticket: u64, resources: DriverVec<MutationResource>) -> Self {
+    pub(crate) const fn new(ticket: u64, resources: ext4_core::MutationIntents) -> Self {
         Self { ticket, resources }
     }
 
@@ -264,10 +264,6 @@ impl IntentRequest {
         self.ticket
     }
 
-    /// Complete opaque resource set.
-    pub(crate) fn resources(&self) -> &[MutationResource] {
-        self.resources.as_slice()
-    }
 }
 
 /// Reason an operation is suspended without a lower transfer.
@@ -337,7 +333,7 @@ struct HeldIntent {
     /// Stable FIFO ticket.
     ticket: u64,
     /// Complete atomically acquired resource set.
-    resources: DriverVec<MutationResource>,
+    resources: ext4_core::MutationIntents,
 }
 
 /// One pointer-free bounded operation slot.
@@ -1062,11 +1058,6 @@ impl Scheduler {
     }
 }
 
-/// Whether two complete resource sets overlap.
-fn resource_sets_overlap(left: &[MutationResource], right: &[MutationResource]) -> bool {
-    left.iter().any(|resource| right.contains(resource))
-}
-
 /// Tests a queued request against every currently held set.
 fn intent_conflicts_with_held(slots: &SlotTable, request: &IntentRequest) -> bool {
     slots.iter().any(|(_, slot)| {
@@ -1080,13 +1071,6 @@ fn intent_conflicts_with_held(slots: &SlotTable, request: &IntentRequest) -> boo
 fn held_intent_matches_request(held: &HeldIntent, request: &IntentRequest) -> bool {
     held.ticket == request.ticket()
         && mutation_resource_sets_equal(held.resources.as_slice(), request.resources())
-}
-
-/// Compares mutation resource sets without relying on discovery order.
-fn mutation_resource_sets_equal(left: &[MutationResource], right: &[MutationResource]) -> bool {
-    left.len() == right.len()
-        && left.iter().all(|resource| right.contains(resource))
-        && right.iter().all(|resource| left.contains(resource))
 }
 
 /// Prevents a later ticket from bypassing an earlier overlapping request.
