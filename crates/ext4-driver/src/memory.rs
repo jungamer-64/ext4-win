@@ -296,7 +296,31 @@ impl<T> KernelVec<T, Global> {
     }
 }
 
+/// Returns an exact initialized byte image for a core storage request or a driver buffer.
+/// # Errors
+/// Rejects lengths beyond the vector layout limit before requesting nonpaged storage.
+#[expect(
+    unsafe_code,
+    reason = "the fallible boxed slice allocation initializes every byte before ownership moves to the vector"
+)]
+pub(crate) fn try_zeroed_bytes(len: usize) -> DriverResult<Vec<u8>> {
+    core::alloc::Layout::array::<u8>(len).map_err(|_| DriverError::InvalidBufferSize)?;
+    let storage = Box::<[u8]>::try_new_zeroed_slice(len).map_err(alloc_failed)?;
+    // SAFETY: All len elements are initialized to the valid u8 value zero.
+    let bytes = unsafe { storage.assume_init() };
+    Ok(bytes.into_vec())
+}
+
 impl KernelVec<u8, Global> {
+    /// Obtains initialized storage without touching bytes already cleared by the pool.
+    /// # Errors
+    /// Distinguishes invalid lengths from a failed nonpaged allocation.
+    pub(crate) fn try_zeroed(len: usize) -> DriverResult<Self> {
+        Ok(Self {
+            inner: try_zeroed_bytes(len)?,
+        })
+    }
+
     /// Transfers component bytes to ext4's validated name owner without exposing a raw vector.
     /// Both owners use the same global allocator.
     /// # Errors
@@ -631,6 +655,19 @@ mod tests {
 
     use super::{InPlaceInitialization, SensitiveBytes};
     use crate::kernel::status::{DriverError, DriverResult};
+
+    #[test]
+    fn zeroed_windows_preserve_exact_lengths_and_reject_layout_overflow() {
+        for len in [0, 1, 4096, 65_536, 65_537] {
+            assert!(super::DriverVec::try_zeroed(len).is_ok_and(
+                |bytes| bytes.len() == len && bytes.as_slice().iter().all(|byte| *byte == 0)
+            ));
+        }
+        assert!(matches!(
+            super::try_zeroed_bytes(usize::MAX),
+            Err(DriverError::InvalidBufferSize)
+        ));
+    }
 
     /// Observes captured bytes while their allocation is still live at release.
     struct ErasureAllocator<'a> {

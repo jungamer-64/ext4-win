@@ -526,7 +526,7 @@ impl WriteSnapshot {
                 self.captured = None;
                 if self.bytes.len() < window.length() {
                     self.bytes = DriverVec::new();
-                    self.bytes = DriverVec::try_repeated_copy(0, window.length())?;
+                    self.bytes = DriverVec::try_zeroed(window.length())?;
                 }
                 let bytes = self
                     .bytes
@@ -604,7 +604,7 @@ impl DirectReadScratch {
         let mut windows = DataTransferWindows::after(total, self.delivered)?;
         let capacity = windows.snapshot_capacity();
         if self.bytes.is_empty() {
-            self.bytes = DriverVec::try_repeated_copy(0_u8, capacity)?;
+            self.bytes = DriverVec::try_zeroed(capacity)?;
         } else if self.bytes.len() != capacity {
             return Err(DriverError::InternalInvariantViolation);
         }
@@ -1201,7 +1201,7 @@ pub(crate) fn prepare_raw_volume_transfer(
     if length == 0 {
         return Ok(None);
     }
-    let mut buffer = memory::try_repeated_vec(0_u8, length)?;
+    let mut buffer = memory::try_zeroed_bytes(length)?;
     if kind == RawVolumeOperationKind::Write {
         request.prepared_write()?.copy_window(0, &mut buffer)?;
     }

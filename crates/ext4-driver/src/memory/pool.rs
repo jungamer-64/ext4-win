@@ -109,6 +109,19 @@ impl<A: GlobalAlloc> Pool<A> {
         (request.align() <= class.layout.align()).then_some(class)
     }
 
+    /// Every occupied slot was cleared across its complete class before publication.
+    /// Only a miss needs to distinguish ordinary storage from zeroed storage.
+    fn reuse_or_allocate(
+        &self,
+        layout: Layout,
+        allocate: impl FnOnce(Layout) -> *mut u8,
+    ) -> *mut u8 {
+        match self.class(layout) {
+            Some(class) => class.take().unwrap_or_else(|| allocate(class.layout)),
+            None => allocate(layout),
+        }
+    }
+
     /// Failed load and final unload call this after retiring all users. An overlapping
     /// return would still be safe, but could leave storage behind after the last sweep.
     #[expect(
@@ -139,17 +152,19 @@ impl<A: GlobalAlloc> Pool<A> {
 // block on another user, or reenter the allocator through bookkeeping.
 unsafe impl<A: GlobalAlloc + Sync> GlobalAlloc for Pool<A> {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let backing_layout = if let Some(class) = self.class(layout) {
-            if let Some(block) = class.take() {
-                return block;
-            }
-            class.layout
-        } else {
-            layout
-        };
-        // SAFETY: The caller supplies a nonzero request. Rounding up preserves its
-        // alignment and uses the exact layout reconstructed by dealloc.
-        unsafe { self.backing.alloc(backing_layout) }
+        self.reuse_or_allocate(layout, |backing_layout| {
+            // SAFETY: The caller supplies a nonempty layout. Its class covers the size
+            // and alignment and is reconstructed by dealloc from the original layout.
+            unsafe { self.backing.alloc(backing_layout) }
+        })
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        self.reuse_or_allocate(layout, |backing_layout| {
+            // SAFETY: On a miss the nonempty backing layout covers the request. On
+            // a hit the acquiring swap observes the scrub before the releasing CAS.
+            unsafe { self.backing.alloc_zeroed(backing_layout) }
+        })
     }
 
     unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
@@ -233,8 +248,11 @@ mod tests {
         let small = Layout::new::<[u8; 33]>();
         let large = Layout::new::<PoolBytes<64>>();
         // SAFETY: Both test layouts are nonzero.
-        let first = unsafe { pool.alloc(small) };
+        let first = unsafe { pool.alloc_zeroed(small) };
         assert!(!first.is_null());
+        // SAFETY: This cold allocation owns at least the requested initialized bytes.
+        let initial = unsafe { core::slice::from_raw_parts(first, small.size()) };
+        assert!(initial.iter().all(|byte| *byte == 0));
         // SAFETY: The first allocation owns all 33 bytes until returned.
         unsafe { first.write_bytes(0xae, small.size()) };
         pool.backing.exhausted.store(true, Ordering::Relaxed);
@@ -317,7 +335,7 @@ mod tests {
         let mut reused = [ptr::null_mut(); RETAINED];
         for block in &mut reused {
             // SAFETY: Only a previously returned full window can satisfy this layout.
-            *block = unsafe { pool.alloc(aligned) };
+            *block = unsafe { pool.alloc_zeroed(aligned) };
             assert!(!block.is_null());
             assert!(block.addr().is_multiple_of(aligned.align()));
             // SAFETY: A reserve hit must initialize the complete exclusively held window.
@@ -325,7 +343,7 @@ mod tests {
             assert!(bytes.iter().all(|byte| *byte == 0));
         }
         // SAFETY: All cached windows remain live and a backing miss is recoverable.
-        let extra = unsafe { pool.alloc(aligned) };
+        let extra = unsafe { pool.alloc_zeroed(aligned) };
         assert!(extra.is_null());
         for block in reused {
             // SAFETY: No borrows remain and each owner used the same aligned layout.

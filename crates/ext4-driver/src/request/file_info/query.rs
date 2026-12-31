@@ -611,7 +611,7 @@ fn stage_hard_link_information(
             .ok_or(DriverError::InvalidBufferSize)?;
     }
     let needed_wire = u32::try_from(bytes_needed).map_err(|_| DriverError::InvalidBufferSize)?;
-    let mut packed = DriverVec::try_repeated_copy(0_u8, capacity.min(bytes_needed))?;
+    let mut packed = DriverVec::try_zeroed(capacity.min(bytes_needed))?;
     let output = packed.as_mut_slice();
 
     clear_record(output, 0, HARD_LINKS_HEADER_SIZE)?;
@@ -1773,7 +1773,7 @@ fn stage_all_information(
         .and_then(|prefix| prefix.checked_add(core::mem::size_of_val(name)))
         .ok_or(DriverError::InvalidBufferSize)?
         .max(ALL_INFORMATION_MIN_SIZE);
-    let mut output = DriverVec::try_repeated_copy(0_u8, capacity.min(required))?;
+    let mut output = DriverVec::try_zeroed(capacity.min(required))?;
     let packing = pack_all_information(output.as_mut_slice(), snapshot, name)?;
     Ok((output, packing))
 }

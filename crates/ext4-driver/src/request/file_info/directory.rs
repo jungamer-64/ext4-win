@@ -863,7 +863,7 @@ fn pack_staged_directory_record(
         }
     } else if packed.is_empty() {
         // A leading prefix still needs a complete private record for the bounded final copy.
-        *packed = DriverVec::try_repeated_copy(0, layout.unpadded_size)?;
+        *packed = DriverVec::try_zeroed(layout.unpadded_size)?;
     }
     pack(packed.as_mut_slice(), start)
 }
