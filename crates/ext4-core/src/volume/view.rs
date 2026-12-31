@@ -5,7 +5,7 @@ use super::session::{
     CommittedEpoch, MutationResource, PublishedEpochId, ReadObservations, ResourceVersion,
     ResourceVersionTable,
 };
-use crate::disk::storage::OperationDevice;
+use crate::disk::storage::{OperationDevice, StorageTranscript};
 use crate::disk_format::inode::InodeId;
 use crate::disk_format::superblock::Superblock;
 use crate::memory::FallibleVec;
@@ -123,11 +123,16 @@ impl<'storage, 'epoch> EpochReadView<'storage, 'epoch> {
 
     /// Constructs a read view whose lower bytes are checked against committed inode versions.
     pub(super) fn observing(
-        device: OperationDevice<'storage>,
-        epoch: &'epoch CommittedEpoch,
+        transcript: &'storage mut StorageTranscript,
+        access: super::metadata_cache::MetadataCacheAccess<'storage>,
         versions: &'epoch ResourceVersionTable,
         observed: &'storage mut ReadObservations,
-    ) -> Self {
+    ) -> Self
+    where
+        'storage: 'epoch,
+    {
+        let epoch = access.epoch();
+        let device = OperationDevice::with_overlay(transcript, epoch, Some(access.into_block_access()));
         Self {
             origin: ViewOrigin::Reading(
                 epoch.publication_id(),
