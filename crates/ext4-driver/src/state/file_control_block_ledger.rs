@@ -1659,7 +1659,7 @@ impl FileControlBlockLedger {
                 Err(DriverError::InternalInvariantViolation)
             } else {
                 let mut result = Ok(());
-                for (fcb, state) in table.open_states_mut() {
+                for (fcb, state) in table.open_states_mut(stream_count) {
                     if purpose == StreamCacheSnapshotPurpose::VolumeLock
                         && state.has_active_handle()
                     {
@@ -1731,11 +1731,11 @@ impl FileControlBlockLedger {
     ///
     /// This mutates only ledger-owned progress. The later Cc/MM observation is deliberately made
     /// after releasing the executive resource.
-    #[cfg(not(test))]
     pub(super) fn mark_native_residency_rechecks_due(&self) -> bool {
         let mut tables = self.lock.acquire();
         let mut changed = false;
-        for (_, state) in tables.table.open_states_mut() {
+        let table = &mut tables.table;
+        for (_, state) in table.open_states_mut(table.len()) {
             changed |= state.mark_native_residency_recheck_due();
         }
         changed
@@ -1746,32 +1746,45 @@ impl FileControlBlockLedger {
     /// Each selected FCB first receives an explicit deferred lease. Dropping that lease performs
     /// the fresh Cc/MM observation and either reclaims the drained stream or returns it to the
     /// shared timer's waiting set.
-    #[cfg(not(test))]
     pub(super) fn recheck_due_native_residency(&self) {
-        while let Some(lease) = self.try_acquire_native_residency_recheck() {
+        // The registry only appends and swap-removes. While the lock is released
+        // an unvisited owner can move to a lower index, never past this bound.
+        // Reacquire by position and test the current lifetime under the lock.
+        let mut tables = self.lock.acquire();
+        let mut remaining = tables.table.len();
+        loop {
+            let next = tables
+                .table
+                .open_states_mut(remaining)
+                .enumerate()
+                .rev()
+                .find_map(|(index, (candidate, state))| {
+                    state.try_acquire_native_residency_recheck().then(|| {
+                        (
+                            index,
+                            DeferredStreamLease {
+                                owner: NonNull::from(self),
+                                fcb: NonNull::from(candidate),
+                            },
+                        )
+                    })
+                });
+            let Some((index, lease)) = next else {
+                return;
+            };
+            drop(tables);
             drop(lease);
+            if index == 0 {
+                return;
+            }
+            remaining = index;
+            tables = self.lock.acquire();
         }
     }
 
     /// Returns whether the driver-owned delayed-close set is nonempty.
     pub(super) fn native_residency_recheck_pending(&self) -> bool {
         self.native_residents.pending()
-    }
-
-    /// Retains one due FCB before its native section pointers are inspected without the resource.
-    #[cfg(not(test))]
-    fn try_acquire_native_residency_recheck(&self) -> Option<DeferredStreamLease> {
-        let mut tables = self.lock.acquire();
-        for (candidate, state) in tables.table.open_states_mut() {
-            let fcb = NonNull::from(candidate);
-            if state.try_acquire_native_residency_recheck() {
-                return Some(DeferredStreamLease {
-                    owner: NonNull::from(self),
-                    fcb,
-                });
-            }
-        }
-        None
     }
 
     /// Retains the exact file while native preparation excludes every data-changing route.
@@ -2586,16 +2599,21 @@ impl FcbRegistry {
         })
     }
 
-    /// Visits every resident FCB with its open state for mutation.
+    /// Bound the owner slice before mapping open states. A reverse scan must not
+    /// visit the already inspected suffix when resuming after a native release.
     #[expect(
         unsafe_code,
         reason = "the exclusive registry borrow excludes other users, and distinct resident entries must yield disjoint mutable open states"
     )]
     fn open_states_mut(
         &mut self,
-    ) -> impl Iterator<Item = (&FileControlBlock, &mut FileControlBlockOpenState)> {
+        limit: usize,
+    ) -> impl DoubleEndedIterator<Item = (&FileControlBlock, &mut FileControlBlockOpenState)>
+    + ExactSizeIterator {
         let registry: &Self = self;
-        registry.iter().map(|entry| {
+        let owners = registry.iter().as_slice();
+        let prefix = owners.get(..limit).unwrap_or(owners);
+        prefix.iter().map(|entry| {
             let fcb = entry.as_ref().get_ref();
             let state = unsafe {
                 // SAFETY: `&mut self` excludes every other registry borrow, and each resident FCB

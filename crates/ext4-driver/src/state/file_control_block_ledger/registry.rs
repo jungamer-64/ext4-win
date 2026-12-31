@@ -530,6 +530,62 @@ mod index_tests {
     }
 
     #[test]
+    fn delayed_close_reclaims_drained_streams_among_live_handles() -> DriverResult<()> {
+        let volume_stream = VolumeStream::try_new_volume(
+            StreamSizes::EMPTY,
+            OperationalTrace::host_test(),
+            crate::kernel::io_reliability::IoReliabilityOwner::try_new()?.observe()?,
+        )?;
+        let ledger = FileControlBlockLedger::try_new()?;
+        let node = NodeId::Directory(DirectoryNodeId::ROOT);
+        let count = 16_u32;
+        let mut open = DriverVec::new();
+        for generation in 0..count {
+            let block = ledger.staged_file_control_block(
+                NonNull::dangling(),
+                &volume_stream,
+                StagedNodeStreamMetadata {
+                    node,
+                    generation: InodeGeneration::from_u32(generation),
+                    sizes: StreamSizes::EMPTY,
+                },
+                OperationalTrace::host_test(),
+            )?;
+            let pointer = NonNull::from(block.as_ref().get_ref());
+            let mut tables = ledger.lock.acquire();
+            let table = &mut tables.table;
+            table
+                .try_push_owned(block)
+                .map_err(|failure| failure.into_parts().0)?;
+            table.retire_inode(node.inode());
+            if generation.is_multiple_of(2) {
+                // Close observed native residency. By the timer tick the section has drained.
+                assert!(
+                    super::super::release_file_object_lease_in_table(
+                        &ledger.native_residents,
+                        table,
+                        pointer,
+                        true,
+                    )
+                    .is_none()
+                );
+            } else {
+                open.try_push(pointer)?;
+            }
+        }
+        assert!(ledger.native_residency_recheck_pending());
+        ledger.mark_native_residency_rechecks_due();
+        ledger.recheck_due_native_residency();
+        assert!(!ledger.native_residency_recheck_pending());
+        assert_eq!(ledger.lock.acquire().table.len(), open.len());
+        for &pointer in open.iter() {
+            ledger.close(pointer);
+        }
+        assert!(ledger.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn empty_registry_releases_oversized_storage_but_keeps_small_reservations() -> DriverResult<()>
     {
         let volume_stream = VolumeStream::try_new_volume(

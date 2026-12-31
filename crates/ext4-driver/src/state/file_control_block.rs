@@ -795,7 +795,6 @@ impl FileControlBlockOpenState {
     }
 
     /// Makes a previously observed native resident eligible for one actor-owned recheck pass.
-    #[cfg(not(test))]
     pub(super) fn mark_native_residency_recheck_due(&mut self) -> bool {
         let (lifetime, changed) = self.lifetime.with_due_native_residency_recheck();
         self.lifetime = lifetime;
@@ -806,7 +805,6 @@ impl FileControlBlockOpenState {
     ///
     /// Counter exhaustion leaves the due obligation intact so a later actor pass can retry after
     /// another deferred operation releases its lease.
-    #[cfg(not(test))]
     pub(super) fn try_acquire_native_residency_recheck(&mut self) -> bool {
         let (lifetime, acquired) = self.lifetime.with_native_residency_recheck_lease();
         self.lifetime = lifetime;
