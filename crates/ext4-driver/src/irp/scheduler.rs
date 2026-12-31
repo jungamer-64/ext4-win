@@ -351,7 +351,7 @@ struct Slot {
     /// Every dependency is cleared before its slot can be reused.
     handle_dependencies: u64,
     /// Current scheduling phase.
-    phase: Phase,
+    phase: slots::IndexedPhase,
 }
 
 impl Slot {
@@ -370,7 +370,7 @@ impl Slot {
             cancel_enabled: false,
             admission: None,
             handle_dependencies: 0,
-            phase: Phase::Actor,
+            phase: slots::IndexedPhase::initial(),
         }
     }
 }
@@ -653,20 +653,8 @@ impl Scheduler {
     /// Moves one ready slot to the actor. Physical ownership and the journal cannot wait behind
     /// user continuations.
     pub(crate) fn take_ready(&mut self) -> Option<SlotId> {
-        let index = OWNERSHIP_SLOTS
-            .chain(JOURNAL_SLOTS)
-            .chain(self.slots.indices())
-            .find(|index| {
-                self.slots
-                    .get(*index)
-                    .is_some_and(|slot| matches!(slot.phase, Phase::Ready))
-            })?;
-        let slot = self.slots.get_mut(index)?;
-        slot.phase = Phase::Actor;
-        Some(SlotId {
-            index,
-            generation: slot.generation,
-        })
+        let index = self.slots.next_ready()?;
+        self.enter_phase(index, |phase| matches!(phase, Phase::Ready))
     }
 
     /// Sets an actor-owned slot to a new phase.
@@ -745,8 +733,8 @@ impl Scheduler {
     }
 
     /// The actor's wait sweep can grant existing slots but never reserves or retires one.
-    pub(super) fn active_indices(&self) -> impl Iterator<Item = usize> + use<> {
-        self.slots.indices()
+    pub(super) fn waiting_indices(&self) -> impl Iterator<Item = usize> + use<> {
+        self.slots.waiting_indices()
     }
 
     /// Detaches a handle lane while post-publication work continues.
@@ -1357,7 +1345,7 @@ mod tests {
         assert_eq!(scheduler.snapshot_waiter(), Some(terminal.index()));
         assert_eq!(scheduler.drain_cancel_mask(), 1_u64 << paging.index());
         let mut granted = 0;
-        for index in scheduler.active_indices() {
+        for index in scheduler.waiting_indices() {
             let identity = require_some!(scheduler.grant_wait(index));
             assert!(scheduler.complete(identity));
             granted += 1;
