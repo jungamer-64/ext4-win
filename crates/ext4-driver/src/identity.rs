@@ -144,6 +144,12 @@ struct PinnedMapping {
 pub(crate) struct MountedIdentity {
     /// The UUID slot outlives all captures from this mount.
     slot: Shared<IdentitySlot>,
+    /// The projection can be borrowed without acquiring a fresh identity snapshot.
+    pub(crate) descriptors: OpenDescriptors,
+}
+
+/// Actor-local descriptor storage. Only the mount's capture path replaces the binding.
+pub(crate) struct OpenDescriptors {
     /// Empty until the first request needs a mapping.
     pinned: RefCell<Option<PinnedMapping>>,
 }
@@ -162,15 +168,70 @@ impl MountedIdentity {
     /// Returns reference-budget exhaustion before admitting the operation.
     pub(crate) fn capture(&self) -> DriverResult<IdentitySnapshot> {
         let slot = self.slot.get();
-        let pinned = match self.pinned.take() {
-            Some(table) if core::ptr::eq(slot.published.load(Ordering::Acquire), table.get()) => {
-                table
-            }
-            _ => slot.state.with(|state| state.active.try_acquire())?,
+        let Ok(mut pinned) = self.descriptors.pinned.try_borrow_mut() else {
+            // A nested capture must not displace a native check's borrowed image.
+            return Ok(slot.state.with(|state| state.active.try_acquire())?);
         };
-        let operation = pinned.try_acquire();
-        self.pinned.set(Some(pinned));
-        operation.map_err(Into::into)
+        if let Some(current) = pinned.as_ref()
+            && core::ptr::eq(
+                slot.published.load(Ordering::Acquire),
+                current.snapshot.get(),
+            )
+        {
+            return Ok(current.snapshot.try_acquire()?);
+        }
+        let snapshot = slot.state.with(|state| state.active.try_acquire())?;
+        let operation = snapshot.try_acquire()?;
+        *pinned = Some(PinnedMapping {
+            snapshot,
+            mode: None,
+        });
+        Ok(operation)
+    }
+}
+
+impl OpenDescriptors {
+    /// Only an ACL-free target under the current pin can share the last complete
+    /// descriptor. A suspended request may still hold a different mapping, even
+    /// with the same generation number. A miss leaves it free to encode privately.
+    /// # Errors
+    /// Propagates native projection failures without replacing a valid entry.
+    pub(crate) fn open_mode(
+        &self,
+        map: &IdentityMap,
+        access: &ext4_core::Ext4Access,
+    ) -> DriverResult<Option<core::cell::Ref<'_, ext4_security::Descriptor>>> {
+        if access.acl().is_some() {
+            return Ok(None);
+        }
+        let Ok(mut pinned) = self.pinned.try_borrow_mut() else {
+            return Ok(None);
+        };
+        let Some(current) = pinned.as_mut() else {
+            return Ok(None);
+        };
+        if !core::ptr::eq(&current.snapshot.get().map, map) {
+            return Ok(None);
+        }
+        let key = access.security();
+        if current.mode.as_ref().is_none_or(|(mode, _)| *mode != key) {
+            let descriptor =
+                ext4_security::Descriptor::encode(access, map, ext4_security::Components::ALL)?;
+            current.mode = Some((key, descriptor));
+        }
+        drop(pinned);
+        // Only the actor can access this cell. No callback or suspension
+        // separates publication from this immutable borrow.
+        let Ok(pin) = self.pinned.try_borrow() else {
+            return Ok(None);
+        };
+        Ok(core::cell::Ref::filter_map(pin, |pin| {
+            pin.as_ref()?
+                .mode
+                .as_ref()
+                .map(|(_, descriptor)| descriptor)
+        })
+        .ok())
     }
 }
 
@@ -243,7 +304,9 @@ impl IdentityDirectory {
     pub(crate) fn mount(&mut self, uuid: FilesystemUuid) -> DriverResult<MountedIdentity> {
         Ok(MountedIdentity {
             slot: self.binding(uuid)?,
-            pinned: RefCell::new(None),
+            descriptors: OpenDescriptors {
+                pinned: RefCell::new(None),
+            },
         })
     }
 
@@ -760,6 +823,84 @@ mod tests {
         );
         Ok(())
     }
+    #[test]
+    fn open_images_follow_policy_and_exact_mapping_even_at_equal_generation() -> DriverResult<()> {
+        use ext4_core::{Ext4Access, Ext4Gid, Ext4Owner, Ext4Permissions, Ext4Security, Ext4Uid};
+        use ext4_security::{Components, Descriptor, UserMapping};
+
+        let uuid = FilesystemUuid::from_bytes([4; 16]);
+        let mut catalog = IdentityCatalog::empty();
+        let mount = catalog.directory.mount(uuid)?;
+        let reservation = UpdateReservation::acquire(catalog.directory.binding(uuid)?)?;
+        let uid = Ext4Uid::from_u32(1001);
+        let publish = |sid: &str| -> DriverResult<()> {
+            let users = alloc::vec![UserMapping {
+                sid: sid.parse()?,
+                uid
+            }];
+            reservation
+                .binding
+                .get()
+                .publish(Shared::try_new(MappingSnapshot {
+                    uuid,
+                    generation: 1,
+                    map: IdentityMap::new(users, Vec::new())?,
+                })?);
+            Ok(())
+        };
+        publish("S-1-5-21-1-2-3-1001")?;
+        let admitted = mount.capture()?;
+        let policy = |group, mode| -> DriverResult<_> {
+            Ok(Ext4Access::from_mode(Ext4Security::new(
+                Ext4Owner::new(uid, Ext4Gid::from_u32(group)),
+                Ext4Permissions::new(mode)?,
+            )))
+        };
+        let access = policy(42, 0o640)?;
+        let current = &admitted.get().map;
+        let descriptors = &mount.descriptors;
+        for expected in [&access, &access, &policy(42, 0o600)?, &policy(43, 0o600)?] {
+            let image = descriptors
+                .open_mode(current, expected)?
+                .ok_or(DriverError::InternalInvariantViolation)?;
+            assert_eq!(
+                Descriptor::decode(image.bytes(), current, Components::ALL, expected)?,
+                expected.security()
+            );
+        }
+        let acl = Ext4Access::new(
+            access.security(),
+            Some(ext4_core::PosixAcl::from_mode(
+                access.security().permissions(),
+            )),
+        )?;
+        assert!(descriptors.open_mode(current, &acl)?.is_none());
+
+        let held = descriptors
+            .open_mode(current, &access)?
+            .ok_or(DriverError::InternalInvariantViolation)?;
+        publish("S-1-5-21-1-2-3-2002")?;
+        let nested = mount.capture()?;
+        assert_ne!(nested.get().map.user_sid(uid)?, current.user_sid(uid)?);
+        assert!(descriptors.open_mode(&nested.get().map, &access)?.is_none());
+        assert_eq!(
+            Descriptor::decode(held.bytes(), current, Components::ALL, &access)?,
+            access.security()
+        );
+        drop(held);
+        let replacement = mount.capture()?;
+        assert!(descriptors.open_mode(current, &access)?.is_none());
+        let map = &replacement.get().map;
+        let fresh = descriptors
+            .open_mode(map, &access)?
+            .ok_or(DriverError::InternalInvariantViolation)?;
+        assert_eq!(
+            Descriptor::decode(fresh.bytes(), map, Components::ALL, &access)?,
+            access.security()
+        );
+        Ok(())
+    }
+
     #[test]
     fn reconciliation_refreshes_each_mount_without_revoking_admitted_requests() -> DriverResult<()>
     {

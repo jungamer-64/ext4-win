@@ -660,8 +660,12 @@ pub(super) fn resume_existing_open<'a, P: CreatePass>(
         metadata,
         device,
     };
-    let (owner, current) =
-        owner.authorize_existing(pending.target.node, &pending.target.location, mutation)?;
+    let (owner, current) = owner.authorize_existing(
+        pending.target.node,
+        &pending.target.location,
+        operations.open_descriptors(),
+        mutation,
+    )?;
     revalidate_existing_allocation(pending.allocation, current.file_id())?;
     let current_policy =
         CreateHandlePolicy::from_authorized(parameters, owner.granted_access(), device)?;
@@ -861,7 +865,12 @@ pub(super) fn open_existing_node(
     checked_oplock: &mut Option<CheckedCreateOplock>,
 ) -> DriverResult<CreateResolution> {
     let node = target.node;
-    let (mut request, metadata) = owner.authorize_existing(node, &target.location, mutation)?;
+    let (mut request, metadata) = owner.authorize_existing(
+        node,
+        &target.location,
+        operations.open_descriptors(),
+        mutation,
+    )?;
     let parameters = request.parameters();
     let disposition = parameters.disposition();
     validate_existing_leaf_options(

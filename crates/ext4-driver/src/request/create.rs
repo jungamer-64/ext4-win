@@ -381,6 +381,7 @@ impl CreateAccess<'_> {
         &mut self,
         node: NodeId,
         location: &crate::state::OpenedLocation,
+        descriptors: &crate::identity::OpenDescriptors,
         read: &mut P,
     ) -> DriverResult<(GrantedAccess, WindowsNodeMetadata)> {
         let (metadata, access) = {
@@ -395,7 +396,7 @@ impl CreateAccess<'_> {
                 observed.access()?,
             )
         };
-        let descriptor = CreateSecurityDescriptor::from_access(access, self.identity)?;
+        let descriptor = CreateSecurityDescriptor::for_open(access, self.identity, descriptors)?;
         let required = self.parameters.existing_operation_required_access();
         let requested = self.parameters.desired_access();
         let parent = match location {
@@ -475,9 +476,12 @@ impl<'a> CreateCompletionOwner<'a> {
         mut self,
         node: NodeId,
         location: &crate::state::OpenedLocation,
+        descriptors: &crate::identity::OpenDescriptors,
         read: &mut P,
     ) -> DriverResult<(AuthorizedOpen<'a>, WindowsNodeMetadata)> {
-        let (granted_access, metadata) = self.access.authorize_existing(node, location, read)?;
+        let (granted_access, metadata) =
+            self.access
+                .authorize_existing(node, location, descriptors, read)?;
         Ok((
             AuthorizedOpen {
                 owner: self,
@@ -602,6 +606,7 @@ fn open_or_create<P: CreatePass>(
             let (owner, _) = owner.authorize_existing(
                 NodeId::Directory(DirectoryNodeId::ROOT),
                 &crate::state::OpenedLocation::Root,
+                operations.open_descriptors(),
                 mutation,
             )?;
             return prepare_volume_open(owner, create_ea)

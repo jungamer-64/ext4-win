@@ -7,11 +7,20 @@ use crate::state::OpenedObject;
 use ext4_core::{CommittedReadPass, Ext4Access, NodeId};
 use ext4_security::{Components, Descriptor, IdentityMap};
 
+/// The image lifetime ends with the synchronous access check, before any suspension.
+#[derive(Debug)]
+enum DescriptorImage<'a> {
+    /// Extended ACLs and independently captured mappings require private projection.
+    Owned(Descriptor),
+    /// The mount retains a mode projection for the exact same immutable mapping.
+    Pinned(core::cell::Ref<'a, Descriptor>),
+}
+
 /// Complete DWORD-aligned native descriptor retained through access checks.
 #[derive(Debug)]
 pub(crate) struct CreateSecurityDescriptor<'a> {
     /// RTL-built image owns its native alignment and complete initialized storage.
-    descriptor: Descriptor,
+    descriptor: DescriptorImage<'a>,
     /// Validated policy retained for request-specific group-class checks.
     access: Ext4Access,
     /// Immutable identity interpretation pinned by the operation.
@@ -24,11 +33,30 @@ impl<'a> CreateSecurityDescriptor<'a> {
     pub(crate) fn from_access(access: Ext4Access, map: &'a IdentityMap) -> DriverResult<Self> {
         let descriptor = Descriptor::encode(&access, map, Components::ALL)?;
         Ok(Self {
-            descriptor,
+            descriptor: DescriptorImage::Owned(descriptor),
             access,
             map,
         })
     }
+    /// The target policy is observed anew for every open, including an oplock retry.
+    /// Only its self-relative representation may be shared between native checks.
+    /// # Errors
+    /// Returns projection failures for the selected owner, group and access policy.
+    pub(super) fn for_open(
+        access: Ext4Access,
+        map: &'a IdentityMap,
+        descriptors: &'a crate::identity::OpenDescriptors,
+    ) -> DriverResult<Self> {
+        match descriptors.open_mode(map, &access)? {
+            Some(image) => Ok(Self {
+                descriptor: DescriptorImage::Pinned(image),
+                access,
+                map,
+            }),
+            None => Self::from_access(access, map),
+        }
+    }
+
     /// Loads and projects a node using the operation's pinned identity table.
     /// # Errors
     /// Propagates metadata, validation and allocation failures.
@@ -48,7 +76,10 @@ impl<'a> CreateSecurityDescriptor<'a> {
         unsafe {
             // SAFETY: The immutable RTL-built image owns DWORD-aligned storage.
             SecurityDescriptorRef::from_validated_bytes(
-                self.descriptor.bytes(),
+                match &self.descriptor {
+                    DescriptorImage::Owned(image) => image.bytes(),
+                    DescriptorImage::Pinned(image) => image.bytes(),
+                },
                 &self.access,
                 self.map,
             )

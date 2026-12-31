@@ -56,7 +56,12 @@ pub(crate) fn query_open(
     else {
         return Err(DriverError::NotSupported);
     };
-    let (_granted, metadata) = access.authorize_existing(target.node, &target.location, read)?;
+    let (_granted, metadata) = access.authorize_existing(
+        target.node,
+        &target.location,
+        operations.open_descriptors(),
+        read,
+    )?;
     validate_existing_leaf_options(
         ExistingLeafKind::of(target.node),
         parameters.target_requirement(),

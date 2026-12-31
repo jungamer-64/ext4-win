@@ -797,6 +797,11 @@ impl MountedVolumeAccess<'_> {
     pub(crate) fn identity_snapshot(&self) -> DriverResult<crate::identity::IdentitySnapshot> {
         self.runtime.identity.capture()
     }
+    /// Lends only projection storage. Each IRP supplies its own admitted mapping.
+    pub(crate) fn open_descriptors(&self) -> &crate::identity::OpenDescriptors {
+        &self.runtime.identity.descriptors
+    }
+
     /// Lends the cache to one synchronous pass while retaining independent driver authorities.
     /// The sole reactor actor cannot admit another pass while this closure runs. The owner is
     /// restored before any returned scheduler transition is acted upon; no cache borrow can
