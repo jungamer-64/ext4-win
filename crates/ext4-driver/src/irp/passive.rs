@@ -172,11 +172,8 @@ pub(crate) enum PassiveWork {
     /// Release one cleaned FILE_OBJECT's native state in a single worker turn: byte-range locks
     /// and the oplock first, then the private cache map.
     ReleaseHandle {
-        /// Retained stream and create-time deletion semantics, absent if they could not be captured.
-        oplock: Option<super::CleanupOplock>,
-        /// Stream and FILE_OBJECT identity retained through cache-map teardown, absent if the
-        /// lease could not be acquired.
-        cache: Option<FileObjectCacheLease>,
+        /// One retained stream covers every release that could be prepared.
+        release: HandleRelease,
         /// Sole completion owner retains FILE_OBJECT through both native releases.
         owned: super::OwnedIrp,
     },
@@ -421,19 +418,6 @@ impl PassiveWork {
     /// Builds one existing write-open image-section gate.
     pub(crate) const fn prepare_write_open(stream: StreamWriteOpenLease) -> Self {
         Self::PrepareWriteOpen { stream }
-    }
-
-    /// Captures every native release of one cleaned handle under its completion owner.
-    pub(crate) const fn release_handle(
-        oplock: Option<super::CleanupOplock>,
-        cache: Option<FileObjectCacheLease>,
-        owned: super::OwnedIrp,
-    ) -> Self {
-        Self::ReleaseHandle {
-            oplock,
-            cache,
-            owned,
-        }
     }
 
     /// Selects the system queue. Workers that wait for a section exclusion can occupy every
