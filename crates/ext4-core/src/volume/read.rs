@@ -1481,10 +1481,21 @@ impl EpochReadView<'_, '_> {
     /// policy. Propagates name preparation, directory reads, projection and allocation failures.
     pub(super) fn lookup_child(
         &mut self,
-        parent: &DirectoryNode,
+        directory: DirectoryNodeId,
         name: &Ext4Name,
         crypto: &mut dyn CryptographicOperation,
     ) -> Result<ChildLookup> {
+        if let Some(child) = self
+            .links
+            .as_ref()
+            .and_then(|links| links.find(directory, name))
+        {
+            // A link replaces the directory walk only. A suspended read must
+            // still conflict with a rename even when the child is unchanged.
+            self.observe_inode(directory.inode())?;
+            return self.resolve_link(directory, child, None, |_| name.try_to_owned_name());
+        }
+        let parent = self.load_directory(directory)?;
         if parent.protection().is_verity() {
             return Err(Error::UnsupportedVerity);
         }
@@ -1498,39 +1509,57 @@ impl EpochReadView<'_, '_> {
         let query = self.prepare_directory_lookup(parent.inode(), context, name, crypto)?;
         let lookup = query.query();
         let exact_entry = self.find_raw_directory_entry(parent.inode(), lookup, crypto)?;
-        if let Some(raw) = exact_entry {
-            self.superblock.require_namespace_inode(raw.inode())?;
-            let record = self.read_raw_inode_record(raw.inode())?;
-            if let Some(special) = SpecialInode::parse(raw.inode(), &record.bytes, record.encoding)?
-            {
-                return Ok(ChildLookup::Special(special));
-            }
-            let (record, inode) = record.into_parsed_live()?;
-            if let Some(context) = context
-                && (!inode.protection().is_encrypted()
-                    || self.read_fscrypt_context(&record)?.policy() != context.policy())
-            {
-                return Err(Error::InvalidEncryptionContext);
-            }
+        let Some(raw) = exact_entry else {
+            return Ok(ChildLookup::NotFound);
+        };
+        let child = raw.inode();
+        let plain = lookup.plain_bytewise_name(parent.inode()).is_some();
+        let result = self.resolve_link(directory, child, context, |view| {
             let folded = parent.inode().flags().has_casefold();
-            let stored = if folded && !raw_directory_name_is_visible(parent, &raw) {
-                self.project_directory_name(parent, &raw, crypto)?
-            } else if folded || lookup.plain_bytewise_name(parent.inode()).is_some() {
+            if folded && !raw_directory_name_is_visible(&parent, &raw) {
+                view.project_directory_name(&parent, &raw, crypto)
+            } else if folded || plain {
                 match raw.into_unhashed_name() {
-                    Some(stored) => stored,
-                    None => name.try_to_owned_name()?,
+                    Some(stored) => Ok(stored),
+                    None => name.try_to_owned_name(),
                 }
             } else {
-                name.try_to_owned_name()?
-            };
-            let node = self.select_child(record, &inode);
-            return Ok(ChildLookup::Found(super::DirectoryChild::new(
-                parent.id(),
-                stored,
-                node,
-            )));
+                name.try_to_owned_name()
+            }
+        })?;
+        if plain && let Some(links) = &mut self.links {
+            links.remember(directory, name, child);
         }
-        Ok(ChildLookup::NotFound)
+        Ok(result)
+    }
+
+    /// Directory bindings convey no child validity, policy or authorization.
+    /// # Errors
+    /// Checks the current target before allocating its visible name.
+    fn resolve_link(
+        &mut self,
+        parent: DirectoryNodeId,
+        child: InodeId,
+        context: Option<FscryptContextV2>,
+        stored_name: impl FnOnce(&mut Self) -> Result<Ext4Name>,
+    ) -> Result<ChildLookup> {
+        self.superblock.require_namespace_inode(child)?;
+        let record = self.read_raw_inode_record(child)?;
+        if let Some(special) = SpecialInode::parse(child, &record.bytes, record.encoding)? {
+            return Ok(ChildLookup::Special(special));
+        }
+        let (record, inode) = record.into_parsed_live()?;
+        if let Some(context) = context
+            && (!inode.protection().is_encrypted()
+                || self.read_fscrypt_context(&record)?.policy() != context.policy())
+        {
+            return Err(Error::InvalidEncryptionContext);
+        }
+        let stored = stored_name(self)?;
+        let node = self.select_child(record, &inode);
+        Ok(ChildLookup::Found(super::DirectoryChild::new(
+            parent, stored, node,
+        )))
     }
 
     /// Validates the referenced inode before the reader publishes the projected name.

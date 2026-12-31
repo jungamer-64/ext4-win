@@ -729,3 +729,102 @@ fn child_attributes_survive_probes_but_do_not_cross_siblings_or_epochs() -> Resu
     }
     Ok(())
 }
+
+#[test]
+fn exact_lookup_revalidates_the_parent_and_follows_replacement() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    fixture.remount()?;
+    let parent = DirectoryNodeId::ROOT;
+    let a = fixture.a;
+    let b = fixture.b;
+    let name = Ext4Name::new(b"concurrent-a")?;
+    let sibling = Ext4Name::new(b"concurrent-b")?;
+    let moved = Ext4Name::new(b"moved")?;
+    // Warm the directory and target, leaving the first payload read outstanding.
+    assert!(matches!(
+        fixture.read(|pass| pass.lookup_child(parent, &name))?,
+        ChildLookup::Found(child) if *child.node() == NodeId::File(a)
+    ));
+    let mut output = [0_u8; 1];
+    let ReadTransition::SubmitLower { request, suspended } =
+        EpochReadOperation::new(&fixture.profile).run(
+            StorageEvent::Admitted,
+            fixture
+                .coordinator
+                .read_context(fixture.cache.access(&fixture.epoch))?,
+            &mut PlainCrypto,
+            |pass| {
+                let ChildLookup::Found(child) = pass.lookup_child(parent, &name)? else {
+                    return Err(Error::DirectoryEntryNotFound);
+                };
+                assert_eq!(*child.node(), NodeId::File(a));
+                pass.read_file(a, FileOffset::ZERO, &mut output)
+            },
+        )
+    else {
+        return Err(Error::DeviceIo);
+    };
+    assert_eq!(request.byte_count(), 1);
+
+    // This change leaves the selected child untouched. Its parent observation
+    // alone must prevent the suspended pass from consuming the completion.
+    fixture.mutate(|pass| {
+        let root = pass.directory(parent)?;
+        pass.rename_child(root, &sibling, root, &moved, NamespaceDestination::Vacant)
+    })?;
+    assert!(matches!(
+        suspended.run(
+            StorageEvent::StorageCompleted(fixture.disk.complete(request)?),
+            fixture
+                .coordinator
+                .read_context(fixture.cache.access(&fixture.epoch))?,
+            &mut PlainCrypto,
+            |pass| pass.read_file(a, FileOffset::ZERO, &mut output),
+        ),
+        ReadTransition::Complete(Err(Error::ReadConflict))
+    ));
+    assert_eq!(output, [0]);
+    for (component, file) in [(&name, a), (&moved, b)] {
+        assert!(matches!(
+            fixture.read(|pass| pass.lookup_child(parent, component))?,
+            ChildLookup::Found(child) if *child.node() == NodeId::File(file)
+        ));
+    }
+    fixture.edit(|pass| {
+        let root = pass.directory(parent)?;
+        pass.rename_child(
+            root,
+            &moved,
+            root,
+            &name,
+            NamespaceDestination::Replace {
+                existing_name: &name,
+            },
+        )
+    })?;
+    // Publication precedes checkpoint. The old name must be absent and the
+    // replacement visible to a resolver on the writable mount.
+    assert!(matches!(
+        fixture.read(|pass| pass.lookup_child(parent, &moved))?,
+        ChildLookup::NotFound
+    ));
+    assert!(matches!(
+        fixture.read(|pass| pass.lookup_child(parent, &name))?,
+        ChildLookup::Found(child) if *child.node() == NodeId::File(b)
+    ));
+    let mut ready =
+        MutationResolveOperation::new(&fixture.profile).accept(StorageEvent::Admitted)?;
+    let mut crypto = PlainCrypto;
+    let mut pass = ready.begin_pass(
+        fixture
+            .coordinator
+            .mutation_context(fixture.cache.access(&fixture.epoch))?,
+        Ext4Timestamp::from_seconds(2),
+        &mut crypto,
+    )?;
+    assert!(matches!(
+        pass.lookup_child(parent, &name)?,
+        ChildLookup::Found(child) if *child.node() == NodeId::File(b)
+    ));
+    Ok(())
+}

@@ -53,6 +53,8 @@ enum ViewOrigin<'pass, 'state> {
 /// in a lower completion context.
 #[derive(Debug)]
 pub(super) struct EpochReadView<'storage, 'epoch> {
+    /// Current plain directory bindings. Detached views must walk the directory.
+    pub(super) links: Option<super::metadata_cache::ExactLinks<'storage>>,
     /// Only observing passes with current raw cache access can reuse checked leaves.
     pub(super) leaves: Option<&'storage mut crate::disk_format::extent::LeafCache>,
     /// Last successful lookup, never carried into a resumed pass or a different epoch.
@@ -78,11 +80,44 @@ impl<'storage, 'epoch> EpochReadView<'storage, 'epoch> {
         Self {
             lookup: None,
             leaves: None,
+            links: None,
             key_dependency: KeySetDependency::Independent,
             device,
             superblock: epoch.superblock,
             fscrypt_keys: &epoch.fscrypt_keys,
             origin: ViewOrigin::Resolving(epoch, None),
+        }
+    }
+
+    /// Uses the same publication for the overlay and the binding index.
+    pub(super) fn cached(
+        transcript: &'storage mut StorageTranscript,
+        access: super::metadata_cache::MetadataCacheAccess<'storage>,
+    ) -> Self
+    where
+        'storage: 'epoch,
+    {
+        let epoch = access.epoch();
+        let cache = access.into_read_access();
+        let device = OperationDevice::with_overlay(transcript, epoch, Some(cache.blocks));
+        Self {
+            links: cache.links,
+            ..Self::committed(device, epoch)
+        }
+    }
+
+    /// Retains every dependency used to interpret payloads across a resolver restart.
+    pub(super) fn resolving(
+        transcript: &'storage mut StorageTranscript,
+        access: super::metadata_cache::MetadataCacheAccess<'storage>,
+        dependencies: &'storage mut Vec<MutationResource>,
+    ) -> Self
+    where
+        'storage: 'epoch,
+    {
+        Self {
+            origin: ViewOrigin::Resolving(access.epoch(), Some(dependencies)),
+            ..Self::cached(transcript, access)
         }
     }
 
@@ -96,6 +131,7 @@ impl<'storage, 'epoch> EpochReadView<'storage, 'epoch> {
         Self {
             lookup: None,
             leaves: None,
+            links: None,
             key_dependency: KeySetDependency::Independent,
             device,
             superblock,
@@ -124,8 +160,8 @@ impl<'storage, 'epoch> EpochReadView<'storage, 'epoch> {
         'storage: 'epoch,
     {
         let epoch = access.epoch();
-        let (blocks, leaves) = access.into_read_access();
-        let device = OperationDevice::with_overlay(transcript, epoch, Some(blocks));
+        let cache = access.into_read_access();
+        let device = OperationDevice::with_overlay(transcript, epoch, Some(cache.blocks));
         Self {
             origin: ViewOrigin::Reading(
                 epoch.publication_id(),
@@ -135,7 +171,8 @@ impl<'storage, 'epoch> EpochReadView<'storage, 'epoch> {
             superblock: epoch.superblock,
             fscrypt_keys: &epoch.fscrypt_keys,
             lookup: None,
-            leaves,
+            leaves: cache.leaves,
+            links: cache.links,
             key_dependency: KeySetDependency::Independent,
         }
     }

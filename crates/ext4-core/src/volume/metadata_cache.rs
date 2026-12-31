@@ -1,6 +1,10 @@
 //! Bounded raw metadata reuse under the volume's serialized resolve/publication authority.
 
+mod links;
+
 use core::mem::size_of;
+pub(super) use links::ExactLinks;
+use links::LinkStorage;
 
 use super::session::{CommittedEpoch, EpochSequence, MountIdentity};
 use crate::disk::block::BlockSize;
@@ -14,14 +18,16 @@ const BUDGET: usize = 8 * 1024 * 1024;
 /// Volume-owned metadata cache. A default value disables reuse without disabling storage I/O.
 ///
 /// The driver serializes access with its existing volume reactor. No internal lock is acquired.
-/// Raw blocks, checked extent leaves and owner/index overhead stay below 8 MiB. User payload and derived
-/// plaintext are excluded. Allocation failure may be handled by retaining the default value.
+/// Raw blocks, checked leaves, directory bindings and index overhead stay below 8 MiB.
+/// User payload and decrypted names are excluded. Allocation failure may be handled by retaining the default value.
 #[derive(Debug, Default)]
 pub struct MetadataCache {
     /// Optional fixed storage; absence represents unavailable cache memory.
     storage: Option<CacheStorage>,
     /// Optional checked metadata images. A hit requires a byte-identical current block.
     leaves: Option<LeafCache>,
+    /// Exact unencrypted directory bindings, scoped by publication.
+    links: Option<LinkStorage>,
     /// Sole current logical snapshot whose metadata may be reused.
     epoch: Option<(MountIdentity, EpochSequence)>,
 }
@@ -54,13 +60,18 @@ impl MetadataCache {
             .ok_or(Error::ArithmeticOverflow)?;
         let size = epoch.superblock.block_size();
         let leaves = LeafCache::within(size, budget / 64);
+        let links = LinkStorage::within(budget / 64);
         let available = budget
             .checked_sub(leaves.as_ref().map_or(0, LeafCache::allocated))
+            .and_then(|remaining| {
+                remaining.checked_sub(links.as_ref().map_or(0, LinkStorage::allocated))
+            })
             .ok_or(Error::ArithmeticOverflow)?;
         let storage = CacheStorage::try_new(size, available)?;
         Ok(Self {
             storage: Some(storage),
             leaves,
+            links,
             epoch: Some((epoch.mount, epoch.sequence())),
         })
     }
@@ -129,6 +140,16 @@ impl MetadataCache {
     }
 }
 
+/// One admission controls all reuse for this view.
+pub(super) struct ReadCache<'cache> {
+    /// Supplies the current authenticated metadata source.
+    pub(super) blocks: BlockCacheAccess<'cache>,
+    /// Equality witnesses for external leaf validation.
+    pub(super) leaves: Option<&'cache mut LeafCache>,
+    /// Links valid only under this mount and epoch.
+    pub(super) links: Option<ExactLinks<'cache>>,
+}
+
 impl<'cache> MetadataCacheAccess<'cache> {
     /// Sole immutable snapshot associated with this cache capability.
     pub(crate) const fn epoch(&self) -> &'cache CommittedEpoch {
@@ -150,27 +171,32 @@ impl<'cache> MetadataCacheAccess<'cache> {
 
     /// Attenuates the mounted epoch and cache policy to raw block reuse for this pass.
     pub(crate) fn into_block_access(self) -> BlockCacheAccess<'cache> {
-        self.into_read_access().0
+        self.into_read_access().blocks
     }
 
     /// Detached epochs and disabled caches cannot publish or borrow checked metadata.
-    pub(super) fn into_read_access(
-        self,
-    ) -> (BlockCacheAccess<'cache>, Option<&'cache mut LeafCache>) {
+    pub(super) fn into_read_access(self) -> ReadCache<'cache> {
         let epoch = (self.epoch.mount, self.epoch.sequence());
         let reuse = match self.cache.storage.as_mut() {
             None => CacheReuse::Disabled,
             Some(_) if self.cache.epoch != Some(epoch) => CacheReuse::Detached,
             Some(storage) => CacheReuse::Register(storage),
         };
-        let leaves = if matches!(reuse, CacheReuse::Register(_)) {
-            self.cache.leaves.as_mut()
+        let (leaves, links) = if matches!(reuse, CacheReuse::Register(_)) {
+            (
+                self.cache.leaves.as_mut(),
+                self.cache
+                    .links
+                    .as_mut()
+                    .map(|storage| storage.access(self.stamp)),
+            )
         } else {
-            None
+            (None, None)
         };
-        (
-            BlockCacheAccess::new(reuse, self.stamp, self.block_size),
+        ReadCache {
+            blocks: BlockCacheAccess::new(reuse, self.stamp, self.block_size),
             leaves,
-        )
+            links,
+        }
     }
 }
