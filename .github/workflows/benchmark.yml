@@ -6,6 +6,13 @@ name: benchmark
 on:
   workflow_dispatch:
     inputs:
+      build_order:
+        description: Native build comparison order on the same host
+        type: choice
+        options:
+          - driver-first
+          - controls-first
+        default: driver-first
       mount_baseline:
         description: Full SHA of a mount benchmark baseline, or blank to measure only the selected revision
         type: string
@@ -37,6 +44,7 @@ jobs:
     runs-on: windows-2025-vs2026
     timeout-minutes: 360
     env:
+      EXT4_BENCHMARK_BUILD_ORDER: ${{ inputs.build_order || 'driver-first' }}
       BUILD_PROJECT: ${{ matrix.project }}
       # Both systems must run the same release.
       SCONS_VERSION: 4.11.1

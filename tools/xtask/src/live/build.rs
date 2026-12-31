@@ -94,21 +94,48 @@ pub(super) fn remove_host_files(root: &Path, session: &Session<LiveState>) -> io
 /// cleanup errors. Only completed sessions publish a timing report outside the disposable volume.
 pub(crate) fn benchmark_build(root: &Path, project: &OsStr) -> TaskResult<()> {
     let project = Project::parse(project)?;
+    let controls_first = match std::env::var_os("EXT4_BENCHMARK_BUILD_ORDER").as_deref() {
+        None => false,
+        Some(order) if order == "driver-first" => false,
+        Some(order) if order == "controls-first" => true,
+        Some(_) => return Err(io::Error::other("expected driver-first or controls-first").into()),
+    };
     check_live_driver_host(root)?;
     let linux = LinuxTools::admit(root, project)?;
     let bundle = build_verified_production_bundle(root)?;
     let sources = Sources::acquire(root, project, bundle.source)?;
     let id = SessionId::create(root)?;
+    let mut early = None;
     prepare_bound_session(
         root,
         LiveWorkload::Build(project),
         id.clone(),
         &bundle,
-        format_volume,
+        |session| {
+            format_volume(session)?;
+            let outputs = session.directory().join(HOST_OUTPUTS);
+            fs::create_dir(&outputs)?;
+            let staging = staging_directory(root, session.id())?;
+            fs::create_dir(&staging)?;
+            let staged = staging.join("src");
+            sources.stage(root, &staged)?;
+            prepare_tools(
+                &Tools::Windows,
+                project,
+                &staged,
+                &outputs.join("warm-up"),
+                true,
+            )?;
+
+            if controls_first {
+                early = Some(measure_controls(root, session, project, &sources)?);
+            }
+            Ok(())
+        },
     )?;
     let operation = (|| -> TaskResult<_> {
         let mut session: Session<LiveState> = Session::load(root, "live-vhdx-sessions", &id)?;
-        let report = measure(root, &mut session, project, &sources, linux)?;
+        let report = measure(root, &mut session, project, &sources, linux, early)?;
         Ok((session.directory().join("build-timing.json"), report))
     })();
     let (path, report) = combine_verification_and_cleanup(
@@ -196,20 +223,9 @@ fn measure(
     project: Project,
     sources: &Sources,
     linux: LinuxTools,
+    early: Option<(String, Results, Results)>,
 ) -> TaskResult<Value> {
     let outputs = session.directory().join(HOST_OUTPUTS);
-    fs::create_dir(&outputs)?;
-    let staging = staging_directory(root, session.id())?;
-    fs::create_dir(&staging)?;
-    let staged = staging.join("src");
-    sources.stage(root, &staged)?;
-    prepare_tools(
-        &Tools::Windows,
-        project,
-        &staged,
-        &outputs.join("warm-up"),
-        true,
-    )?;
     let verifier = VerifierPlan::Inactive;
     let artifact = activate_driver(root, session, verifier)?;
     let (volume, ext4win, images) = measure_ext4win(root, session, project, sources, &outputs)?;
@@ -223,14 +239,48 @@ fn measure(
     cleanup_bound_driver(root, session)?;
     verify_images(session, &images)?;
 
-    // Keep the baseline's compiler processes and outputs outside the mounted
-    // driver workload. The checkout must still match the signed source snapshot.
-    sources.require_unchanged(root)?;
-    let (ntfs_volume, ntfs) = measure_ntfs(project, &staged, &outputs.join("ntfs"))?;
-    sources.require_unchanged(root)?;
+    let order = if early.is_some() {
+        "controls-first"
+    } else {
+        "driver-first"
+    };
+    let (ntfs_volume, ntfs, virtual_ntfs) = match early {
+        Some(controls) => controls,
+        None => measure_controls(root, session, project, sources)?,
+    };
     if ntfs_volume.eq_ignore_ascii_case(&volume) {
         return Err(io::Error::other("comparison requires distinct volumes").into());
     }
+    // Start the WSL virtual machine's competing memory and CPU use after both native runs.
+    let (share, inside) = measure_wsl(root, session, project, sources, linux, &outputs)?;
+    Ok(json!({
+        "session_id": session.id().as_str(), "artifact_id": artifact,
+        "native_order": order, "driver_verifier": verifier, "project": project, "sources": sources.describe()?,
+        "products": compare(
+            project,
+            [("ntfs", ntfs), ("ext4win", ext4win), ("ntfs_vhdx",virtual_ntfs), ("wsl_share", share), ("inside_wsl", inside)],
+        )?,
+    }))
+}
+
+/// Both native controls run outside the driver lifetime, with a separate host tool tree.
+/// # Errors
+/// Rejects an active driver, Verifier, changed inputs or an unverified target.
+fn measure_controls(
+    root: &Path,
+    session: &mut Session<LiveState>,
+    project: Project,
+    sources: &Sources,
+) -> TaskResult<(String, Results, Results)> {
+    super::require_idle_verifier()?;
+    if windows_host::driver_image_loaded("ext4win.sys")? {
+        return Err(io::Error::other("NTFS controls require an unloaded driver").into());
+    }
+    let outputs = session.directory().join(HOST_OUTPUTS);
+    let staged = staging_directory(root, session.id())?.join("src");
+    sources.require_unchanged(root)?;
+    let (ntfs_volume, ntfs) = measure_ntfs(project, &staged, &outputs.join("ntfs"))?;
+    sources.require_unchanged(root)?;
     let virtual_ntfs = super::ntfs::measure(session, |drive, control| {
         if control.eq_ignore_ascii_case(&ntfs_volume) {
             return Err(io::Error::other("NTFS control resolves to host").into());
@@ -251,16 +301,8 @@ fn measure(
         Ok(results)
     })?;
     sources.require_unchanged(root)?;
-    // Start the WSL virtual machine's competing memory and CPU use after both native runs.
-    let (share, inside) = measure_wsl(root, session, project, sources, linux, &outputs)?;
-    Ok(json!({
-        "session_id": session.id().as_str(), "artifact_id": artifact,
-        "driver_verifier": verifier, "project": project, "sources": sources.describe()?,
-        "products": compare(
-            project,
-            [("ntfs", ntfs), ("ext4win", ext4win), ("ntfs_vhdx",virtual_ntfs), ("wsl_share", share), ("inside_wsl", inside)],
-        )?,
-    }))
+
+    Ok((ntfs_volume, ntfs, virtual_ntfs))
 }
 
 /// Groups the results of each product by location.

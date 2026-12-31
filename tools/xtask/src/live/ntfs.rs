@@ -1,4 +1,4 @@
-//! NTFS controls run after ext4 has released its driver. The control disk is never
+//! NTFS controls run outside the ext4 driver lifetime. The control disk is never
 //! passed to the Linux partition or driver activation paths.
 
 use super::{LiveState, vhdx};
@@ -94,7 +94,15 @@ pub(super) fn measure<T>(
     session: &mut Session<LiveState>,
     run: impl FnOnce(&Path, &str) -> TaskResult<T>,
 ) -> TaskResult<T> {
-    if session.state().control.is_some() || session.state().driver != super::DriverStage::Cleaned {
+    let inactive = matches!(session.state().driver, super::DriverStage::Cleaned)
+        || matches!(
+            (session.state().driver, session.state().workload),
+            (super::DriverStage::Absent, super::LiveWorkload::Build(_))
+        );
+    if session.state().control.is_some()
+        || !inactive
+        || windows_host::driver_image_loaded("ext4win.sys")?
+    {
         return Err(io::Error::other(
             "NTFS comparison requires an unloaded driver and unused control slot",
         )

@@ -32,12 +32,12 @@ if (Compare-Object @($expected.Keys) @($timing.products.PSObject.Properties.Name
     throw 'The report does not cover the products of this project'
 }
 
-$source = if ($timing.sources.upstream) {
-    "$($timing.sources.upstream.repository) $($timing.sources.upstream.release)"
-} else { 'this repository' }
+if ($timing.native_order -cnotin 'driver-first','controls-first' -or
+    !$timing.artifact_id -or !$timing.sources.driver_source_sha256 -or !$timing.sources.snapshot_sha256 -or
+    !$timing.sources.upstream.commit) { throw 'Missing build identities or measurement order' }
 "### Development builds of ${Project}: $Revision"
 ""
-"Sources: $source. Driver Verifier is off. Windows runs keep host tools on NTFS. Builds inside WSL use the Linux compiler."
+"Workload $($timing.sources.upstream.repository) at $($timing.sources.upstream.commit). Native order $($timing.native_order). Driver Verifier is off. Windows runs keep host tools on NTFS. Builds inside WSL use the Linux compiler."
 foreach ($product in $expected.Keys) {
     $runs = $timing.products.$product
     $names = @($labels.Keys | Select-Object -First $expected[$product])

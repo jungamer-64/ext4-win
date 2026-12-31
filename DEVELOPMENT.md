@@ -95,8 +95,9 @@ Linux program, so their difference from the Windows runs includes other code.
 | Inside WSL | Linux | The same Linux mount | The same Linux mount |
 
 All runs of a project share a runner and use verified copies of the same files.
-ext4win runs first. Both NTFS controls follow driver unload and Linux readback to keep
-baseline build activity outside the driver lifetime. The WSL runs come last, so
+The self-build input is pinned independently of the signed driver. By default both
+NTFS controls follow driver unload and Linux readback. Setting
+`EXT4_BENCHMARK_BUILD_ORDER=controls-first` measures them before installation. The WSL runs come last, so
 the virtual machine does not compete with the others for memory. Windows runs
 keep build scripts and procedural macros on NTFS because Windows-created ext4
 files lack execute permission. Downloaded dependencies stay in Cargo's home
