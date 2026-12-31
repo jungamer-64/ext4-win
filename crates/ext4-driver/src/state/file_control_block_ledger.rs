@@ -168,12 +168,8 @@ impl OplockMutationLease {
             self.owner.as_ref()
         };
         let tables = owner.lock.acquire();
-        if let Some(fcb) = find_file_control_block_in_table(&tables.table, self.node)
-            && tables
-                .table
-                .open_state(fcb)
-                .locations
-                .retained_unlink_armed()
+        if let Some((_, state)) = tables.table.entry(StreamKey::Current(self.node))
+            && state.locations.retained_unlink_armed()
         {
             return false;
         }
@@ -957,9 +953,11 @@ impl FileControlBlockLedger {
     pub(super) fn link_handle_use(&self, node: NodeId, location: &OpenedLocation) -> LinkHandleUse {
         let tables = self.lock.acquire();
         let table = &tables.table;
-        find_file_control_block_in_table(table, node).map_or(LinkHandleUse::Unopened, |fcb| {
-            table.open_state(fcb).locations.handle_use(location)
-        })
+        table
+            .entry(StreamKey::Current(node))
+            .map_or(LinkHandleUse::Unopened, |(_, state)| {
+                state.locations.handle_use(location)
+            })
     }
 
     /// Pins one tracked entry of an inode that keeps another hard link. The stream stays linked,
@@ -973,10 +971,10 @@ impl FileControlBlockLedger {
     ) -> DriverResult<Option<PreparedFileReplacement>> {
         let mut tables = self.lock.acquire();
         let table = &mut tables.table;
-        let Some(fcb) = find_file_control_block_in_table(table, node) else {
+        let Some((stream, state)) = table.entry_mut(StreamKey::Current(node)) else {
             return Ok(None);
         };
-        let state = table.open_state_mut(fcb);
+        let fcb = NonNull::from(stream);
         let Some(link) = state.locations.prepare_removal(location)? else {
             return Ok(None);
         };
@@ -1002,16 +1000,15 @@ impl FileControlBlockLedger {
         let mut tables = self.lock.acquire();
         let table = &mut tables.table;
         let node = origin.node();
-        let Some(fcb) = find_file_control_block_in_table(table, node) else {
+        let Some((stream, state)) = table.entry_mut(StreamKey::Current(node)) else {
             return Ok(None);
         };
-        let stream = table.resident(fcb);
+        let fcb = NonNull::from(stream);
         if !origin.matches_allocation(node, stream.allocation_generation())
             || stream.is_paging_file()
         {
             return Err(DriverError::CannotDelete);
         }
-        let state = table.open_state_mut(fcb);
         if !state.retained_cohort_ready() {
             return Err(DriverError::ShareAccessConflict);
         }
@@ -1037,10 +1034,9 @@ impl FileControlBlockLedger {
     ) -> DriverResult<Option<PreparedLinkRename>> {
         let tables = self.lock.acquire();
         let table = &tables.table;
-        let Some(fcb) = find_file_control_block_in_table(table, node) else {
+        let Some((_, state)) = table.entry(StreamKey::Current(node)) else {
             return Ok(None);
         };
-        let state = table.open_state(fcb);
         state.locations.prepare_rename(source, destination)
     }
 
@@ -1964,13 +1960,10 @@ impl FileControlBlockLedger {
             volume,
             DeferredStreamTarget::Node,
         )?;
-        let lifetime = tables
-            .table
-            .open_state(fcb)
-            .lifetime
-            .with_additional_deferred_lease()?;
+        let state = tables.table.open_state_mut(fcb);
+        let lifetime = state.lifetime.with_additional_deferred_lease()?;
         begin_oplock_mutation(&mut tables.oplock_mutations, node)?;
-        tables.table.open_state_mut(fcb).lifetime = lifetime;
+        state.lifetime = lifetime;
         let owner = NonNull::from(self);
         Ok((
             OplockMutationLease { owner, node },
@@ -1991,25 +1984,18 @@ impl FileControlBlockLedger {
     ) -> DriverResult<(OplockMutationLease, Option<OplockStreamLease>)> {
         let mut guard = self.lock.acquire();
         let tables = &mut *guard;
-        let resident = find_file_control_block_in_table(&tables.table, node);
-        let prepared_lifetime = if let Some(fcb) = resident {
-            Some(
-                tables
-                    .table
-                    .open_state(fcb)
-                    .lifetime
-                    .with_additional_deferred_lease()?,
-            )
-        } else {
-            None
+        let owner = NonNull::from(self);
+        let resident = tables.table.entry_mut(StreamKey::Current(node));
+        let prepared = match resident {
+            Some((stream, state)) => {
+                let lifetime = state.lifetime.with_additional_deferred_lease()?;
+                Some((NonNull::from(stream), state, lifetime))
+            }
+            None => None,
         };
         begin_oplock_mutation(&mut tables.oplock_mutations, node)?;
-        let owner = NonNull::from(self);
-        let stream = resident.map(|fcb| {
-            let lifetime = prepared_lifetime.unwrap_or_else(|| {
-                KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck()
-            });
-            tables.table.open_state_mut(fcb).lifetime = lifetime;
+        let stream = prepared.map(|(fcb, state, lifetime)| {
+            state.lifetime = lifetime;
             OplockStreamLease {
                 retained: DeferredStreamLease { owner, fcb },
             }
@@ -2032,10 +2018,9 @@ impl FileControlBlockLedger {
     ) -> DriverResult<()> {
         let mut tables = self.lock.acquire();
         let table = &mut tables.table;
-        let Some(fcb) = find_file_control_block_in_table(table, node) else {
+        let Some((_, state)) = table.entry_mut(StreamKey::Current(node)) else {
             return Ok(());
         };
-        let state = table.open_state_mut(fcb);
         state.require_new_share_admission()?;
         state.locations.with_prospective_sharing(location, |link| {
             state.shares.check_operation(file, access, sharing, link)
@@ -2304,11 +2289,11 @@ impl FileControlBlockLedger {
     ) -> DriverResult<()> {
         let tables = self.lock.acquire();
         let table = &tables.table;
-        let Some(fcb) = find_file_control_block_in_table(table, node) else {
+        let Some((stream, state)) = table.entry(StreamKey::Current(node)) else {
             return Ok(());
         };
-        table.retained.require_linked(fcb)?;
-        table.open_state(fcb).locations.ensure_openable(location)
+        table.retained.require_linked(NonNull::from(stream))?;
+        state.locations.ensure_openable(location)
     }
 
     /// Ends cached appends to a node's live stream and observes the bytes that they added since
@@ -2321,8 +2306,9 @@ impl FileControlBlockLedger {
     ) -> DriverResult<Option<crate::request::file_info::AppendedData>> {
         let tables = self.lock.acquire();
         let table = &tables.table;
-        find_file_control_block_in_table(table, node)
-            .map_or(Ok(None), |fcb| table.resident(fcb).stop_cached_appends())
+        table
+            .stream(StreamKey::Current(node))
+            .map_or(Ok(None), FileControlBlock::stop_cached_appends)
     }
 
     /// Reads the sizes of a node's live stream, if one is resident.
@@ -2331,11 +2317,11 @@ impl FileControlBlockLedger {
     pub(super) fn resident_stream_sizes(&self, node: NodeId) -> DriverResult<Option<StreamSizes>> {
         let tables = self.lock.acquire();
         let table = &tables.table;
-        let Some(fcb) = find_file_control_block_in_table(table, node) else {
+        let Some(stream) = table.stream(StreamKey::Current(node)) else {
             return Ok(None);
         };
-        table.retained.require_linked(fcb)?;
-        table.resident(fcb).stream_sizes().map(Some)
+        table.retained.require_linked(NonNull::from(stream))?;
+        stream.stream_sizes().map(Some)
     }
 
     /// Snapshots every namespace link through which a handle is still active.
@@ -2379,8 +2365,8 @@ impl FileControlBlockLedger {
     ) -> DriverResult<DriverVec<OpenedLocation>> {
         let tables = self.lock.acquire();
         let table = &tables.table;
-        match find_file_control_block_in_table(table, node) {
-            Some(fcb) => table.open_state(fcb).locations.retained_names(),
+        match table.entry(StreamKey::Current(node)) {
+            Some((_, state)) => state.locations.retained_names(),
             None => Ok(DriverVec::new()),
         }
     }
@@ -2389,12 +2375,11 @@ impl FileControlBlockLedger {
     pub(super) fn node_handle_occupancy(&self, node: NodeId) -> NodeHandleOccupancy {
         let tables = self.lock.acquire();
         let table = &tables.table;
-        find_file_control_block_in_table(table, node).map_or(NodeHandleOccupancy::Vacant, |fcb| {
-            table
-                .open_state(fcb)
-                .shares
-                .occupancy(tables.handle_releases)
-        })
+        table
+            .entry(StreamKey::Current(node))
+            .map_or(NodeHandleOccupancy::Vacant, |(_, state)| {
+                state.shares.occupancy(tables.handle_releases)
+            })
     }
 
     /// Returns the current releasing-handle share-removal generation.
@@ -2447,7 +2432,11 @@ fn record_reused_file_control_block_open(
     claim: ShareClaim<'_>,
     share_check: FileControlBlockShareCheck,
 ) -> DriverResult<AdmittedShare> {
-    let resident = table.resident(fcb);
+    let (resident, state) = table
+        .entry_mut(StreamKey::Retained(fcb))
+        .unwrap_or_else(|| {
+            KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck()
+        });
     if resident.is_paging_file()
         && (!matches!(share_check, FileControlBlockShareCheck::ExistingNode(policy)
             if policy.file_mode == crate::irp::CreateFileMode::PagingFile)
@@ -2455,7 +2444,6 @@ fn record_reused_file_control_block_open(
     {
         return Err(DriverError::ShareAccessConflict);
     }
-    let state = table.open_state_mut(fcb);
     let references = state.next_file_object_reference()?;
     let share = state.record_share_access(claim, share_check)?;
     native_residents.publish(&mut state.lifetime, references);
@@ -2550,15 +2538,13 @@ fn oplock_grant_available(mutations: &DriverVec<OplockMutationEntry>, node: Node
     mutations.iter().all(|entry| entry.node != node)
 }
 
-/// Finds a VCB-owned FCB by node identity.
-fn find_file_control_block_in_table(
-    table: &FcbRegistry,
-    node: NodeId,
-) -> Option<NonNull<FileControlBlock>> {
-    table
-        .node_index(node)
-        .and_then(|index| table.get(index))
-        .map(|fcb| NonNull::from(fcb.as_ref().get_ref()))
+/// A retired allocation can still have a resident pointer. Only the current
+/// inode binding is eligible for a namespace lookup.
+enum StreamKey {
+    /// Current allocation of this node, if resident.
+    Current(NodeId),
+    /// Exact lifetime retained by an existing owner, even after unlink.
+    Retained(NonNull<FileControlBlock>),
 }
 
 /// Ledger-owned FCB open state is borrowed only through the registry that holds the FCB.
@@ -2566,40 +2552,72 @@ fn find_file_control_block_in_table(
 /// The ledger guard holds the resource exclusively. Within that guard, `&FcbRegistry` permits
 /// shared observations and `&mut FcbRegistry` excludes other borrows of the resident open states.
 impl FcbRegistry {
+    /// Resolve both kinds of identity from the owning storage. Never derive
+    /// a borrow from a caller's raw pointer.
+    fn stream(&self, key: StreamKey) -> Option<&FileControlBlock> {
+        let index = match key {
+            StreamKey::Current(node) => self.node_index(node)?,
+            StreamKey::Retained(fcb) => self.pointer_index(fcb)?,
+        };
+        Some(self.get(index)?.as_ref().get_ref())
+    }
+
     /// Returns a resident FCB after validating its membership in this registry.
     fn resident(&self, fcb: NonNull<FileControlBlock>) -> &FileControlBlock {
-        self.pointer_index(fcb)
-            .and_then(|index| self.get(index))
-            .map(|candidate| candidate.as_ref().get_ref())
+        self.stream(StreamKey::Retained(fcb)).unwrap_or_else(|| {
+            KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck()
+        })
+    }
+
+    /// Borrows the selected stream and its state under the same ledger guard.
+    #[expect(
+        unsafe_code,
+        reason = "the shared registry borrow pins the selected owner and excludes all mutation of its open-state cell"
+    )]
+    fn entry(&self, key: StreamKey) -> Option<(&FileControlBlock, &FileControlBlockOpenState)> {
+        let stream = self.stream(key)?;
+        let state = unsafe {
+            // SAFETY: All open-state borrows go through the owning registry.
+            // Its shared borrow prevents both removal and exclusive access.
+            &*stream.open_state.get()
+        };
+        Some((stream, state))
+    }
+
+    /// Obtains the state exclusively without a second lookup by address.
+    #[expect(
+        unsafe_code,
+        reason = "the exclusive registry borrow permits one mutable view of the selected owner's open-state cell"
+    )]
+    fn entry_mut(
+        &mut self,
+        key: StreamKey,
+    ) -> Option<(&FileControlBlock, &mut FileControlBlockOpenState)> {
+        let stream = self.stream(key)?;
+        let state = unsafe {
+            // SAFETY: Only the registry may borrow this UnsafeCell. Its exclusive
+            // borrow lasts for both results, including the shared stream reference.
+            &mut *stream.open_state.get()
+        };
+        Some((stream, state))
+    }
+
+    /// A retained owner losing its registry membership is a lifetime violation.
+    fn open_state(&self, fcb: NonNull<FileControlBlock>) -> &FileControlBlockOpenState {
+        self.entry(StreamKey::Retained(fcb))
             .unwrap_or_else(|| {
                 KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck()
             })
+            .1
     }
 
-    /// Borrows one resident FCB's open state for observation.
-    #[expect(
-        unsafe_code,
-        reason = "membership lookup keeps the FCB resident and the shared registry borrow excludes mutation of its open-state cell"
-    )]
-    fn open_state(&self, fcb: NonNull<FileControlBlock>) -> &FileControlBlockOpenState {
-        unsafe {
-            // SAFETY: Resident open state is borrowed only through this registry, and `&self`
-            // excludes every mutable borrow made through it.
-            &*self.resident(fcb).open_state.get()
-        }
-    }
-
-    /// Borrows one resident FCB's open state for mutation.
-    #[expect(
-        unsafe_code,
-        reason = "the registry verifies membership and its exclusive borrow permits one mutable view through the resident FCB's UnsafeCell"
-    )]
+    /// A retained owner losing its registry membership is a lifetime violation.
     fn open_state_mut(&mut self, fcb: NonNull<FileControlBlock>) -> &mut FileControlBlockOpenState {
-        unsafe {
-            // SAFETY: Resident open state is borrowed only through this registry, and `&mut self`
-            // excludes every other borrow made through it.
-            &mut *self.resident(fcb).open_state.get()
-        }
+        self.entry_mut(StreamKey::Retained(fcb))
+            .unwrap_or_else(|| {
+                KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck()
+            })
+            .1
     }
 
     /// Visits every resident FCB with its open state for observation.

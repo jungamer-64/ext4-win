@@ -326,7 +326,8 @@ impl FcbRegistry {
 )]
 mod index_tests {
     use super::super::{
-        FileControlBlockLedger, StagedNodeStreamMetadata, find_file_control_block_in_table,
+        FileControlBlockLedger, StagedNodeStreamMetadata, StreamKey,
+        find_file_control_block_in_table,
     };
     use super::*;
     use crate::kernel::{
@@ -489,6 +490,13 @@ mod index_tests {
             Err(DriverError::FileClosed)
         );
         assert_eq!(table.current_node(second_pointer), Ok(node));
+        // A current-node mutation must leave the retired allocation's state intact.
+        let (_, state) = table
+            .entry_mut(StreamKey::Current(node))
+            .ok_or(DriverError::FileClosed)?;
+        state.allocation_reserved = true;
+        assert!(table.open_state(second_pointer).allocation_reserved);
+        assert!(!table.open_state(first_pointer).allocation_reserved);
         assert_eq!(
             table.existing_open_candidate(node, next),
             Some(Ok(second_pointer))
@@ -499,6 +507,8 @@ mod index_tests {
         );
         table.retire_inode(node.inode());
 
+        assert!(table.entry(StreamKey::Current(node)).is_none());
+        assert!(table.open_state(second_pointer).allocation_reserved);
         let third = allocate(newest)?;
         let third_pointer = NonNull::from(third.as_ref().get_ref());
         table
