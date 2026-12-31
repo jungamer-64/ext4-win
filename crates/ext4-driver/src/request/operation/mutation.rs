@@ -79,7 +79,7 @@ enum PreparedMutationRequest {
     Relocation(crate::request::cluster_control::RelocationRequest),
     /// The retained writable file grants persistent zero retirement.
     ZeroOnDeallocation,
-    /// Logical create pins mapping and effective creator principals before any replay.
+    /// Logical create pins the access mapping and any required child ownership before replay.
     Create {
         /// Immutable mapping observed by traverse, existing open and prepared child security.
         mapping: crate::identity::IdentitySnapshot,
@@ -240,17 +240,8 @@ impl PreparedMutationRequest {
                     if access.mounted_profile().access() == ext4_core::MediaAccess::ReadOnly {
                         parameters.require_read_only_open()?;
                     }
-                    let policy = parameters.access_check();
-                    match active
-                        .create_access_state(policy)?
-                        .creator_identity(&mapping.get().map)
-                    {
-                        Ok(owner) => Ok(crate::identity::CreationIdentity::Mapped(owner)),
-                        Err(DriverError::AccessDenied) => {
-                            Ok(crate::identity::CreationIdentity::Unmapped)
-                        }
-                        Err(error) => Err(error),
-                    }
+                    let mut state = active.create_access_state(parameters.access_check())?;
+                    parameters.capture_creator(|| state.creator_identity(&mapping.get().map))
                 })?;
                 Ok(Self::Create {
                     mapping,

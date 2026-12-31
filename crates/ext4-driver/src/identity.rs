@@ -18,9 +18,11 @@ const READ_CAPACITY: usize =
 /// Operation-owned table; acquired access remains independent of later slot publication.
 pub(crate) type IdentitySnapshot = Shared<MappingSnapshot>;
 
-/// Effective creator identity captured once even when the create ultimately opens an existing inode.
+/// Inode ownership eligibility fixed before the first path lookup.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum CreationIdentity {
+    /// This request cannot create a child, so it carries no token principal snapshot.
+    ExistingOnly,
     /// Both token principals are explicitly mapped.
     Mapped(ext4_core::Ext4Owner),
     /// Existing-object opens remain possible, but inode creation is forbidden.
@@ -29,9 +31,10 @@ pub(crate) enum CreationIdentity {
 impl CreationIdentity {
     /// Requires explicit identity before a child inode can be constructed.
     /// # Errors
-    /// Returns access denied for either unmapped token principal.
+    /// Rejects unmapped principals and detects an existing-only request reaching child creation.
     pub(crate) const fn require(self) -> DriverResult<ext4_core::Ext4Owner> {
         match self {
+            Self::ExistingOnly => Err(DriverError::InternalInvariantViolation),
             Self::Mapped(owner) => Ok(owner),
             Self::Unmapped => Err(DriverError::AccessDenied),
         }
@@ -43,7 +46,7 @@ impl CreationIdentity {
 pub(crate) struct CreationContext<'a> {
     /// The same immutable table used by every descriptor and creator conversion.
     pub(crate) mapping: &'a ext4_security::IdentityMap,
-    /// Effective token principals captured at operation admission.
+    /// Effective token principals for requests that can create an inode.
     pub(crate) creator: CreationIdentity,
 }
 

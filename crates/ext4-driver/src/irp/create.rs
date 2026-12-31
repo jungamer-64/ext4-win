@@ -82,6 +82,30 @@ impl CreateParameters {
         })
     }
 
+    /// Only a named path that can allocate a child needs the token's user and primary
+    /// group. Capture both at admission even if a later pass finds an existing child.
+    /// The request still needs the normal access checks on the resolved target.
+    /// # Errors
+    /// A missing mapping bars creation but permits an existing open. Native token
+    /// query failures for a possible creation abort admission.
+    pub(crate) fn capture_creator(
+        self,
+        query: impl FnOnce() -> DriverResult<ext4_core::Ext4Owner>,
+    ) -> DriverResult<crate::identity::CreationIdentity> {
+        use crate::identity::CreationIdentity;
+        if !self.disposition.allows_creation()
+            || self.target_selection == CreateTargetSelection::ParentDirectory
+            || self.name_interpretation == CreateNameInterpretation::FileReference
+        {
+            return Ok(CreationIdentity::ExistingOnly);
+        }
+        match query() {
+            Ok(owner) => Ok(CreationIdentity::Mapped(owner)),
+            Err(DriverError::AccessDenied) => Ok(CreationIdentity::Unmapped),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Allows only existing-object opens that cannot request a media effect.
     /// MAXIMUM_ALLOWED is resolved by the normal access check before the final grant check.
     /// # Errors
@@ -1215,6 +1239,14 @@ pub(crate) enum CreateSharingCheck {
 }
 
 impl CreateDisposition {
+    /// A missing final component can become a new inode only for these dispositions.
+    pub(crate) const fn allows_creation(self) -> bool {
+        match self {
+            Self::Open | Self::Overwrite => false,
+            Self::Create | Self::OpenIf | Self::OverwriteIf | Self::Supersede => true,
+        }
+    }
+
     /// Reads the disposition from the high byte of `Create.Options`.
     /// # Errors
     ///
@@ -1609,6 +1641,64 @@ pub(super) const FILE_SHARE_ACCESS_MASK: wdk_sys::USHORT = 0x0007;
 )]
 mod privilege_tests {
     use super::{CreateDisposition, CreatePrivilegeAccess};
+
+    #[test]
+    #[expect(
+        clippy::missing_errors_doc,
+        clippy::panic_in_result_fn,
+        reason = "the harness propagates invalid create option fixtures but asserts simulated token query outcomes"
+    )]
+    fn creator_token_queries_follow_child_creation_eligibility() -> super::DriverResult<()> {
+        use super::*;
+        use crate::identity::CreationIdentity;
+
+        let decode = |disposition, options, flags| {
+            CreateParameters::decode(
+                wdk_sys::GENERIC_READ,
+                (disposition << CREATE_DISPOSITION_SHIFT) | options,
+                FILE_SHARE_ACCESS_MASK,
+                IrpBufferLength(0),
+                flags,
+            )
+        };
+        let parent = u8::try_from(wdk_sys::SL_OPEN_TARGET_DIRECTORY)
+            .map_err(|_| DriverError::InternalInvariantViolation)?;
+        let fail = || Err(DriverError::InsufficientResources);
+        for parameters in [
+            decode(FILE_OPEN_DISPOSITION, 0, 0)?,
+            decode(FILE_OVERWRITE_DISPOSITION, 0, 0)?,
+            decode(FILE_OPEN_IF_DISPOSITION, 0, parent)?,
+            decode(FILE_OPEN_DISPOSITION, wdk_sys::FILE_OPEN_BY_FILE_ID, 0)?,
+        ] {
+            let identity = parameters.capture_creator(fail)?;
+            assert!(matches!(identity, CreationIdentity::ExistingOnly));
+            assert_eq!(
+                identity.require(),
+                Err(DriverError::InternalInvariantViolation)
+            );
+        }
+        for disposition in [
+            FILE_CREATE_DISPOSITION,
+            FILE_OPEN_IF_DISPOSITION,
+            FILE_OVERWRITE_IF_DISPOSITION,
+            FILE_SUPERSEDE_DISPOSITION,
+        ] {
+            let parameters = decode(disposition, 0, 0)?;
+            assert!(matches!(
+                parameters.capture_creator(fail),
+                Err(DriverError::InsufficientResources)
+            ));
+        }
+        let conditional = decode(FILE_OPEN_IF_DISPOSITION, 0, 0)?;
+        let unmapped = conditional.capture_creator(|| Err(DriverError::AccessDenied))?;
+        assert_eq!(unmapped.require(), Err(DriverError::AccessDenied));
+        let owner = ext4_core::Ext4Owner::new(
+            ext4_core::Ext4Uid::from_u32(1200),
+            ext4_core::Ext4Gid::from_u32(310),
+        );
+        assert_eq!(conditional.capture_creator(|| Ok(owner))?.require()?, owner);
+        Ok(())
+    }
 
     #[test]
     fn read_only_open_checks_request_and_effective_grant_not_sharing() {

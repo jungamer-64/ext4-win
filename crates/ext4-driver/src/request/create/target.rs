@@ -601,18 +601,13 @@ fn resolve_path<R: CommittedReadPass>(
             }
             Ok(ChildLookup::NotFound) if position == PathComponentPosition::Final => {
                 // An existing-only lookup needs traversal, never add-child rights on the parent.
-                return match disposition {
-                    CreateDisposition::Open | CreateDisposition::Overwrite => {
-                        Err(DriverError::ObjectNameNotFound)
-                    }
-                    CreateDisposition::Create
-                    | CreateDisposition::OpenIf
-                    | CreateDisposition::OverwriteIf
-                    | CreateDisposition::Supersede => Ok(CreateTargetLookup::Missing {
-                        parent: parent_id,
-                        name: component.name().to_ext4()?,
-                    }),
-                };
+                if !disposition.allows_creation() {
+                    return Err(DriverError::ObjectNameNotFound);
+                }
+                return Ok(CreateTargetLookup::Missing {
+                    parent: parent_id,
+                    name: component.name().to_ext4()?,
+                });
             }
             Ok(ChildLookup::Special(_))
                 if position == PathComponentPosition::Final
