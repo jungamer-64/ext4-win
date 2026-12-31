@@ -650,17 +650,6 @@ impl StreamCacheLease {
         self.stream().stream_context.close_cache_writeback()
     }
 
-    /// Retains the deferred lease only when a worker must establish direct I/O coherency.
-    /// # Errors
-    /// A revoked volume or malformed stream terminates the request before worker submission.
-    pub(crate) fn pending_direct_purge(self) -> DriverResult<Option<Self>> {
-        if self.stream().stream_context.try_complete_empty_purge()? {
-            Ok(None)
-        } else {
-            Ok(Some(self))
-        }
-    }
-
     /// Flushes and purges the shared cache before direct or size-changing I/O.
     /// # Errors
     ///
