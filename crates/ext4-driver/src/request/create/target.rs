@@ -378,7 +378,18 @@ struct CreatePathName {
     /// Rooting syntax encoded by the raw FILE_OBJECT name.
     rooting: CreateNameRooting,
     /// Validated Windows path components after removing the syntactic root prefix.
-    components: DriverVec<CreatePathComponent>,
+    components: PathComponents,
+}
+
+/// Keep a single leaf in the captured create. Only paths with parents need a list.
+#[derive(Debug, Eq, PartialEq)]
+enum PathComponents {
+    /// The related object, volume, or root itself.
+    Empty,
+    /// A single lookup relative to the selected directory.
+    Leaf(CreatePathComponent),
+    /// Multiple components in traversal order.
+    Nested(DriverVec<CreatePathComponent>),
 }
 
 impl CreatePathName {
@@ -745,46 +756,6 @@ fn resolve_final_node(
             location,
         })),
     }
-}
-
-/// Records each component and its unparsed suffix length. An empty path yields no
-/// components, and one separator after the final name adds no empty component.
-/// # Errors
-///
-/// Rejects empty interior or invalid Windows components. Suffix length conversion and
-/// storage for names and component descriptors can also fail.
-fn path_components(units: &[u16]) -> DriverResult<DriverVec<CreatePathComponent>> {
-    if units.is_empty() {
-        return Ok(DriverVec::new());
-    }
-    let mut components = DriverVec::new();
-    let mut remaining = units;
-    loop {
-        let separator = remaining.iter().position(|unit| *unit == UTF16_BACKSLASH);
-        let (component, suffix) = match separator {
-            Some(index) => remaining
-                .split_at_checked(index)
-                .ok_or(DriverError::InvalidParameter)?,
-            None => (remaining, &[][..]),
-        };
-        components
-            .try_push_owned(CreatePathComponent {
-                name: WindowsName::from_utf16(component)?,
-                unparsed_path: UnparsedPathLength::from_utf16_suffix(suffix)?,
-            })
-            .map_err(|error| error.into_parts().0)?;
-        if suffix.is_empty() {
-            break;
-        }
-        let next = suffix
-            .strip_prefix(&[UTF16_BACKSLASH])
-            .ok_or(DriverError::InternalInvariantViolation)?;
-        if next.is_empty() {
-            break;
-        }
-        remaining = next;
-    }
-    Ok(components)
 }
 
 impl ResolvedNode {
