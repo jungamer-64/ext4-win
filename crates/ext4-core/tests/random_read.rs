@@ -200,7 +200,17 @@ impl Mounted {
                 &mut NoCrypto,
                 |pass| read(pass),
             ) {
-                ReadTransition::SubmitLower { request, suspended } => {
+                ReadTransition::SubmitLower {
+                    request,
+                    mut suspended,
+                } => {
+                    // Service the entire admitted group in memory before the next
+                    // pass. Every transfer is counted, including peers. The elapsed
+                    // time does not model concurrent device service.
+                    for _ in 0..suspended.reserve_peers(512) {
+                        let (peer, transfer) = suspended.issue_peer(512).ok_or(Error::DeviceIo)?;
+                        suspended.join_peer(peer, self.image.complete(transfer)?);
+                    }
                     event = StorageEvent::StorageCompleted(self.image.complete(request)?);
                     operation = suspended;
                 }

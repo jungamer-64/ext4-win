@@ -164,3 +164,83 @@ fn a_failed_or_missing_peer_fails_the_read_that_requires_it() -> Result<()> {
     }
     Ok(())
 }
+
+/// A single user window crossing a backwards physical boundary has two
+/// required transfers. Neither the head nor the tail includes a gap.
+#[test]
+fn separated_window_tail_can_complete_before_its_head() -> Result<()> {
+    let mut trips = Vec::new();
+    for host in [
+        Host::Issues(0),
+        Host::Issues(1),
+        Host::FailsPeer,
+        Host::LosesPeer,
+    ] {
+        let mut fixture = Fixture::new()?;
+        let file = fixture.a;
+        fixture.mutate(|pass| {
+            let selected = pass.file(file)?;
+            pass.write_file_range(selected, window_offset(2)?, &[0x77; WINDOW])?;
+            pass.write_file_range(selected, window_offset(1)?, &[0x31; WINDOW])
+        })?;
+        fixture.remount()?;
+        let mut operation = EpochReadOperation::new(&fixture.profile);
+        let mut event = StorageEvent::Admitted;
+        let mut count = 0_usize;
+        let mut peers = 0_usize;
+        let mut buffer = vec![0; 2 * WINDOW];
+        let result = loop {
+            let transition = operation.run(
+                event,
+                fixture
+                    .coordinator
+                    .read_context(fixture.cache.access(&fixture.epoch))?,
+                fixture.crypto.as_mut(),
+                |pass| pass.read_file(file, window_offset(1)?, &mut buffer),
+            );
+            match transition {
+                ReadTransition::Complete(result) => break result,
+                ReadTransition::SubmitLower {
+                    request,
+                    mut suspended,
+                } => {
+                    count += 1;
+                    if !matches!(host, Host::Issues(0)) && suspended.reserve_peers(512) != 0 {
+                        let (peer, tail) = suspended.issue_peer(512).ok_or(Error::DeviceIo)?;
+                        peers += 1;
+                        match host {
+                            Host::Issues(_) => {
+                                suspended.join_peer(peer, fixture.disk.complete(tail)?)
+                            }
+                            Host::FailsPeer => suspended.join_peer(
+                                peer,
+                                StorageCompletion::failure(
+                                    CompletedStorageTransfer::from_request(tail),
+                                    Error::DeviceIo,
+                                ),
+                            ),
+                            Host::LosesPeer => {}
+                        }
+                    }
+                    event = StorageEvent::StorageCompleted(fixture.disk.complete(request)?);
+                    operation = suspended;
+                }
+            }
+        };
+        assert_eq!(peers, usize::from(!matches!(host, Host::Issues(0))));
+        match host {
+            Host::Issues(_) => {
+                assert_eq!(result?.as_usize(), 2 * WINDOW);
+                assert_eq!(buffer.get(..WINDOW), Some([0x31; WINDOW].as_slice()));
+                assert_eq!(buffer.get(WINDOW..), Some([0x77; WINDOW].as_slice()));
+                trips.push(count);
+            }
+            Host::FailsPeer | Host::LosesPeer => assert_eq!(result, Err(Error::DeviceIo)),
+        }
+    }
+    let [serial, grouped] = trips.as_slice() else {
+        return Err(Error::DeviceIo);
+    };
+    assert_eq!(*serial, grouped + 1);
+    Ok(())
+}

@@ -1,8 +1,7 @@
 //! One lower transfer for physically close initialized extent runs.
 //!
-//! Lower reads are serialized per operation: every transcript miss suspends the resolve pass,
-//! and the next pass replays the mapping before it can issue another request. A fragmented
-//! file therefore costs one device round trip and one complete replay per physical run.
+//! A transcript miss suspends the resolve pass. The host can issue independent
+//! required reads together, but each unissued run needs another round trip.
 //! When consecutive initialized runs are laid out forward on the device with only small gaps,
 //! reading the covering span once and discarding the gap bytes replaces those round trips.
 //! The bridged bytes never reach the caller; only run payload is copied into its output.

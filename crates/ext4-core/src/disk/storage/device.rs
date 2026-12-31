@@ -87,6 +87,17 @@ impl<'transcript> OperationDevice<'transcript> {
         self.transcript.admit_read_ahead()
     }
 
+    /// After a payload miss, offer the final independent run to the same transfer
+    /// group. Only an inode-dependent passthrough read has exactly the same source
+    /// on replay. A declined preparation leaves the ordered read responsible for
+    /// range, overlay and allocation failures. Issued I/O failures are integrated
+    /// by the transcript even when the peer completes before the primary.
+    pub(crate) fn prepare_exact_tail(&mut self, offset: ByteOffset, length: usize) {
+        if self.range_is_passthrough(offset, length) == Ok(true) {
+            self.transcript.prepare_exact_tail(offset, length);
+        }
+    }
+
     /// Total addressable device length.
     pub(crate) const fn len(&self) -> DeviceLength {
         self.transcript.len()

@@ -92,6 +92,13 @@ struct CompletedRead {
     stamp: Option<CacheReadStamp>,
 }
 
+impl CompletedRead {
+    /// A covering image never satisfies an exact read, even with identical coordinates.
+    fn matches(&self, offset: ByteOffset, length: usize, source: ReadSource) -> bool {
+        self.offset == offset && self.bytes.len() == length && self.scope == source.scope()
+    }
+}
+
 /// Only required reads can acquire metadata registration provenance.
 #[derive(Clone, Copy, Debug)]
 enum ReadSource {
@@ -340,9 +347,11 @@ impl StorageTranscript {
         if byte_count == 0 {
             return Ok(None);
         }
-        if let Some(read) = self.completed_reads.iter().find(|read| {
-            read.offset == offset && read.bytes.len() == byte_count && read.scope == source.scope()
-        }) {
+        if let Some(read) = self
+            .completed_reads
+            .iter()
+            .find(|read| read.matches(offset, byte_count, source))
+        {
             return Ok(Some(read));
         }
         if matches!(
@@ -377,6 +386,28 @@ impl StorageTranscript {
     /// ranges that the operation cannot complete without.
     pub(crate) fn admit_read_ahead(&mut self) -> bool {
         matches!(self.read, TranscriptRead::Prepared(_)) && self.ahead.admit()
+    }
+
+    /// Offer only the still-missing suffix, without opening read-ahead for
+    /// subsequent unrelated reads or changing the ordered pass's failure point.
+    fn prepare_exact_tail(&mut self, offset: ByteOffset, length: usize) {
+        let source = ReadSource::Required(None);
+        if length == 0
+            || validate_device_range(self.length, offset, length).is_err()
+            || self
+                .completed_reads
+                .iter()
+                .any(|read| read.matches(offset, length, source))
+        {
+            return;
+        }
+        let open = self.ahead.is_admitting();
+        if self.admit_read_ahead() {
+            self.prepare_ahead(offset, length, source);
+            if !open {
+                self.ahead.close();
+            }
+        }
     }
 
     /// Adds a miss to an open group unless an equal transfer already belongs to it. Memory

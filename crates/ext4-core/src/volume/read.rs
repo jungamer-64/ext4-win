@@ -1999,8 +1999,20 @@ impl EpochReadView<'_, '_> {
                         )
                         .ok_or(Error::ArithmeticOverflow)?;
                     let mut plan = BridgedRead::new(completed, chunk, device_offset);
-                    self.bridge_initialized_runs(extent_tree, offset, &mut plan, window_end)?;
-                    plan.read_into(&mut self.device, out)?
+                    let tail =
+                        self.bridge_initialized_runs(extent_tree, offset, &mut plan, window_end)?;
+                    match plan.read_into(&mut self.device, out) {
+                        Err(Error::OperationSuspended) => {
+                            if window_end == out.len()
+                                && self.tracks_read_observations()
+                                && let Some((start, length)) = tail
+                            {
+                                self.device.prepare_exact_tail(start, length);
+                            }
+                            return Err(Error::OperationSuspended);
+                        }
+                        result => result?,
+                    }
                 }
                 ExtentBlockRun::Uninitialized { .. } | ExtentBlockRun::Hole { .. } => {
                     out.get_mut(completed..end)
@@ -2016,7 +2028,9 @@ impl EpochReadView<'_, '_> {
 
     /// Extends a plan with the initialized runs that follow it in the same read window while
     /// they stay forward and close on the device. Mapping stops at the first hole, unwritten
-    /// run, distant or backward run, or the window end; that run is mapped again by the caller.
+    /// run, distant or backward run, or the window end. A rejected initialized run
+    /// that reaches the window end is an exact transfer if the request ends there.
+    /// Shorter runs may join a different covering span on replay.
     /// # Errors
     /// Propagates mapping, suspension and range arithmetic failures.
     fn bridge_initialized_runs(
@@ -2025,19 +2039,19 @@ impl EpochReadView<'_, '_> {
         offset: u64,
         plan: &mut BridgedRead,
         window_end: usize,
-    ) -> Result<()> {
+    ) -> Result<Option<(ByteOffset, usize)>> {
         let block_size = self.superblock.block_size();
         let width = u64::from(block_size.bytes());
         loop {
             let next = plan.output_end()?;
             let Some(remaining) = window_end.checked_sub(next).filter(|bytes| *bytes != 0) else {
-                return Ok(());
+                return Ok(None);
             };
             let position = offset
                 .checked_add(u64::try_from(next).map_err(|_| Error::ArithmeticOverflow)?)
                 .ok_or(Error::ArithmeticOverflow)?;
             if !position.is_multiple_of(width) {
-                return Ok(());
+                return Ok(None);
             }
             let remaining = u64::try_from(remaining).map_err(|_| Error::ArithmeticOverflow)?;
             let blocks = NonZeroU64::new(round_up_div(remaining, width)?)
@@ -2057,7 +2071,7 @@ impl EpochReadView<'_, '_> {
                 self.leaves.as_deref_mut(),
             )?
             else {
-                return Ok(());
+                return Ok(None);
             };
             let length = mapped
                 .get()
@@ -2065,11 +2079,10 @@ impl EpochReadView<'_, '_> {
                 .ok_or(Error::ArithmeticOverflow)?
                 .min(remaining);
             let device = block_size.offset_of(physical_start)?;
-            if !plan.try_extend(
-                usize::try_from(length).map_err(|_| Error::ArithmeticOverflow)?,
-                device,
-            )? {
-                return Ok(());
+            let last = length == remaining;
+            let length = usize::try_from(length).map_err(|_| Error::ArithmeticOverflow)?;
+            if !plan.try_extend(length, device)? {
+                return Ok(last.then_some((device, length)));
             }
         }
     }
