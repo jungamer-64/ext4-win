@@ -80,8 +80,14 @@ impl SlotTable {
         unsafe {
             // SAFETY: The occupancy field is exclusively borrowed and unpublished.
             occupied.write(0);
-            // SAFETY: This distinct field belongs to the same unpublished table.
-            core::ptr::addr_of_mut!((*table).phases).write(PhaseIndex::default());
+        }
+        let phases = unsafe {
+            // SAFETY: The table allocation includes the index, disjoint from membership.
+            core::ptr::addr_of_mut!((*table).phases)
+        };
+        unsafe {
+            // SAFETY: No slot is live until the empty phase index is installed.
+            phases.write(PhaseIndex::default());
         }
         let entries = unsafe {
             // SAFETY: The entire fixed array is disjoint from the initialized scalar.
