@@ -59,25 +59,29 @@ impl Project {
             Self::Nushell => 16 << 30,
         }
     }
-    /// Pinned release of a project that this repository does not own.
-    const fn upstream(self) -> Option<Upstream> {
+    /// Fixed input for the timed compiler workload, including self builds.
+    const fn upstream(self) -> Upstream {
         match self {
-            Self::Ext4win => None,
-            Self::Ripgrep => Some(Upstream {
+            Self::Ext4win => Upstream {
+                repository: "https://github.com/jungamer-64/ext4-win",
+                release: "benchmark snapshot",
+                commit: "3db10781369956d2e4cfd8a83ea1321345aabfaf",
+            },
+            Self::Ripgrep => Upstream {
                 repository: "https://github.com/BurntSushi/ripgrep",
                 release: "16.0.0",
                 commit: "669cb4c755db20b26c3af3d923c042ae224c7496",
-            }),
-            Self::Nushell => Some(Upstream {
+            },
+            Self::Nushell => Upstream {
                 repository: "https://github.com/nushell/nushell",
                 release: "0.118.0",
                 commit: "9d9b5bd62f818f160df11c0e6cea6482fb7459d0",
-            }),
-            Self::Godot => Some(Upstream {
+            },
+            Self::Godot => Upstream {
                 repository: "https://github.com/godotengine/godot",
                 release: "4.8-stable",
                 commit: "6b1d9928daae3867beddb1110a99468b4b09cf34",
-            }),
+            },
         }
     }
 }
@@ -260,14 +264,14 @@ pub(super) struct SconsRecipe {
     pub(super) options: &'static [&'static str],
 }
 
-/// Release of an external repository, identified by its commit.
+/// Build input identified by its commit.
 #[derive(Clone, Copy, Debug, Serialize)]
 pub(super) struct Upstream {
     /// Clone address.
     repository: &'static str,
     /// Name of the release for readers of the report.
     release: &'static str,
-    /// Commit that the release tag names.
+    /// Exact commit used by every location.
     commit: &'static str,
 }
 impl Upstream {
@@ -344,11 +348,10 @@ impl Sources {
         project: Project,
         repository: SourceSnapshot,
     ) -> TaskResult<Self> {
-        let Some(upstream) = project.upstream() else {
-            return Ok(Self::Repository(repository));
-        };
+        let upstream = project.upstream();
         let checkout = upstream.checkout(root)?;
-        Ok(Self::Upstream {
+        Ok(Self {
+            driver: repository,
             upstream,
             snapshot: SourceSnapshot::of_checkout(&checkout)?,
             checkout,
@@ -358,33 +361,22 @@ impl Sources {
     /// # Errors
     /// Returns copy failures or different contents.
     pub(super) fn stage(&self, root: &Path, destination: &Path) -> TaskResult<()> {
-        match self {
-            Self::Repository(snapshot) => snapshot.stage(root, destination),
-            Self::Upstream {
-                checkout, snapshot, ..
-            } => snapshot.stage_checkout(checkout, destination),
-        }
+        self.driver.require_unchanged(root)?;
+        self.snapshot.stage_checkout(&self.checkout, destination)
     }
+
     /// # Errors
-    /// Rejects repository sources that no longer match the signed driver.
+    /// Rejects changes to the measured driver while the benchmark owns a live session.
     pub(super) fn require_unchanged(&self, root: &Path) -> TaskResult<()> {
-        match self {
-            Self::Repository(snapshot) => snapshot.require_unchanged(root),
-            Self::Upstream { .. } => Ok(()),
-        }
+        self.driver.require_unchanged(root)
     }
-    /// Release and digest for the report.
+
     /// # Errors
-    /// Returns digest formatting or serialization failures.
+    /// Propagates digest encoding errors for both independently identified inputs.
     pub(super) fn describe(&self) -> TaskResult<serde_json::Value> {
-        let (upstream, snapshot) = match self {
-            Self::Repository(snapshot) => (None, snapshot),
-            Self::Upstream {
-                upstream, snapshot, ..
-            } => (Some(upstream), snapshot),
-        };
         Ok(serde_json::json!({
-            "upstream": upstream, "snapshot_sha256": snapshot.hex_digest()?,
+            "upstream": self.upstream, "snapshot_sha256": self.snapshot.hex_digest()?,
+            "driver_source_sha256": self.driver.hex_digest()?,
         }))
     }
 }

@@ -118,16 +118,7 @@ impl SourceSnapshot {
         Ok(())
     }
 
-    /// Copies just the signed build's inputs into a fresh workspace. Reopen the
-    /// destination through its filesystem before trusting it as a build source.
-    /// # Errors
-    /// Rejects path escapes, an existing workspace, copy failures or a different digest.
-    #[cfg(any(windows, test))]
-    pub(crate) fn stage(&self, repository: &Path, destination: &Path) -> TaskResult<()> {
-        self.stage_listing(&source_listing(repository)?, repository, destination)
-    }
-
-    /// Records every tracked file of a checkout that this repository does not own.
+    /// Records every tracked file of a detached benchmark checkout.
     /// # Errors
     /// Returns Git or file read failures.
     #[cfg(windows)]
@@ -136,16 +127,16 @@ impl SourceSnapshot {
         snapshot_tree(checkout, source_snapshot_paths(&listing)?)
     }
 
-    /// Copies every tracked file of the recorded checkout, with the guarantees of [`Self::stage`].
+    /// Reopens each copied file through the measured filesystem to verify its contents.
     /// # Errors
-    /// See [`Self::stage`].
+    /// Rejects path escapes, an existing workspace, copy failures or a different digest.
     #[cfg(windows)]
     pub(crate) fn stage_checkout(&self, checkout: &Path, destination: &Path) -> TaskResult<()> {
         self.stage_listing(&tracked_listing(checkout)?, checkout, destination)
     }
 
     /// # Errors
-    /// See [`Self::stage`].
+    /// Rejects path escapes, an existing workspace, copy failures or a different digest.
     #[cfg(any(windows, test))]
     fn stage_listing(&self, listing: &[u8], source: &Path, destination: &Path) -> TaskResult<()> {
         let paths = source_snapshot_paths(listing)?;
@@ -1994,10 +1985,12 @@ mod tests {
                 );
             }
             let staged = directory.join("staged");
-            actual.stage(&directory, &staged)?;
+            actual.stage_listing(&source_listing(&directory)?, &directory, &staged)?;
             if fs::read(staged.join("crates/large.rs"))? != large
                 || staged.join("crates/missing.rs").exists()
-                || actual.stage(&directory, &staged).is_ok()
+                || actual
+                    .stage_listing(&source_listing(&directory)?, &directory, &staged)
+                    .is_ok()
             {
                 return Err(io::Error::other("invalid or reused staged source tree").into());
             }
@@ -2010,7 +2003,14 @@ mod tests {
                 .into());
             }
             fs::write(directory.join("crates/large.rs"), b"changed")?;
-            if actual.stage(&directory, &directory.join("changed")).is_ok() {
+            if actual
+                .stage_listing(
+                    &source_listing(&directory)?,
+                    &directory,
+                    &directory.join("changed"),
+                )
+                .is_ok()
+            {
                 return Err(io::Error::other("staged source drift was accepted").into());
             }
             Ok(())

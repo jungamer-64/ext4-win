@@ -199,6 +199,17 @@ fn measure(
 ) -> TaskResult<Value> {
     let outputs = session.directory().join(HOST_OUTPUTS);
     fs::create_dir(&outputs)?;
+    let staging = staging_directory(root, session.id())?;
+    fs::create_dir(&staging)?;
+    let staged = staging.join("src");
+    sources.stage(root, &staged)?;
+    prepare_tools(
+        &Tools::Windows,
+        project,
+        &staged,
+        &outputs.join("warm-up"),
+        true,
+    )?;
     let verifier = VerifierPlan::Inactive;
     let artifact = activate_driver(root, session, verifier)?;
     let (volume, ext4win, images) = measure_ext4win(root, session, project, sources, &outputs)?;
