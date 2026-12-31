@@ -85,7 +85,10 @@ impl MetadataMutation<'_, '_> {
         }
         for block in &self.unchanged_block_dependencies {
             let resource = MutationResource::journal_block(*block);
-            observed.include(resource, coordinator.resource_version(resource))?;
+            observed.record(
+                crate::MutationIntent::Observe(resource),
+                coordinator.resource_version(resource),
+            )?;
         }
         // The completed metadata images required sealed inode slots. Counting their
         // publication roles needs no additional inode decoding or reads.
@@ -140,7 +143,10 @@ impl MetadataMutation<'_, '_> {
         }
         for ancestor in &self.directory_dependencies {
             let resource = MutationResource::inode(*ancestor);
-            observed.include(resource, coordinator.resource_version(resource))?;
+            observed.record(
+                crate::MutationIntent::Observe(resource),
+                coordinator.resource_version(resource),
+            )?;
         }
         if self.primary.required() {
             observed.include(

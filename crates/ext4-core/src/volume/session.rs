@@ -67,7 +67,7 @@ impl MountIdentity {
 }
 
 /// Opaque resource identity used by scheduler intent arbitration.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct MutationResource {
     /// Resource domain kept private from the scheduler.
     domain: MutationResourceDomain,
@@ -76,7 +76,7 @@ pub struct MutationResource {
 }
 
 /// Internal domain of a mutation resource.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum MutationResourceDomain {
     /// One inode record and its node-visible metadata.
     Inode,
@@ -156,6 +156,96 @@ struct ObservedResourceVersion {
     version: ResourceVersion,
 }
 
+/// Dependency retained through reservation. Only updates publish a new version.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MutationIntent {
+    /// Keep the observed value stable until this mutation finishes.
+    Observe(MutationResource),
+    /// Replace the value under exclusive ownership.
+    Update(MutationResource),
+}
+
+impl MutationIntent {
+    /// Ordering and deduplication use the identity independently of permission.
+    const fn resource(self) -> MutationResource {
+        match self {
+            Self::Observe(resource) | Self::Update(resource) => resource,
+        }
+    }
+}
+
+/// Scheduler-owned claims in identity order, without borrowing a pending mutation.
+#[derive(Debug, Eq, PartialEq)]
+pub struct MutationIntents(Vec<MutationIntent>);
+
+impl MutationIntents {
+    /// Combines observations and updates of one identity into a single exclusive claim.
+    /// # Errors
+    /// Returns capacity or allocation failure before any claim can be granted.
+    pub fn collect(intents: impl ExactSizeIterator<Item = MutationIntent>) -> Result<Self> {
+        let mut claims = Vec::new();
+        claims
+            .try_reserve_exact(intents.len())
+            .map_err(|_| Error::OutOfMemory)?;
+        for intent in intents {
+            let resource = intent.resource();
+            if claims
+                .last()
+                .is_none_or(|last: &MutationIntent| last.resource() < resource)
+            {
+                claims.try_push(intent)?;
+                continue;
+            }
+            match claims.binary_search_by_key(&resource, |claim| claim.resource()) {
+                Ok(index) => {
+                    if matches!(intent, MutationIntent::Update(_)) {
+                        *claims.get_mut(index).ok_or(Error::InvalidWriteRange)? = intent;
+                    }
+                }
+                Err(index) => claims.try_insert(index, intent)?,
+            }
+        }
+        Ok(Self(claims))
+    }
+
+    /// Shared observations may pass one another, but never a queued or held update.
+    #[must_use]
+    pub fn conflicts_with(&self, other: &Self) -> bool {
+        let mut left = self.0.iter().copied().peekable();
+        let mut right = other.0.iter().copied().peekable();
+        while let (Some(&a), Some(&b)) = (left.peek(), right.peek()) {
+            match a.resource().cmp(&b.resource()) {
+                core::cmp::Ordering::Less => {
+                    left.next();
+                }
+                core::cmp::Ordering::Greater => {
+                    right.next();
+                }
+                core::cmp::Ordering::Equal => {
+                    if !matches!(
+                        (a, b),
+                        (MutationIntent::Observe(_), MutationIntent::Observe(_))
+                    ) {
+                        return true;
+                    }
+                    left.next();
+                    right.next();
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Dependency recorded at resolution, before scheduler admission.
+#[derive(Clone, Copy, Debug)]
+struct ObservedIntent {
+    /// Strongest claim on this identity.
+    intent: MutationIntent,
+    /// First observed version, including dependencies that will not advance.
+    version: ResourceVersion,
+}
+
 /// Resource set and versions recorded by one resolved mutation.
 #[derive(Debug)]
 pub struct ObservedResourceVersionSet {
@@ -186,11 +276,48 @@ impl ObservedResourceVersionSet {
         resource: MutationResource,
         version: ResourceVersion,
     ) -> Result<()> {
-        if self.entries.iter().any(|entry| entry.resource == resource) {
-            return Ok(());
+        self.record(MutationIntent::Update(resource), version)
+    }
+
+    /// A later update upgrades a shared dependency without replacing its freshness witness.
+    /// # Errors
+    /// Propagates insertion failure before any disk effect.
+    pub(crate) fn record(
+        &mut self,
+        intent: MutationIntent,
+        version: ResourceVersion,
+    ) -> Result<()> {
+        let resource = intent.resource();
+        let entry = ObservedIntent { intent, version };
+        if self
+            .entries
+            .last()
+            .is_none_or(|last| last.intent.resource() < resource)
+        {
+            return self.entries.try_push(entry);
         }
-        self.entries
-            .try_push(ObservedResourceVersion { resource, version })
+        match self
+            .entries
+            .binary_search_by_key(&resource, |item| item.intent.resource())
+        {
+            Ok(index) => {
+                if matches!(intent, MutationIntent::Update(_)) {
+                    self.entries
+                        .get_mut(index)
+                        .ok_or(Error::InvalidWriteRange)?
+                        .intent = intent;
+                }
+                Ok(())
+            }
+            Err(index) => self.entries.try_insert(index, entry),
+        }
+    }
+
+    /// Detaches just the claims while keeping versions with the mutation for revalidation.
+    /// # Errors
+    /// Returns allocation failure before scheduling.
+    pub fn intents(&self) -> Result<MutationIntents> {
+        MutationIntents::collect(self.entries.iter().map(|entry| entry.intent))
     }
 
     /// FIFO ticket preserved when a stale plan returns to resolution.
@@ -198,7 +325,6 @@ impl ObservedResourceVersionSet {
     pub const fn ticket(&self) -> u64 {
         self.ticket
     }
-
 }
 
 /// One populated entry in the fixed resource-version table.
@@ -271,20 +397,23 @@ impl ResourceVersionTable {
     /// Reserves just the space needed to prepare the unique observed identities.
     /// # Errors
     /// Returns capacity arithmetic or allocation failure before lower I/O.
-    fn reserve_observed(&mut self, observed: &[ObservedResourceVersion]) -> Result<()> {
+    fn reserve_observed(&mut self, observed: &[ObservedIntent]) -> Result<()> {
         let spare = self
             .slots
             .len()
             .checked_div(2)
             .ok_or(Error::ArithmeticOverflow)?
             .saturating_sub(self.occupied);
+        let updates = observed.iter().filter_map(|entry| match entry.intent {
+            MutationIntent::Update(resource) => Some(resource),
+            MutationIntent::Observe(_) => None,
+        });
         let additional = if observed.len() > spare && !self.slots.is_empty() {
-            observed
-                .iter()
-                .filter(|entry| self.entry(entry.resource).is_none())
+            updates
+                .filter(|resource| self.entry(*resource).is_none())
                 .count()
         } else {
-            observed.len()
+            updates.count()
         };
         self.reserve(additional)
     }
@@ -1260,10 +1389,9 @@ impl MutationCoordinatorState {
     pub(crate) fn revalidate(&self, observed: &ObservedResourceVersionSet) -> bool {
         self.require_session_authority().is_ok()
             && self.mount() == observed.mount
-            && observed
-                .entries
-                .iter()
-                .all(|entry| self.resource_versions.version(entry.resource) == entry.version)
+            && observed.entries.iter().all(|entry| {
+                self.resource_versions.version(entry.intent.resource()) == entry.version
+            })
     }
 
     /// Reserves index capacity and computes one version increment per observed resource
@@ -1285,7 +1413,9 @@ impl MutationCoordinatorState {
             .try_reserve_exact(observed.entries.len())
             .map_err(|_| Error::OutOfMemory)?;
         for entry in &observed.entries {
-            delta.try_push(self.resource_versions.prepare_increment(entry.resource)?)?;
+            if let MutationIntent::Update(resource) = entry.intent {
+                delta.try_push(self.resource_versions.prepare_increment(resource)?)?;
+            }
         }
         Ok(ResourceVersionPublication {
             delta,
@@ -1395,6 +1525,46 @@ mod tests {
             next_ticket: 0,
             resource_versions,
         })
+    }
+
+    #[test]
+    fn shared_dependencies_keep_their_version_until_an_update_wins() {
+        let result = (|| -> Result<()> {
+            let mut coordinator = coordinator_with_version_slots(4)?;
+            let ancestor = MutationResource::inode(InodeId::try_from(40)?);
+            let leaf = MutationResource::inode(InodeId::try_from(41)?);
+            let mut observed = ObservedResourceVersionSet::new(0, &coordinator.mount());
+            observed.record(
+                super::MutationIntent::Observe(leaf),
+                ResourceVersion::INITIAL,
+            )?;
+            observed.record(
+                super::MutationIntent::Observe(ancestor),
+                ResourceVersion::INITIAL,
+            )?;
+            observed.include(leaf, ResourceVersion::INITIAL)?;
+            observed.record(
+                super::MutationIntent::Observe(leaf),
+                ResourceVersion::INITIAL,
+            )?;
+            let mut sibling = ObservedResourceVersionSet::new(1, &coordinator.mount());
+            sibling.record(
+                super::MutationIntent::Observe(ancestor),
+                ResourceVersion::INITIAL,
+            )?;
+            assert!(!observed.intents()?.conflicts_with(&sibling.intents()?));
+            let publication = coordinator.prepare_version_publication(&observed)?;
+            coordinator.resource_versions.publish(publication);
+            assert!(coordinator.revalidate(&sibling));
+            assert_eq!(coordinator.resource_version(leaf), ResourceVersion(1));
+            sibling.include(ancestor, ResourceVersion::INITIAL)?;
+            assert!(observed.intents()?.conflicts_with(&sibling.intents()?));
+            let publication = coordinator.prepare_version_publication(&sibling)?;
+            coordinator.resource_versions.publish(publication);
+            assert!(!coordinator.revalidate(&sibling));
+            Ok(())
+        })();
+        assert_eq!(result, Ok(()));
     }
 
     #[test]

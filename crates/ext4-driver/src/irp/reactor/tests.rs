@@ -1315,8 +1315,9 @@ fn cancellation_wins_only_before_publication() -> Result<(), DriverError> {
                 let (events, observed) = mpsc::channel();
                 let operation =
                     memory::boxed_try_with(|| Ok(PublishingOperation { ticket, events }))?;
-                let mut resources = memory::DriverVec::new();
-                resources.try_push(ext4_core::MutationResource::VOLUME_METADATA)?;
+                let resources = ext4_core::MutationIntents::collect(core::iter::once(
+                    ext4_core::MutationIntent::Update(ext4_core::MutationResource::VOLUME_METADATA),
+                ))?;
                 let index = reactor.reserve_active_slot(ExecutionClass::Ordinary)?;
                 reactor.apply_transition(
                     index,

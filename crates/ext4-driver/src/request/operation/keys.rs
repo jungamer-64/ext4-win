@@ -147,16 +147,12 @@ impl KeyRequestOperation {
             Ok(resolved) => resolved,
             Err(error) => return OperationTransition::Complete(owned.prepare_result(Err(error))),
         };
-        let resources = resolved.observed_resources().resources();
-        let mut requested = match memory::DriverVec::try_with_capacity(resources.len()) {
+        let requested = match resolved.observed_resources().intents() {
             Ok(requested) => requested,
-            Err(error) => return OperationTransition::Complete(owned.prepare_result(Err(error))),
-        };
-        for resource in resources {
-            if let Err(error) = requested.try_push(resource) {
-                return OperationTransition::Complete(owned.prepare_result(Err(error)));
+            Err(error) => {
+                return OperationTransition::Complete(owned.prepare_result(Err(error.into())));
             }
-        }
+        };
         self.state = KeyState::Intent {
             context: KeyContext {
                 owned,

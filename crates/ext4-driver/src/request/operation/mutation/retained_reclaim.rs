@@ -164,12 +164,10 @@ impl RetainedReclaimOperation {
     /// # Errors
     /// Returns allocation failure before the scheduler accepts any inode or bitmap intent.
     fn intent_request(ticket: u64, resolved: &ResolvedMutation) -> DriverResult<IntentRequest> {
-        let resources = resolved.observed_resources().resources();
-        let mut requested = memory::DriverVec::try_with_capacity(resources.len())?;
-        for resource in resources {
-            requested.try_push(resource)?;
-        }
-        Ok(IntentRequest::new(ticket, requested))
+        Ok(IntentRequest::new(
+            ticket,
+            resolved.observed_resources().intents()?,
+        ))
     }
 
     /// Builds the ordinary retired-stream projection before acceptance.

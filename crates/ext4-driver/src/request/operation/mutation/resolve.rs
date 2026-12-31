@@ -1306,18 +1306,12 @@ impl MutationRequestOperation {
                     self.paging.is_some() || self.paging_create.is_some(),
                     notifications.crossings,
                 );
-                let resources = resolved.observed_resources().resources();
-                let mut requested = match memory::DriverVec::try_with_capacity(resources.len()) {
+                let requested = match resolved.observed_resources().intents() {
                     Ok(requested) => requested,
                     Err(error) => {
-                        return MutationStep::Transition(self.complete_error(owned, error));
+                        return MutationStep::Transition(self.complete_error(owned, error.into()));
                     }
                 };
-                for resource in resources {
-                    if let Err(error) = requested.try_push(resource) {
-                        return MutationStep::Transition(self.complete_error(owned, error));
-                    }
-                }
                 self.state = MutationOperationState::AwaitingIntent {
                     owned,
                     resolved,

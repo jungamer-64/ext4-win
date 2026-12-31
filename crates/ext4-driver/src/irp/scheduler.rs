@@ -5,11 +5,10 @@
 
 mod slots;
 
-use ext4_core::{JournalGoal, MutationResource};
+use ext4_core::{JournalGoal, MutationIntents};
 use slots::SlotTable;
 
 use crate::kernel::status::{DriverError, DriverResult};
-use crate::memory::DriverVec;
 
 /// Fixed execution storage on one device, partitioned to preserve paging and finalization progress.
 pub(crate) const MAX_OPERATIONS: usize = 64;
@@ -250,12 +249,12 @@ pub(crate) struct IntentRequest {
     /// Stable FIFO mutation ticket.
     ticket: u64,
     /// Complete resource set acquired atomically or not at all.
-    resources: ext4_core::MutationIntents,
+    resources: MutationIntents,
 }
 
 impl IntentRequest {
     /// Builds an intent request before any lower write exists.
-    pub(crate) const fn new(ticket: u64, resources: ext4_core::MutationIntents) -> Self {
+    pub(crate) const fn new(ticket: u64, resources: MutationIntents) -> Self {
         Self { ticket, resources }
     }
 
@@ -263,7 +262,6 @@ impl IntentRequest {
     pub(crate) const fn ticket(&self) -> u64 {
         self.ticket
     }
-
 }
 
 /// Reason an operation is suspended without a lower transfer.
@@ -333,7 +331,7 @@ struct HeldIntent {
     /// Stable FIFO ticket.
     ticket: u64,
     /// Complete atomically acquired resource set.
-    resources: ext4_core::MutationIntents,
+    resources: MutationIntents,
 }
 
 /// One pointer-free bounded operation slot.
@@ -1061,16 +1059,15 @@ impl Scheduler {
 /// Tests a queued request against every currently held set.
 fn intent_conflicts_with_held(slots: &SlotTable, request: &IntentRequest) -> bool {
     slots.iter().any(|(_, slot)| {
-        slot.intent.as_ref().is_some_and(|held| {
-            resource_sets_overlap(held.resources.as_slice(), request.resources())
-        })
+        slot.intent
+            .as_ref()
+            .is_some_and(|held| held.resources.conflicts_with(&request.resources))
     })
 }
 
 /// Returns whether a re-resolved mutation requests the exact resource set it already owns.
 fn held_intent_matches_request(held: &HeldIntent, request: &IntentRequest) -> bool {
-    held.ticket == request.ticket()
-        && mutation_resource_sets_equal(held.resources.as_slice(), request.resources())
+    held.ticket == request.ticket() && held.resources == request.resources
 }
 
 /// Prevents a later ticket from bypassing an earlier overlapping request.
@@ -1079,8 +1076,7 @@ fn earlier_queued_intent_conflicts(slots: &SlotTable, request: &IntentRequest) -
         let Phase::Intent(earlier) = &slot.phase else {
             return false;
         };
-        earlier.ticket() < request.ticket()
-            && resource_sets_overlap(earlier.resources(), request.resources())
+        earlier.ticket() < request.ticket() && earlier.resources.conflicts_with(&request.resources)
     })
 }
 
@@ -1111,7 +1107,6 @@ mod tests {
     use ext4_core::{JournalGoal, MutationResource};
 
     use crate::irp::FinalizationRequest;
-    use crate::memory::DriverVec;
 
     use super::{
         Admission, AdmissionStart, Barrier, CancelDisposition, ExecutionClass, GroupEffect,
@@ -1147,14 +1142,57 @@ mod tests {
     }
 
     /// Builds one bounded resource set, returning `None` on fixture allocation failure.
-    fn resources(values: &[MutationResource]) -> Option<DriverVec<MutationResource>> {
-        let mut resources = DriverVec::new();
-        for value in values {
-            if resources.try_push(*value).is_err() {
-                return None;
-            }
+    fn resources(values: &[MutationResource]) -> Option<ext4_core::MutationIntents> {
+        ext4_core::MutationIntents::collect(
+            values
+                .iter()
+                .copied()
+                .map(ext4_core::MutationIntent::Update),
+        )
+        .ok()
+    }
+
+    #[test]
+    fn shared_observations_run_together_and_respect_a_waiting_writer() {
+        use ext4_core::{
+            MutationIntent::{Observe, Update},
+            MutationIntents,
+        };
+        let mut scheduler = initialized_scheduler();
+        let resource = MutationResource::VOLUME_METADATA;
+        let mut slots = [None; 4];
+        for ((ticket, intent), slot) in [
+            (1, Observe(resource)),
+            (2, Observe(resource)),
+            (3, Update(resource)),
+            (4, Observe(resource)),
+        ]
+        .into_iter()
+        .zip(&mut slots)
+        {
+            let id = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
+            let claims = require_some!(MutationIntents::collect(core::iter::once(intent)).ok());
+            assert_eq!(
+                scheduler.request_intent(id, IntentRequest::new(ticket, claims)),
+                Some(super::IntentDisposition::Queued)
+            );
+            *slot = Some(id);
         }
-        Some(resources)
+        let [a, b, writer, last] = slots;
+        let a = require_some!(a);
+        let b = require_some!(b);
+        let writer = require_some!(writer);
+        let last = require_some!(last);
+        assert_eq!(scheduler.grant_next_intent(), Some((a, 1)));
+        assert_eq!(scheduler.grant_next_intent(), Some((b, 2)));
+        assert!(scheduler.grant_next_intent().is_none());
+        assert!(scheduler.release_intent(a));
+        assert!(scheduler.grant_next_intent().is_none());
+        assert!(scheduler.release_intent(b));
+        assert_eq!(scheduler.grant_next_intent(), Some((writer, 3)));
+        assert!(scheduler.grant_next_intent().is_none());
+        assert!(scheduler.release_intent(writer));
+        assert_eq!(scheduler.grant_next_intent(), Some((last, 4)));
     }
 
     #[test]

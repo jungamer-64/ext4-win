@@ -273,16 +273,8 @@ fn shared_metadata_images_revalidate_before_overwriting_neighbors() -> Result<()
             pass.write_file_range(file, FileOffset::from_bytes(1), b"BBB")
         },
     )?;
-    let a_resources = a_update
-        .observed_resources()
-        .resources()
-        .collect::<Vec<_>>();
-    assert!(
-        b_update
-            .observed_resources()
-            .resources()
-            .any(|resource| a_resources.contains(&resource))
-    );
+    let a_resources = a_update.observed_resources().intents()?;
+    assert!(a_resources.conflicts_with(&b_update.observed_resources().intents()?));
     let a_reserved = fixture.reserve(a_update)?;
     fixture.apply(a_reserved)?;
     assert!(matches!(

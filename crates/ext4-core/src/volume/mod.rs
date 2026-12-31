@@ -71,9 +71,9 @@ pub use operation::{
 };
 pub use session::{
     CommittedEpoch, CommittedOpenContext, CommittedReadContext, DataWriteLease, EpochSequence,
-    JournalGoal, JournalWork, MountedProfile, MutationCoordinatorState, MutationLease,
-    MutationResolveContext, MutationResource, ObservedResourceVersionSet, ResourceVersion,
-    VolumeGeometry, VolumeIdentity,
+    JournalGoal, JournalWork, MountedProfile, MutationCoordinatorState, MutationIntent,
+    MutationIntents, MutationLease, MutationResolveContext, MutationResource,
+    ObservedResourceVersionSet, ResourceVersion, VolumeGeometry, VolumeIdentity,
 };
 pub use transaction::{
     Acceptance, AcceptedMutation, CheckpointPublication, CleanJournalDurability,
