@@ -1984,17 +1984,21 @@ impl EpochReadView<'_, '_> {
                         .block_size()
                         .offset_of(physical_start)?
                         .advance(in_block)?;
+                    if chunk_u64 == window {
+                        self.device.read_exact_at(
+                            device_offset,
+                            out.get_mut(completed..end).ok_or(Error::DeviceRange)?,
+                        )?;
+                        completed = end;
+                        continue;
+                    }
                     let window_end = completed
                         .checked_add(
                             usize::try_from(window).map_err(|_| Error::ArithmeticOverflow)?,
                         )
                         .ok_or(Error::ArithmeticOverflow)?;
-                    let plan = self.bridge_initialized_runs(
-                        extent_tree,
-                        offset,
-                        BridgedRead::new(completed, chunk, device_offset),
-                        window_end,
-                    )?;
+                    let mut plan = BridgedRead::new(completed, chunk, device_offset);
+                    self.bridge_initialized_runs(extent_tree, offset, &mut plan, window_end)?;
                     plan.read_into(&mut self.device, out)?
                 }
                 ExtentBlockRun::Uninitialized { .. } | ExtentBlockRun::Hole { .. } => {
@@ -2018,21 +2022,21 @@ impl EpochReadView<'_, '_> {
         &mut self,
         extent_tree: &mut ExtentMappingCursor,
         offset: u64,
-        mut plan: BridgedRead,
+        plan: &mut BridgedRead,
         window_end: usize,
-    ) -> Result<BridgedRead> {
+    ) -> Result<()> {
         let block_size = self.superblock.block_size();
         let width = u64::from(block_size.bytes());
         loop {
             let next = plan.output_end()?;
             let Some(remaining) = window_end.checked_sub(next).filter(|bytes| *bytes != 0) else {
-                return Ok(plan);
+                return Ok(());
             };
             let position = offset
                 .checked_add(u64::try_from(next).map_err(|_| Error::ArithmeticOverflow)?)
                 .ok_or(Error::ArithmeticOverflow)?;
             if !position.is_multiple_of(width) {
-                return Ok(plan);
+                return Ok(());
             }
             let remaining = u64::try_from(remaining).map_err(|_| Error::ArithmeticOverflow)?;
             let blocks = NonZeroU64::new(round_up_div(remaining, width)?)
@@ -2047,7 +2051,7 @@ impl EpochReadView<'_, '_> {
                 blocks: mapped,
             } = extent_tree.map_run(logical, blocks, &mut self.device)?
             else {
-                return Ok(plan);
+                return Ok(());
             };
             let length = mapped
                 .get()
@@ -2059,7 +2063,7 @@ impl EpochReadView<'_, '_> {
                 usize::try_from(length).map_err(|_| Error::ArithmeticOverflow)?,
                 device,
             )? {
-                return Ok(plan);
+                return Ok(());
             }
         }
     }

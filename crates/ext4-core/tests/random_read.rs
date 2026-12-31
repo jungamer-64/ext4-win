@@ -336,6 +336,7 @@ fn random_reads_over_an_external_image() -> Result<()> {
     let mut out = vec![0_u8; width];
     let mut sequence = Sequence(0x0123_4567_89ab_cdef);
     let mut passes = 0_u64;
+    let mut returned = 0_u64;
     let lower_before = mounted.image.reads;
     let bytes_before = mounted.image.read_bytes;
     let mut elapsed = Duration::ZERO;
@@ -352,6 +353,9 @@ fn random_reads_over_an_external_image() -> Result<()> {
             .ok_or(Error::ArithmeticOverflow)?;
         passes = passes.checked_add(used).ok_or(Error::ArithmeticOverflow)?;
         verify_sample(size.bytes(), offset, &out, read, oracle.as_deref())?;
+        returned = returned
+            .checked_add(u64::try_from(read.as_usize()).map_err(|_| Error::ArithmeticOverflow)?)
+            .ok_or(Error::ArithmeticOverflow)?;
     }
     let lower = mounted
         .image
@@ -366,8 +370,12 @@ fn random_reads_over_an_external_image() -> Result<()> {
     let per_read = elapsed
         .checked_div(u32::try_from(count).map_err(|_| Error::ArithmeticOverflow)?)
         .ok_or(Error::ArithmeticOverflow)?;
+    let amplification_milli = bytes
+        .checked_mul(1000)
+        .and_then(|scaled| scaled.checked_div(returned))
+        .ok_or(Error::ArithmeticOverflow)?;
     println!(
-        "reads={count} width={width} lower_requests={lower} lower_bytes={bytes} passes={passes} elapsed={elapsed:?} per_read={per_read:?}"
+        "reads={count} returned_bytes={returned} amplification_milli={amplification_milli} width={width} lower_requests={lower} lower_bytes={bytes} passes={passes} elapsed={elapsed:?} per_read={per_read:?}"
     );
     Ok(())
 }
