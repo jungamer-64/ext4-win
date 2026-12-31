@@ -1672,6 +1672,49 @@ impl ExtentMappingCursor {
         Ok(ExtentBlockRun::Hole { blocks })
     }
 
+    /// Clips an initialized run, unwritten range or intervening hole to this request.
+    /// # Errors
+    /// Rejects overflow, backwards routing or a zero-length run.
+    fn leaf_run(
+        extent: Option<Extent>,
+        end: u64,
+        logical: LogicalBlock,
+        maximum: NonZeroU64,
+    ) -> Result<ExtentBlockRun> {
+        if let Some(extent) = extent.filter(|extent| logical.as_u64() < extent.end_logical()) {
+            let offset = logical
+                .as_u64()
+                .checked_sub(extent.logical_start().as_u64())
+                .ok_or(Error::InvalidExtentTree)?;
+            let physical_start = BlockAddress::new(
+                extent
+                    .physical_start()
+                    .get()
+                    .checked_add(offset)
+                    .ok_or(Error::InvalidExtentTree)?,
+            );
+            let blocks = NonZeroU64::new(
+                extent
+                    .end_logical()
+                    .checked_sub(logical.as_u64())
+                    .ok_or(Error::InvalidExtentTree)?
+                    .min(maximum.get()),
+            )
+            .ok_or(Error::InvalidExtentTree)?;
+            return Ok(match extent.initialization() {
+                ExtentInitialization::Initialized => ExtentBlockRun::Initialized {
+                    physical_start,
+                    blocks,
+                },
+                ExtentInitialization::Uninitialized => ExtentBlockRun::Uninitialized {
+                    physical_start,
+                    blocks,
+                },
+            });
+        }
+        Self::hole_until(end, logical, maximum)
+    }
+
     /// Reads only the missing descendants of the selected coordinate.
     /// # Errors
     /// Rejects invalid routing, cyclic paths and inconsistent run bounds. Loading a missing
@@ -1681,6 +1724,20 @@ impl ExtentMappingCursor {
         logical: LogicalBlock,
         maximum: NonZeroU64,
         reader: &mut impl ExtentNodeReader,
+    ) -> Result<ExtentBlockRun> {
+        self.map_read_run(logical, maximum, reader, None)
+    }
+
+    /// A data read can finish directly from a resident external leaf. Allocation
+    /// walks retain their complete path because they also inspect its last extent.
+    /// # Errors
+    /// Propagates malformed paths, failed checksums, suspension and storage errors.
+    pub(crate) fn map_read_run(
+        &mut self,
+        logical: LogicalBlock,
+        maximum: NonZeroU64,
+        reader: &mut impl ExtentNodeReader,
+        mut leaves: Option<&mut LeafCache>,
     ) -> Result<ExtentBlockRun> {
         if self.path.is_empty() {
             return Self::hole_until(NodeRoute::ROOT.end(), logical, maximum);
@@ -1697,43 +1754,10 @@ impl ExtentMappingCursor {
                         extent.logical_start().as_u32() <= logical.as_u32()
                     });
                     let extent = index.checked_sub(1).and_then(|index| extents.get(index));
-                    if let Some(extent) =
-                        extent.filter(|extent| logical.as_u64() < extent.end_logical())
-                    {
-                        let offset = logical
-                            .as_u64()
-                            .checked_sub(extent.logical_start().as_u64())
-                            .ok_or(Error::InvalidExtentTree)?;
-                        let physical_start = BlockAddress::new(
-                            extent
-                                .physical_start()
-                                .get()
-                                .checked_add(offset)
-                                .ok_or(Error::InvalidExtentTree)?,
-                        );
-                        let blocks = NonZeroU64::new(
-                            extent
-                                .end_logical()
-                                .checked_sub(logical.as_u64())
-                                .ok_or(Error::InvalidExtentTree)?
-                                .min(maximum.get()),
-                        )
-                        .ok_or(Error::InvalidExtentTree)?;
-                        return Ok(match extent.initialization() {
-                            ExtentInitialization::Initialized => ExtentBlockRun::Initialized {
-                                physical_start,
-                                blocks,
-                            },
-                            ExtentInitialization::Uninitialized => ExtentBlockRun::Uninitialized {
-                                physical_start,
-                                blocks,
-                            },
-                        });
-                    }
                     let end = extents
                         .get(index)
                         .map_or(node.upper, |extent| extent.logical_start().as_u64());
-                    return Self::hole_until(end, logical, maximum);
+                    return Self::leaf_run(extent.copied(), end, logical, maximum);
                 }
             };
             let index = branches.partition_point(|(key, _)| *key <= logical.as_u32());
@@ -1764,6 +1788,18 @@ impl ExtentMappingCursor {
                 let owned;
                 let bytes =
                     if let Some(resident) = reader.resident_extent_block(block, self.block_size) {
+                        if depth == 0
+                            && let Some(cache) = leaves.as_deref_mut()
+                        {
+                            let (extent, end) = cache.select(
+                                block,
+                                resident,
+                                self.context,
+                                NodeRoute::indexed(lower, upper),
+                                logical,
+                            )?;
+                            return Self::leaf_run(extent, end, logical, maximum);
+                        }
                         resident
                     } else {
                         let length = usize::try_from(self.block_size.bytes())
@@ -1819,6 +1855,68 @@ mod mapping_tests {
             self.reads = self.reads.checked_add(1).ok_or(Error::ArithmeticOverflow)?;
             memory::copy_exact(out, &self.leaf)
         }
+    }
+
+    #[test]
+    fn resident_leaf_requires_current_bytes_route_and_checksum_context() -> Result<()> {
+        let size = BlockSize::from_superblock_log(0)?;
+        assert!(LeafCache::within(size, 1024).is_none());
+        let mut cache = LeafCache::within(size, 2048).ok_or(Error::OutOfMemory)?;
+        let mut leaf = [0_u8; 1024];
+        put_le_u16(&mut leaf, disk_offset(0), 0xf30a)?;
+        put_le_u16(&mut leaf, disk_offset(2), 2)?;
+        put_le_u16(&mut leaf, disk_offset(4), 84)?;
+        put_le_u16(&mut leaf, disk_offset(16), 3)?;
+        put_le_u32(&mut leaf, disk_offset(20), 40)?;
+        put_le_u32(&mut leaf, disk_offset(24), 8)?;
+        put_le_u16(&mut leaf, disk_offset(28), 0x8002)?;
+        put_le_u32(&mut leaf, disk_offset(32), 70)?;
+        let inode = InodeId::try_from(14)?;
+        let context = ExtentTreeContext::metadata_csum(1, inode, 5);
+        refresh_external_extent_block_checksum(context, &mut leaf)?;
+        let block = BlockAddress::new(7);
+        let route = NodeRoute::indexed(0, 20);
+        let mut read = |bytes: &[u8], context, route, position: u64| {
+            let logical = LogicalBlock::try_from(position)?;
+            let (selected, boundary) = cache.select(block, bytes, context, route, logical)?;
+            ExtentMappingCursor::leaf_run(selected, boundary, logical, NonZeroU64::MAX)
+        };
+        assert!(
+            matches!(read(&leaf, context, route, 1)?, ExtentBlockRun::Initialized {physical_start,blocks} if physical_start.get()==41 && blocks.get()==2)
+        );
+        assert!(
+            matches!(read(&leaf, context, route, 4)?, ExtentBlockRun::Hole {blocks} if blocks.get()==4)
+        );
+        assert!(
+            matches!(read(&leaf, context, route, 9)?, ExtentBlockRun::Uninitialized {physical_start,blocks} if physical_start.get()==71 && blocks.get()==1)
+        );
+        assert_eq!(
+            read(&leaf, context, NodeRoute::indexed(0, 9), 1),
+            Err(Error::InvalidExtentTree)
+        );
+        assert_eq!(
+            read(
+                &leaf,
+                ExtentTreeContext::metadata_csum(1, inode, 6),
+                route,
+                1
+            ),
+            Err(Error::ChecksumMismatch)
+        );
+        put_le_u32(&mut leaf, disk_offset(20), 60)?;
+        assert_eq!(read(&leaf, context, route, 1), Err(Error::ChecksumMismatch));
+        refresh_external_extent_block_checksum(context, &mut leaf)?;
+        assert!(
+            matches!(read(&leaf,context,route,1)?,ExtentBlockRun::Initialized {physical_start,..} if physical_start.get()==61)
+        );
+        // The selected entry is valid, but the second extent now overlaps it.
+        put_le_u32(&mut leaf, disk_offset(24), 2)?;
+        refresh_external_extent_block_checksum(context, &mut leaf)?;
+        assert_eq!(
+            read(&leaf, context, route, 1),
+            Err(Error::InvalidExtentTree)
+        );
+        Ok(())
     }
 
     /// Only the selected route is needed; resident descendants serve adjacent coordinates.

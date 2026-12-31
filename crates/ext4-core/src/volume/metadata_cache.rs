@@ -5,6 +5,7 @@ use core::mem::size_of;
 use super::session::{CommittedEpoch, EpochSequence, MountIdentity};
 use crate::disk::block::BlockSize;
 use crate::disk::block_cache::{BlockCacheAccess, CacheReadStamp, CacheReuse, CacheStorage};
+use crate::disk_format::extent::LeafCache;
 use crate::disk_format::journal::Postimage;
 use crate::{Error, Result, StorageRequest, StorageTarget};
 
@@ -13,12 +14,14 @@ const BUDGET: usize = 8 * 1024 * 1024;
 /// Volume-owned metadata cache. A default value disables reuse without disabling storage I/O.
 ///
 /// The driver serializes access with its existing volume reactor. No internal lock is acquired.
-/// The two fixed allocations and owner/index overhead stay below 8 MiB. User payload and derived
+/// Raw blocks, checked extent leaves and owner/index overhead stay below 8 MiB. User payload and derived
 /// plaintext are excluded. Allocation failure may be handled by retaining the default value.
 #[derive(Debug, Default)]
 pub struct MetadataCache {
     /// Optional fixed storage; absence represents unavailable cache memory.
     storage: Option<CacheStorage>,
+    /// Optional checked metadata images. A hit requires a byte-identical current block.
+    leaves: Option<LeafCache>,
     /// Sole current logical snapshot whose metadata may be reused.
     epoch: Option<(MountIdentity, EpochSequence)>,
 }
@@ -49,9 +52,15 @@ impl MetadataCache {
             .checked_sub(size_of::<Self>())
             .and_then(|value| value.checked_sub(256))
             .ok_or(Error::ArithmeticOverflow)?;
-        let storage = CacheStorage::try_new(epoch.superblock.block_size(), budget)?;
+        let size = epoch.superblock.block_size();
+        let leaves = LeafCache::within(size, budget / 64);
+        let available = budget
+            .checked_sub(leaves.as_ref().map_or(0, LeafCache::allocated))
+            .ok_or(Error::ArithmeticOverflow)?;
+        let storage = CacheStorage::try_new(size, available)?;
         Ok(Self {
             storage: Some(storage),
+            leaves,
             epoch: Some((epoch.mount, epoch.sequence())),
         })
     }
@@ -141,12 +150,27 @@ impl<'cache> MetadataCacheAccess<'cache> {
 
     /// Attenuates the mounted epoch and cache policy to raw block reuse for this pass.
     pub(crate) fn into_block_access(self) -> BlockCacheAccess<'cache> {
+        self.into_read_access().0
+    }
+
+    /// Detached epochs and disabled caches cannot publish or borrow checked metadata.
+    pub(super) fn into_read_access(
+        self,
+    ) -> (BlockCacheAccess<'cache>, Option<&'cache mut LeafCache>) {
         let epoch = (self.epoch.mount, self.epoch.sequence());
         let reuse = match self.cache.storage.as_mut() {
             None => CacheReuse::Disabled,
             Some(_) if self.cache.epoch != Some(epoch) => CacheReuse::Detached,
             Some(storage) => CacheReuse::Register(storage),
         };
-        BlockCacheAccess::new(reuse, self.stamp, self.block_size)
+        let leaves = if matches!(reuse, CacheReuse::Register(_)) {
+            self.cache.leaves.as_mut()
+        } else {
+            None
+        };
+        (
+            BlockCacheAccess::new(reuse, self.stamp, self.block_size),
+            leaves,
+        )
     }
 }

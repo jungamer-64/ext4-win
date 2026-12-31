@@ -53,6 +53,8 @@ enum ViewOrigin<'pass, 'state> {
 /// in a lower completion context.
 #[derive(Debug)]
 pub(super) struct EpochReadView<'storage, 'epoch> {
+    /// Only observing passes with current raw cache access can reuse checked leaves.
+    pub(super) leaves: Option<&'storage mut crate::disk_format::extent::LeafCache>,
     /// Last successful lookup, never carried into a resumed pass or a different epoch.
     pub(super) lookup: Option<super::operation::LookupInode>,
     /// Retains key usage across the remainder of mutation resolution, including plaintext staging.
@@ -75,6 +77,7 @@ impl<'storage, 'epoch> EpochReadView<'storage, 'epoch> {
     ) -> Self {
         Self {
             lookup: None,
+            leaves: None,
             key_dependency: KeySetDependency::Independent,
             device,
             superblock: epoch.superblock,
@@ -104,6 +107,7 @@ impl<'storage, 'epoch> EpochReadView<'storage, 'epoch> {
     ) -> Self {
         Self {
             lookup: None,
+            leaves: None,
             key_dependency: KeySetDependency::Independent,
             device,
             superblock,
@@ -132,7 +136,8 @@ impl<'storage, 'epoch> EpochReadView<'storage, 'epoch> {
         'storage: 'epoch,
     {
         let epoch = access.epoch();
-        let device = OperationDevice::with_overlay(transcript, epoch, Some(access.into_block_access()));
+        let (blocks, leaves) = access.into_read_access();
+        let device = OperationDevice::with_overlay(transcript, epoch, Some(blocks));
         Self {
             origin: ViewOrigin::Reading(
                 epoch.publication_id(),
@@ -142,6 +147,7 @@ impl<'storage, 'epoch> EpochReadView<'storage, 'epoch> {
             superblock: epoch.superblock,
             fscrypt_keys: &epoch.fscrypt_keys,
             lookup: None,
+            leaves,
             key_dependency: KeySetDependency::Independent,
         }
     }

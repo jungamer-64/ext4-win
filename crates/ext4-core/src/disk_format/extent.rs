@@ -11,6 +11,8 @@ use crate::error::{Error, Result};
 use crate::memory::{self, FallibleVec};
 use ext4_checksum::crc32c;
 
+mod leaf_cache;
+pub(crate) use leaf_cache::LeafCache;
 mod tail;
 pub(crate) use tail::{
     ExtentAllocation, ExtentAllocationCursor, ExtentMappingCursor, ExtentTail, visit_allocations,

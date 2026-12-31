@@ -737,13 +737,12 @@ impl EpochReadOperation {
         &'step mut self,
         context: &'step mut super::CommittedReadContext<'_>,
     ) -> EpochReadView<'step, 'step> {
-        let epoch = context.cache.epoch();
-        let device = OperationDevice::with_overlay(
+        EpochReadView::observing(
             &mut self.filesystem,
-            epoch,
-            Some(context.cache.reborrow().into_block_access()),
-        );
-        EpochReadView::observing(device, epoch, context.versions, &mut self.observed)
+            context.cache.reborrow(),
+            context.versions,
+            &mut self.observed,
+        )
     }
 
     /// Runs one arbitrary restartable read pass after consuming the supplied concrete event.

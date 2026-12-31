@@ -1959,10 +1959,11 @@ impl EpochReadView<'_, '_> {
             let maximum_blocks = round_up_div(spanned, block_size)?;
             let maximum_blocks =
                 NonZeroU64::new(maximum_blocks).ok_or(Error::ArithmeticOverflow)?;
-            let run = extent_tree.map_run(
+            let run = extent_tree.map_read_run(
                 LogicalBlock::try_from(logical_block)?,
                 maximum_blocks,
                 &mut self.device,
+                self.leaves.as_deref_mut(),
             )?;
             let run_bytes = run
                 .blocks()
@@ -2049,7 +2050,12 @@ impl EpochReadView<'_, '_> {
             let ExtentBlockRun::Initialized {
                 physical_start,
                 blocks: mapped,
-            } = extent_tree.map_run(logical, blocks, &mut self.device)?
+            } = extent_tree.map_read_run(
+                logical,
+                blocks,
+                &mut self.device,
+                self.leaves.as_deref_mut(),
+            )?
             else {
                 return Ok(());
             };
@@ -2419,12 +2425,7 @@ mod tests {
     ) -> Result<crate::ClusterCount> {
         let mut cache = crate::MetadataCache::default();
         let context = coordinator.read_context(cache.access(epoch))?;
-        let device = OperationDevice::with_overlay(
-            transcript,
-            epoch,
-            Some(context.cache.into_block_access()),
-        );
-        EpochReadView::observing(device, epoch, context.versions, observed)
+        EpochReadView::observing(transcript, context.cache, context.versions, observed)
             .read_cluster_bitmap(start, output)
     }
 
@@ -2676,13 +2677,13 @@ mod tests {
                 let mut lookup = |transcript: &mut StorageTranscript| {
                     if observing {
                         let context = coordinator.read_context(cache.access(&epoch))?;
-                        let device = OperationDevice::with_overlay(
+                        EpochReadView::observing(
                             transcript,
-                            &epoch,
-                            Some(context.cache.into_block_access()),
-                        );
-                        EpochReadView::observing(device, &epoch, context.versions, &mut observed)
-                            .read_allocated_inode_record(id)
+                            context.cache,
+                            context.versions,
+                            &mut observed,
+                        )
+                        .read_allocated_inode_record(id)
                     } else {
                         EpochReadView::committed(OperationDevice::new(transcript), &epoch)
                             .read_allocated_inode_record(id)
