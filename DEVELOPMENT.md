@@ -144,7 +144,12 @@ physical runs of two fully initialized files before timing unbuffered 4 KiB and
 64 KiB reads. The remaining cases measure
 random transfers on one file set, through the cache or with unbuffered I/O. Single-file and 1,024-file
 traces separate unbuffered transfers from write-through completion. Each case runs
-on ext4win, host NTFS and a fixed NTFS VHDX. The synchronization latency excludes
+on ext4win, host NTFS and a fixed NTFS VHDX. The single-inode control interleaves
+disjoint blocks. The overlap traces intentionally share blocks and use a single
+payload per block so the readback is independent of writer order. Set
+`EXT4_BENCHMARK_JOURNAL=fast` to enable fast commits on the disposable ext4 image.
+The default is full journaling of metadata. The measured session records the
+features observed on the partition before mounting it. The synchronization latency excludes
 open and close, while the flush window covers the entire file set including both. When revisions arrive faster
 than a case completes, only the newest waiting revision is measured. The
 `ext4-win-live-file-io-<case>` artifacts hold the individual runs; an interrupted run

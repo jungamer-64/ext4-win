@@ -53,6 +53,14 @@ $done = Get-Content -Raw -LiteralPath (Join-Path $runs[0].FullName 'io-complete.
 if ($done.session -cne $runs[0].Name -or $done.case -cne $Case -or !$done.artifact_id) {
     throw 'Missing completion or unexpected workload'
 }
+$fixture = Get-Content -Raw -LiteralPath (Join-Path $runs[0].FullName 'io-features.json') | ConvertFrom-Json
+if ($fixture.session -cne $done.session -or $fixture.case -cne $Case -or $fixture.features -cnotcontains 'has_journal') {
+    throw 'Missing file I/O journal evidence'
+}
+$journal = if ($fixture.features -ccontains 'fast_commit') { 'fast' } else { 'full' }
+if ($env:EXT4_BENCHMARK_JOURNAL -and $env:EXT4_BENCHMARK_JOURNAL -cne $journal) {
+    throw 'Measured journal differs from requested configuration'
+}
 $rows = @{}
 foreach ($location in $locations) {
     $path = Join-Path $runs[0].FullName "io-$location.jsonl"
@@ -148,7 +156,7 @@ foreach ($location in $locations) {
     }
 }
 
-"### File I/O $Case"
+"### File I/O $Case ($journal journal)"
 ""
 if ($Case -ceq 'development') {
     "Workers / directories / shared prefix. Operations per second unless units are shown."

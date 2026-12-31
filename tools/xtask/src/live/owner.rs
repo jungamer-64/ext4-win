@@ -760,6 +760,56 @@ fn remove_fixture_image(session: &Session<LiveState>) -> TaskResult<()> {
     }
 }
 
+/// Selects the on-disk feature for I/O comparisons independently of mount assurance.
+#[derive(Clone, Copy, Debug)]
+enum FixtureJournal {
+    /// Preserve the formatter defaults for non-I/O fixtures.
+    Default,
+    /// Explicitly disable compact commits.
+    Full,
+    /// Reserve the fast commit area when creating the journal.
+    Fast,
+}
+
+impl FixtureJournal {
+    /// # Errors
+    /// Unknown choices cannot silently change which durability path is measured.
+    fn select(workload: LiveWorkload) -> io::Result<Self> {
+        if !matches!(workload, LiveWorkload::FileIo(_)) {
+            return Ok(Self::Default);
+        }
+        match std::env::var_os("EXT4_BENCHMARK_JOURNAL").as_deref() {
+            None => Ok(Self::Full),
+            Some(value) if value == "full" => Ok(Self::Full),
+            Some(value) if value == "fast" => Ok(Self::Fast),
+            Some(_) => Err(io::Error::other("expected full or fast journal")),
+        }
+    }
+
+    /// Formatter arguments apply only to a newly created session image.
+    const fn features(self) -> &'static str {
+        match self {
+            Self::Default => "metadata_csum,64bit,dir_index",
+            Self::Full => "metadata_csum,64bit,dir_index,^fast_commit",
+            Self::Fast => "metadata_csum,64bit,dir_index,fast_commit",
+        }
+    }
+
+    /// # Errors
+    /// Rejects an unjournaled image or an unexpected feature on the final GPT partition.
+    fn check_io(self, features: &[&str]) -> io::Result<()> {
+        if !features.contains(&"has_journal")
+            || !matches!(
+                (self, features.contains(&"fast_commit")),
+                (Self::Full, false) | (Self::Fast, true)
+            )
+        {
+            return Err(io::Error::other("unexpected file I/O journal features"));
+        }
+        Ok(())
+    }
+}
+
 /// Formats and populates through Linux tools before any Windows-driver mount can occur.
 /// # Errors
 /// Returns device-difference, GPT identity, oracle, helper or WSL detachment failures.
@@ -769,12 +819,13 @@ fn format_storage(
     seed: Option<&Path>,
 ) -> TaskResult<()> {
     let workload = session.state().workload;
+    let journal = FixtureJournal::select(workload)?;
     let partition = attach_wsl_partition(session)?;
     session.publish(Phase::Intent(Operation::Format))?;
     if let Some(seed) = seed
         && seed.try_exists()?
     {
-        copy_mount_fixture(session, workload, seed, &partition)?;
+        copy_mount_fixture(session, journal, seed, &partition)?;
         session.publish(Phase::Observed(Operation::Format))?;
         return finish_wsl(session, wsl);
     }
@@ -793,7 +844,7 @@ fn format_storage(
     fs::File::create_new(&image)?.set_len(length)?;
     let path = linux_path(&image)?;
     let mount = linux_path(&mount)?;
-    format_filesystem(&path, &mount, &helper, workload)?;
+    format_filesystem(&path, &mount, &helper, workload, journal)?;
     if workload.has_pending_replay() {
         eprintln!("live recovery fixture: stage the pending journal transaction");
         stage_live_journal_recovery(&image)?;
@@ -805,7 +856,7 @@ fn format_storage(
     } else {
         image.as_path()
     };
-    copy_mount_fixture(session, workload, source, &partition)?;
+    copy_mount_fixture(session, journal, source, &partition)?;
     session.publish(Phase::Observed(Operation::Format))?;
     finish_wsl(session, wsl)?;
     remove_fixture_image(session)
@@ -816,10 +867,11 @@ fn format_storage(
 /// Returns input length, storage effect, or independently observed journal-state failures.
 fn copy_mount_fixture(
     session: &Session<LiveState>,
-    workload: LiveWorkload,
+    journal: FixtureJournal,
     image: &Path,
     partition: &str,
 ) -> TaskResult<()> {
+    let workload = session.state().workload;
     if fs::metadata(image)?.len() != scope(session)?.partition.length {
         return Err(
             io::Error::other("mount fixture length differs from its session partition").into(),
@@ -836,11 +888,18 @@ fn copy_mount_fixture(
         "status=none",
     ])?;
     let staged = wsl_words(&["--exec", "debugfs", "-R", "stats -h", partition])?;
-    if matches!(workload, LiveWorkload::FileIo(_)) {
-        println!(
-            "file I/O ext4 features: {:?}",
-            superblock_features(&staged)?
-        );
+    if let LiveWorkload::FileIo(case) = workload {
+        let features = superblock_features(&staged)?;
+        journal.check_io(&features)?;
+        let observed = serde_json::json!({
+            "session": session.id().as_str(),
+            "case": case.name(),
+            "features": features,
+        });
+        fs::write(
+            session.directory().join("io-features.json"),
+            serde_json::to_vec(&observed)?,
+        )?;
     }
     if workload.has_pending_replay() {
         let features = superblock_features(&staged)?;
@@ -867,6 +926,7 @@ fn format_filesystem(
     mount: &str,
     helper: &str,
     workload: LiveWorkload,
+    journal: FixtureJournal,
 ) -> TaskResult<()> {
     wsl_words(&[
         "--exec",
@@ -877,7 +937,7 @@ fn format_filesystem(
         "-b",
         "4096",
         "-O",
-        "metadata_csum,64bit,dir_index",
+        journal.features(),
         target,
     ])?;
     wsl_words(&["--exec", "debugfs", "-w", "-R", "mkdir /live-ci", target])?;
@@ -2193,7 +2253,7 @@ fn measure_mount_session(
             if matches!(scenario, MountBenchmarkWorkload::Recovery) {
                 let partition = attach_wsl_partition(&mut session)?;
                 session.publish(Phase::Intent(Operation::Format))?;
-                copy_mount_fixture(&session, session.state().workload, seed, &partition)?;
+                copy_mount_fixture(&session, FixtureJournal::Default, seed, &partition)?;
                 session.publish(Phase::Observed(Operation::Format))?;
                 finish_wsl(&mut session, wsl)?;
             }
@@ -2436,6 +2496,17 @@ fn finish_mount_capture(
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn io_journal_requires_the_requested_superblock_features() {
+        let fast = ["has_journal", "fast_commit"];
+        let full = ["has_journal"];
+        assert!(FixtureJournal::Fast.check_io(&fast).is_ok());
+        assert!(FixtureJournal::Full.check_io(&full).is_ok());
+        assert!(FixtureJournal::Full.check_io(&fast).is_err());
+        assert!(FixtureJournal::Fast.check_io(&full).is_err());
+        assert!(FixtureJournal::Full.check_io(&[]).is_err());
+    }
 
     #[test]
     fn persisted_superblock_must_be_clean_without_pending_recovery() {

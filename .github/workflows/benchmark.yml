@@ -13,6 +13,13 @@ on:
           - driver-first
           - controls-first
         default: driver-first
+      io_journal:
+        description: Journal feature for the file I/O fixtures
+        type: choice
+        options:
+          - full
+          - fast
+        default: full
       mount_baseline:
         description: Full SHA of a mount benchmark baseline, or blank to measure only the selected revision
         type: string
@@ -168,6 +175,8 @@ jobs:
           retention-days: 14
 
   file-io:
+    env:
+      EXT4_BENCHMARK_JOURNAL: ${{ inputs.io_journal || 'full' }}
     name: file I/O ${{ matrix.case }} (WDK 28000)
     strategy:
       fail-fast: false
@@ -247,6 +256,7 @@ jobs:
             target/file-io-benchmark.log
             target/live-vhdx-sessions/*/io-*.jsonl
             target/live-vhdx-sessions/*/io-complete.json
+            target/live-vhdx-sessions/*/io-features.json
             target/live-vhdx-sessions/*/ntfs-geometry.json
             target/live-vhdx-sessions/*/record-*.json
             target/live-vhdx-sessions/*/verifier-*.txt
