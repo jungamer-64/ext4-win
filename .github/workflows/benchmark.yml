@@ -121,6 +121,7 @@ jobs:
           path: |
             target/build-benchmark.log
             target/live-vhdx-sessions/*/build-timing.json
+            target/live-vhdx-sessions/*/outputs/*/system-counters.csv
             target/live-vhdx-sessions/*/ntfs-geometry.json
             target/live-vhdx-sessions/*/record-*.json
             target/live-vhdx-sessions/*/verifier-*.txt

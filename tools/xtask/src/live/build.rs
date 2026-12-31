@@ -33,6 +33,8 @@ use std::{
 mod build_tools;
 #[path = "project.rs"]
 mod project;
+#[path = "system_counters.rs"]
+mod system_counters;
 use build_tools::{LinuxTools, Measurements, Run, Tools};
 pub(in crate::live::owner) use project::Project;
 use project::{Sources, staging_directory};
@@ -163,7 +165,8 @@ struct Location<'a> {
     volume: &'a str,
 }
 
-/// Builds every product of the project into new outputs.
+/// Builds every product of the project into new outputs. Windows builds leave system counters
+/// next to them.
 /// # Errors
 /// Rejects existing output directories or an unproven build.
 fn measure_location(
@@ -172,6 +175,21 @@ fn measure_location(
     location: Location<'_>,
 ) -> TaskResult<Results> {
     fs::create_dir_all(location.outputs)?;
+    match tools {
+        Tools::Windows => {
+            system_counters::record(&location.outputs.join("system-counters.csv"), || {
+                build_products(tools, project, location)
+            })
+        }
+        // Linux tools work in the virtual machine, whose limits these counters do not show.
+        Tools::Linux(_) => build_products(tools, project, location),
+    }
+}
+
+/// Times each product of the project in order.
+/// # Errors
+/// Rejects existing output directories or an unproven build.
+fn build_products(tools: &Tools, project: Project, location: Location<'_>) -> TaskResult<Results> {
     project
         .products()
         .iter()
