@@ -243,24 +243,40 @@ impl Admission {
     }
 }
 
-/// Resource-intent request prepared before mutation reservation.
-#[derive(Debug)]
+/// FIFO orders both kinds, but only a mutation may receive a core publication lease.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum IntentGrant {
+    /// The resolved mutation may try to reserve its observed resources.
+    Mutation(u64),
+    /// The scheduler pins file data for another optimistic read attempt.
+    ReadRetry(u64),
+}
+
+/// Resource claims move from the queue into the slot for the duration of the grant.
+#[derive(Debug, Eq, PartialEq)]
 pub(crate) struct IntentRequest {
-    /// Stable FIFO mutation ticket.
-    ticket: u64,
+    /// Delivery protocol and position in the mount's single FIFO.
+    grant: IntentGrant,
     /// Complete resource set acquired atomically or not at all.
     resources: MutationIntents,
 }
 
 impl IntentRequest {
     /// Builds an intent request before any lower write exists.
-    pub(crate) const fn new(ticket: u64, resources: MutationIntents) -> Self {
-        Self { ticket, resources }
+    pub(crate) const fn mutation(ticket: u64, resources: MutationIntents) -> Self {
+        Self { grant: IntentGrant::Mutation(ticket), resources }
     }
 
-    /// Stable FIFO ticket.
-    pub(crate) const fn ticket(&self) -> u64 {
-        self.ticket
+    /// Both protocols use tickets from the same coordinator.
+    const fn ticket(&self) -> u64 {
+        match self.grant {
+            IntentGrant::Mutation(ticket) | IntentGrant::ReadRetry(ticket) => ticket,
+        }
+    }
+
+    /// The reactor needs the protocol even when the same request retains a grant.
+    pub(super) const fn grant(&self) -> IntentGrant {
+        self.grant
     }
 }
 
@@ -325,22 +341,13 @@ pub(crate) enum Phase {
     Oplock,
 }
 
-/// Resource ownership retained after an intent grant.
-#[derive(Debug)]
-struct HeldIntent {
-    /// Stable FIFO ticket.
-    ticket: u64,
-    /// Complete atomically acquired resource set.
-    resources: MutationIntents,
-}
-
 /// One pointer-free bounded operation slot.
 #[derive(Debug)]
 struct Slot {
     /// Monotonic reuse generation.
     generation: u64,
     /// Resource set held until the mutation joins the running transaction.
-    intent: Option<HeldIntent>,
+    intent: Option<IntentRequest>,
     /// Published cancellation not yet consumed.
     cancel_pending: bool,
     /// Cancellation remains legal before the effect boundary.
@@ -849,7 +856,7 @@ impl Scheduler {
         if slot
             .intent
             .as_ref()
-            .is_some_and(|held| held_intent_matches_request(held, &request))
+            .is_some_and(|held| *held == request)
         {
             self.slots.transition(identity.index, Phase::Ready)?;
             return Some(IntentDisposition::Retained);
@@ -861,7 +868,7 @@ impl Scheduler {
     }
 
     /// Selects and grants the next conflict-free FIFO intent.
-    pub(crate) fn grant_next_intent(&mut self) -> Option<(SlotId, u64)> {
+    pub(super) fn grant_next_intent(&mut self) -> Option<(SlotId, IntentGrant)> {
         // The oldest request has no FIFO predecessors. Only a held conflict requires
         // probing younger requests, including their overlap with blocked predecessors.
         let (ticket, index, request) = self
@@ -874,7 +881,7 @@ impl Scheduler {
                 Some((request.ticket(), index, request))
             })
             .min_by_key(|(ticket, _, _)| *ticket)?;
-        let (ticket, index) = if intent_conflicts_with_held(&self.slots, request) {
+        let (_, index) = if intent_conflicts_with_held(&self.slots, request) {
             let mut eligible = None;
             for (other, slot) in self.slots.queued() {
                 let Phase::Intent(queued) = slot.phase.get() else {
@@ -898,16 +905,14 @@ impl Scheduler {
             return None;
         };
         let slot = self.slots.get_mut(index)?;
-        slot.intent = Some(HeldIntent {
-            ticket,
-            resources: request.resources,
-        });
+        let grant = request.grant();
+        slot.intent = Some(request);
         Some((
             SlotId {
                 index,
                 generation: slot.generation,
             },
-            ticket,
+            grant,
         ))
     }
 
@@ -1028,7 +1033,7 @@ impl Scheduler {
             .get(identity.index)
             .filter(|slot| slot.generation == identity.generation)
             .and_then(|slot| slot.intent.as_ref())
-            .is_some_and(|held| held.ticket == ticket)
+            .is_some_and(|held| held.grant == IntentGrant::Mutation(ticket))
     }
 
     /// Whether other mutations can be queued behind resources that this slot was granted.
@@ -1053,11 +1058,6 @@ fn intent_conflicts_with_held(slots: &SlotTable, request: &IntentRequest) -> boo
             .as_ref()
             .is_some_and(|held| held.resources.conflicts_with(&request.resources))
     })
-}
-
-/// Returns whether a re-resolved mutation requests the exact resource set it already owns.
-fn held_intent_matches_request(held: &HeldIntent, request: &IntentRequest) -> bool {
-    held.ticket == request.ticket() && held.resources == request.resources
 }
 
 /// Prevents a later ticket from bypassing an earlier overlapping request.
