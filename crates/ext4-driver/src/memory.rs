@@ -541,7 +541,9 @@ where
     where
         T: Copy,
     {
-        let mut output = Self { inner: Vec::new_in(allocator) };
+        let mut output = Self {
+            inner: Vec::new_in(allocator),
+        };
         output.try_extend_from_copy_slice(source)?;
         Ok(output)
     }

@@ -398,18 +398,12 @@ impl CreatePathName {
     /// # Errors
     ///
     /// Propagates invalid component syntax, suffix length conversion and allocation
-    /// failures from `path_components`.
+    /// failures from `PathComponents::decode`.
     fn decode(units: &[u16]) -> DriverResult<Self> {
-        if units.is_empty() {
-            return Ok(Self {
-                rooting: CreateNameRooting::Relative,
-                components: DriverVec::new(),
-            });
-        }
         let (rooting, components) = Self::split_rooting(units);
         Ok(Self {
             rooting,
-            components: path_components(components)?,
+            components: PathComponents::decode(components)?,
         })
     }
 
@@ -420,12 +414,17 @@ impl CreatePathName {
 
     /// Returns validated path components.
     fn components(&self) -> &[CreatePathComponent] {
-        self.components.as_slice()
+        match &self.components {
+            PathComponents::Empty => &[],
+            PathComponents::Leaf(leaf) => core::slice::from_ref(leaf),
+            PathComponents::Nested(components) => components.as_slice(),
+        }
     }
 
     /// Returns whether this empty relative name selects the mounted volume itself.
     fn is_direct_volume_open(&self) -> bool {
-        matches!(self.rooting, CreateNameRooting::Relative) && self.components.is_empty()
+        matches!(self.rooting, CreateNameRooting::Relative)
+            && matches!(self.components, PathComponents::Empty)
     }
 
     /// Captures the related directory's own location only when lookup can return it.
@@ -466,7 +465,63 @@ struct CreatePathComponent {
     unparsed_path: UnparsedPathLength,
 }
 
+impl PathComponents {
+    /// Keeps the separator in each reparse suffix, including the one permitted
+    /// trailing separator. An empty interior name cannot consume list capacity.
+    /// # Errors
+    /// Returns syntax, length or allocation failure before namespace traversal.
+    fn decode(units: &[u16]) -> DriverResult<Self> {
+        if units.is_empty() {
+            return Ok(Self::Empty);
+        }
+        let (first, mut remaining) = CreatePathComponent::split(units)?;
+        if remaining.is_empty() {
+            return Ok(Self::Leaf(first));
+        }
+        let count = remaining
+            .split_inclusive(|unit| *unit == UTF16_BACKSLASH)
+            .try_fold(1_usize, |count, piece| {
+                if piece == [UTF16_BACKSLASH] {
+                    return Err(DriverError::InvalidName);
+                }
+                count.checked_add(1).ok_or(DriverError::InvalidBufferSize)
+            })?;
+        let mut components = DriverVec::try_with_capacity(count)?;
+        components
+            .push_reserved_owned(first)
+            .map_err(|error| error.into_parts().0)?;
+        while !remaining.is_empty() {
+            let (entry, next) = CreatePathComponent::split(remaining)?;
+            components
+                .push_reserved_owned(entry)
+                .map_err(|error| error.into_parts().0)?;
+            remaining = next;
+        }
+        Ok(Self::Nested(components))
+    }
+}
+
 impl CreatePathComponent {
+    /// # Errors
+    /// Rejects empty or invalid names and unrepresentable reparse suffix lengths.
+    fn split(units: &[u16]) -> DriverResult<(Self, &[u16])> {
+        let end = units
+            .iter()
+            .position(|unit| *unit == UTF16_BACKSLASH)
+            .unwrap_or(units.len());
+        let (component, suffix) = units
+            .split_at_checked(end)
+            .ok_or(DriverError::InternalInvariantViolation)?;
+        let entry = Self {
+            name: WindowsName::from_utf16(component)?,
+            unparsed_path: UnparsedPathLength::from_utf16_suffix(suffix)?,
+        };
+        Ok((
+            entry,
+            suffix.strip_prefix(&[UTF16_BACKSLASH]).unwrap_or(suffix),
+        ))
+    }
+
     /// Returns the component name used for namespace lookup.
     const fn name(&self) -> &WindowsName {
         &self.name
@@ -1210,6 +1265,33 @@ mod tests {
             CreatePathName::decode(&units),
             Err(DriverError::InvalidName)
         );
+    }
+
+    #[test]
+    fn deep_paths_keep_the_leaf_and_original_suffix_lengths() -> DriverResult<()> {
+        let parents = "dir\\".repeat(512);
+        let leaf = "終😀";
+        let units: Vec<_> = parents.encode_utf16().chain(leaf.encode_utf16()).collect();
+        let path = CreatePathName::decode(&units)?;
+        let (last, directories) = path
+            .components()
+            .split_last()
+            .ok_or(DriverError::InternalInvariantViolation)?;
+        assert_eq!(directories.len(), 512);
+        assert_eq!(last.name().utf16(), leaf.encode_utf16().collect::<Vec<_>>());
+        assert_eq!(
+            Ok(last.unparsed_path()),
+            UnparsedPathLength::from_utf16_suffix(&[])
+        );
+        let first = directories
+            .first()
+            .ok_or(DriverError::InternalInvariantViolation)?;
+        let suffix = units.get(3..).ok_or(DriverError::InvalidParameter)?;
+        assert_eq!(
+            Ok(first.unparsed_path()),
+            UnparsedPathLength::from_utf16_suffix(suffix)
+        );
+        Ok(())
     }
 
     #[test]

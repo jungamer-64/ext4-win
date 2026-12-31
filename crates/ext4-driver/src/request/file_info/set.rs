@@ -3423,21 +3423,22 @@ impl NonEmptyWindowsPath {
     /// Rejects empty input and leading, repeated or trailing separators. Windows name
     /// validation and allocation of the components or parent list can also fail.
     fn from_utf16_le_path(units: &[[u8; 2]]) -> DriverResult<Self> {
-        if units.is_empty()
-            || units
-                .split(|unit| *unit == UTF16_BACKSLASH_LE)
-                .any(<[[u8; 2]]>::is_empty)
-        {
-            return Err(DriverError::InvalidParameter);
-        }
         let mut components = units.split(|unit| *unit == UTF16_BACKSLASH_LE);
         let leaf = components
             .next_back()
+            .filter(|name| !name.is_empty())
             .ok_or(DriverError::InvalidParameter)?;
-        let mut parents = DriverVec::new();
+        // Framing takes precedence over name syntax, even in a later parent.
+        let parent_count = components.clone().try_fold(0_usize, |count, parent| {
+            if parent.is_empty() {
+                return Err(DriverError::InvalidParameter);
+            }
+            count.checked_add(1).ok_or(DriverError::InvalidBufferSize)
+        })?;
+        let mut parents = DriverVec::try_with_capacity(parent_count)?;
         for component in components {
             parents
-                .try_push_owned(WindowsName::from_utf16_le(component)?)
+                .push_reserved_owned(WindowsName::from_utf16_le(component)?)
                 .map_err(|error| error.into_parts().0)?;
         }
         Ok(Self {
