@@ -2014,6 +2014,80 @@ fn private_cache_teardown_requires_the_retained_file_object() -> Result<(), Driv
     Ok(())
 }
 
+fn stage_cache_stream(
+    ledger: &mut FileControlBlockLedger,
+    volume: NonNull<VolumeControlBlock>,
+    volume_stream: &crate::kernel::stream::VolumeStream,
+) -> Result<(NonNull<super::FileControlBlock>, wdk_sys::FILE_OBJECT), DriverError> {
+    let stream = super::StagedNodeStreamMetadata {
+        node: NodeId::Directory(DirectoryNodeId::ROOT),
+        generation: ext4_core::InodeGeneration::from_u32(0),
+        sizes: crate::kernel::stream::StreamSizes::EMPTY,
+    };
+    let fcb = ledger.staged_file_control_block(
+        volume,
+        volume_stream,
+        stream,
+        crate::kernel::operational_trace::OperationalTrace::host_test(),
+    )?;
+    let fcb_pointer = NonNull::from(fcb.as_ref().get_ref());
+    let header = fcb.stream_header().as_ptr();
+    let sections = fcb.stream_section_objects()?.as_ptr();
+    ledger
+        .tables_mut()
+        .table
+        .try_push_owned(fcb)
+        .map_err(|failure| failure.into_parts().0)?;
+    let mut file_object = file_object_with_contexts(header, core::ptr::null_mut());
+    file_object.SectionObjectPointer = sections;
+    Ok((fcb_pointer, file_object))
+}
+
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "the host simulates native residency on a stream pinned first by the open handle and then by the purge lease"
+)]
+fn direct_purge_retains_only_the_stream_needed_by_the_worker() -> Result<(), DriverError> {
+    let volume_stream = crate::kernel::stream::VolumeStream::try_new_volume(
+        crate::kernel::stream::StreamSizes::EMPTY,
+        crate::kernel::operational_trace::OperationalTrace::host_test(),
+        crate::kernel::io_reliability::IoReliabilityOwner::try_new()?.observe()?,
+    )?;
+    let mut ledger = FileControlBlockLedger::try_new()?;
+    let volume = NonNull::<VolumeControlBlock>::dangling();
+    let (fcb_pointer, mut file_object) = stage_cache_stream(&mut ledger, volume, &volume_stream)?;
+    // SAFETY: The ledger owns the pinned FCB until close below.
+    let stream = unsafe { fcb_pointer.as_ref() };
+    let foreign = NonNull::from(&volume).cast::<VolumeControlBlock>();
+    let prepare = |object: &mut wdk_sys::FILE_OBJECT, mount| {
+        with_active_file_object(object, |active| {
+            ledger.prepare_direct_purge(active, stream, mount)
+        })
+    };
+    assert!(matches!(
+        prepare(&mut file_object, foreign),
+        Err(DriverError::InvalidDeviceRequest)
+    ));
+    assert!(prepare(&mut file_object, volume)?.is_none());
+    // SAFETY: Only this thread accesses the host section, and only nullness is observed.
+    unsafe {
+        (*file_object.SectionObjectPointer).DataSectionObject = NonNull::dangling().as_ptr();
+    }
+    let Some(purge) = prepare(&mut file_object, volume)? else {
+        return Err(DriverError::InternalInvariantViolation);
+    };
+    // SAFETY: The open handle and the returned purge lease both still retain this stream.
+    unsafe {
+        (*file_object.SectionObjectPointer).DataSectionObject = core::ptr::null_mut();
+    }
+    ledger.close(fcb_pointer);
+    assert!(!ledger.is_empty());
+    drop(purge);
+    assert!(ledger.is_empty());
+    Ok(())
+}
+
 #[test]
 #[expect(
     unsafe_code,
@@ -2027,29 +2101,7 @@ fn oplock_stream_lease_retains_fcb_until_continuation_releases() -> Result<(), D
     )?;
     let mut ledger = FileControlBlockLedger::try_new()?;
     let volume = NonNull::<VolumeControlBlock>::dangling();
-    let stream = super::StagedNodeStreamMetadata {
-        node: NodeId::Directory(DirectoryNodeId::ROOT),
-        generation: ext4_core::InodeGeneration::from_u32(0),
-        sizes: crate::kernel::stream::StreamSizes::EMPTY,
-    };
-    let fcb = ledger.staged_file_control_block(
-        volume,
-        &volume_stream,
-        stream,
-        crate::kernel::operational_trace::OperationalTrace::host_test(),
-    )?;
-    let fcb_pointer = NonNull::from(fcb.as_ref().get_ref());
-    let header = fcb.stream_header().as_ptr();
-    ledger
-        .tables_mut()
-        .table
-        .try_push_owned(fcb)
-        .map_err(|failure| failure.into_parts().0)?;
-    let mut file_object = file_object_with_contexts(header, core::ptr::null_mut());
-    let Some(retained_fcb) = ledger.tables_mut().table.iter().next() else {
-        return Err(DriverError::InternalInvariantViolation);
-    };
-    file_object.SectionObjectPointer = retained_fcb.stream_section_objects()?.as_ptr();
+    let (fcb_pointer, mut file_object) = stage_cache_stream(&mut ledger, volume, &volume_stream)?;
 
     let lease = with_active_file_object(&mut file_object, |active| {
         ledger.acquire_oplock_stream_lease(active, volume)

@@ -2322,6 +2322,11 @@ impl<'owner> OpenedRegularFile<'owner> {
         self.id
     }
 
+    /// Both identities stay live under the calling IRP while the ledger lock is released.
+    pub(super) fn cache_identity(&self) -> (ActiveFileObject<'_>, &FileControlBlock) {
+        (self.opened.file_object, self.file_control_block())
+    }
+
     /// Returns the shared FCB that owns this regular file's byte-range locks.
     pub(crate) fn file_control_block(&self) -> &FileControlBlock {
         self.opened.file_control_block()

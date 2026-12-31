@@ -1750,6 +1750,21 @@ impl MountedVolumeAccess<'_> {
         self.volume.file_control_blocks.oplock_grant_available(fcb)
     }
 
+    /// Resolves direct I/O coherency under the active handle before deferring any work.
+    /// # Errors
+    /// Rejects foreign streams, revoked storage and failed retention for a required purge.
+    pub(crate) fn prepare_direct_purge(
+        &self,
+        opened: &OpenedRegularFile<'_>,
+    ) -> DriverResult<Option<StreamCacheLease>> {
+        let (object, stream) = opened.cache_identity();
+        self.volume.file_control_blocks.prepare_direct_purge(
+            object,
+            stream,
+            NonNull::from(self.volume),
+        )
+    }
+
     /// Retains one node stream while a PASSIVE_LEVEL worker executes Cache Manager work.
     /// # Errors
     ///

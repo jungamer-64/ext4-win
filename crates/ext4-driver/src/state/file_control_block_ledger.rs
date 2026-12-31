@@ -2077,6 +2077,37 @@ impl FileControlBlockLedger {
             && oplock_grant_available(&tables.oplock_mutations, node)
     }
 
+    /// The active handle pins the stream through the nonblocking probe. Never hold
+    /// the ledger resource across main-resource acquisition. Only a deferred purge
+    /// needs an independent lease, revalidated after the probe releases the stream gate.
+    /// # Errors
+    /// Rejects mismatched identities, storage revocation, or failed worker retention.
+    pub(super) fn prepare_direct_purge(
+        &self,
+        file_object: ActiveFileObject<'_>,
+        stream: &FileControlBlock,
+        volume: NonNull<VolumeControlBlock>,
+    ) -> DriverResult<Option<StreamCacheLease>> {
+        {
+            let tables = self.lock.acquire();
+            let (fcb, _) = self.validate_deferred_stream(
+                &tables.table,
+                file_object,
+                volume,
+                DeferredStreamTarget::Node,
+            )?;
+            if fcb != NonNull::from(stream) {
+                return Err(DriverError::InternalInvariantViolation);
+            }
+        }
+        if stream.stream_context.try_complete_empty_purge()? {
+            return Ok(None);
+        }
+        let (retained, _) =
+            self.acquire_deferred_stream_lease(file_object, volume, DeferredStreamTarget::Node)?;
+        Ok(Some(StreamCacheLease { retained }))
+    }
+
     /// Acquires one stream lease for a PASSIVE_LEVEL cache worker without retaining ledger locks.
     /// # Errors
     ///

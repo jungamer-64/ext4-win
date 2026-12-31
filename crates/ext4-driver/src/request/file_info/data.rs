@@ -259,14 +259,13 @@ pub(crate) fn prepare_read_cache_plan(
             resolve_read_start(&opened, DataIoKind::Handle, stack.starting_point())?,
             stack.length().as_usize(),
         )?;
-        let file_cache = access.acquire_file_object_cache_lease(file_object)?;
         let mode = transfer_mode(opened.data_transfer_mode(), cache_policy, active.device())?;
         if matches!(mode, DataTransferMode::Direct(_)) {
-            let policy = active.purge_failure_policy()?;
-            return Ok(match file_cache.into_stream().pending_direct_purge()? {
-                Some(stream) => {
-                    ReadCachePlan::PurgeBeforeDirect(PassiveWork::purge(stream, policy))
-                }
+            return Ok(match access.prepare_direct_purge(&opened)? {
+                Some(stream) => ReadCachePlan::PurgeBeforeDirect(PassiveWork::purge(
+                    stream,
+                    active.purge_failure_policy()?,
+                )),
                 None => ReadCachePlan::Direct,
             });
         }
@@ -286,6 +285,7 @@ pub(crate) fn prepare_read_cache_plan(
         let requested = ordinary_read_length(range.start(), range.length(), eof)?;
         let offset =
             i64::try_from(range.start().bytes()).map_err(|_| DriverError::InvalidParameter)?;
+        let file_cache = access.acquire_file_object_cache_lease(file_object)?;
         Ok(ReadCachePlan::Cached {
             file_object: file_cache,
             offset,
@@ -376,7 +376,6 @@ pub(crate) fn prepare_write_cache_plan(
                 return Err(DriverError::FileLockConflict);
             }
         }
-        let file_cache = access.acquire_file_object_cache_lease(file_object)?;
         let end = range.start().checked_add_len(range.length())?.bytes();
         let write_through = file_object.flags() & wdk_sys::FO_WRITE_THROUGH != 0;
         let cacheable = !matches!(mode, DataTransferMode::Direct(_))
@@ -391,6 +390,7 @@ pub(crate) fn prepare_write_cache_plan(
         {
             let length =
                 u32::try_from(range.length()).map_err(|_| DriverError::InvalidBufferSize)?;
+            let file_cache = access.acquire_file_object_cache_lease(file_object)?;
             match GrowthAdmission::decide(
                 adds_cache_page(eof, end),
                 length,
@@ -403,11 +403,11 @@ pub(crate) fn prepare_write_cache_plan(
             }
         }
         if !cacheable || !within_eof {
-            let policy = active.purge_failure_policy()?;
-            return Ok(match file_cache.into_stream().pending_direct_purge()? {
-                Some(stream) => {
-                    WriteCachePlan::PurgeBeforeDirect(PassiveWork::purge(stream, policy))
-                }
+            return Ok(match access.prepare_direct_purge(&opened)? {
+                Some(stream) => WriteCachePlan::PurgeBeforeDirect(PassiveWork::purge(
+                    stream,
+                    active.purge_failure_policy()?,
+                )),
                 None => WriteCachePlan::Direct,
             });
         }
@@ -419,6 +419,7 @@ pub(crate) fn prepare_write_cache_plan(
             range.start(),
             range.length(),
         )?;
+        let file_cache = access.acquire_file_object_cache_lease(file_object)?;
         Ok(WriteCachePlan::Cached {
             file_object: file_cache,
             offset,
