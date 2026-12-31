@@ -22,6 +22,28 @@ function Add-Observation([hashtable] $Table, [string] $Key, $Index, $Value) {
     $Table[$Key].Add([int]$Index, [double]$Value)
 }
 
+function Get-ClientCpuMilliseconds($Spans, $Workers) {
+    if ($Spans.Count -ne $Workers) { throw 'Missing client thread measurements' }
+    $threads = @{}
+    $ticks = 0.0
+    foreach ($span in $Spans) {
+        if ($span.pid -le 0 -or $span.tid -le 0 -or $span.start_qpc -le 0 -or $span.end_qpc -lt $span.start_qpc -or
+            $null -eq $span.user_100ns -or $null -eq $span.kernel_100ns -or $span.user_100ns -lt 0 -or $span.kernel_100ns -lt 0) {
+            throw 'Invalid thread interval'
+        }
+        $threads.Add($span.tid, $span.pid)
+        $ticks += $span.user_100ns + $span.kernel_100ns
+    }
+    $ticks / 10000.0
+}
+
+function Add-NamespacePhase($Table, $Label, $Index, $Timing, $Workers, $Count) {
+    if ($Timing.operations -ne $Count -or $Timing.workers -ne $Workers) { throw "Unexpected operation count for $Label" }
+    Add-Observation $Table $Label $Index $Timing.iops
+    Add-Observation $Table "$Label p99 (us)" $Index $Timing.p99_us
+    Add-Observation $Table "$Label client CPU (ms)" $Index (Get-ClientCpuMilliseconds $Timing.clients $Workers)
+}
+
 $locations = 'ext4win', 'ntfs', 'ntfs-vhdx'
 $runs = @(Get-ChildItem -LiteralPath $Sessions -Directory | Where-Object {
     Test-Path -LiteralPath (Join-Path $_.FullName 'io-ext4win.jsonl') -PathType Leaf
@@ -41,12 +63,20 @@ foreach ($location in $locations) {
     $table = @{}
     $rows.Add($location, $table)
     if ($Case -ceq 'development') {
+        $tool = @($samples | Where-Object { $_.cargo })
+        if ($tool.Count -ne 1 -or $tool[0].jobs -ne 8 -or $tool[0].qpc_hz -le 0) { throw 'Missing development environment' }
+        if ($location -eq 'ext4win') { $cargoVersion = $tool[0].cargo }
+        if ($tool[0].cargo -cne $cargoVersion) { throw 'Development tools differ' }
         $series = @($samples | Where-Object { $null -ne $_.repetition })
         if ($series.Count -ne 75) { throw "Incomplete $location namespace or build results" }
         foreach ($sample in $series) {
             $i = $sample.repetition
             if ($sample.build) {
                 foreach ($phase in 'clean','unchanged','incremental') {
+                    $expected = @{clean=8;unchanged=0;incremental=1}
+                    if ($sample.build.$phase.crates -ne 8 -or $sample.build.$phase.rebuilt -ne $expected[$phase]) {
+                        throw "Unexpected development build receipt for $phase"
+                    }
                     Add-Observation $table "build $phase (ms)" $i $sample.build.$phase.elapsed_ms
                 }
                 continue
@@ -58,16 +88,15 @@ foreach ($location in $locations) {
             $profile = "$($sample.workers) / $($sample.directories) / $($sample.shared_prefix)"
             $n = $sample.namespace
             foreach ($phase in 'create','overwrite','extend','flush','append','replace','enumerate','delete') {
-                Add-Observation $table "$profile $phase" $i $n.$phase.iops
-                Add-Observation $table "$profile $phase p99 (us)" $i $n.$phase.p99_us
+                $count = if ($phase -eq 'enumerate') { [Math]::Max($sample.workers, $sample.directories) } else { $sample.files }
+                Add-NamespacePhase $table "$profile $phase" $i $n.$phase $sample.workers $count
             }
             foreach ($part in 'open','write','close') {
                 Add-Observation $table "$profile create $part p99 (us)" $i $n.create.$part.p99_us
             }
             foreach ($pass in 'first','repeat') {
                 foreach ($phase in 'open','writable','attributes','missing') {
-                    Add-Observation $table "$profile $pass $phase" $i $n.$pass.$phase.iops
-                    Add-Observation $table "$profile $pass $phase p99 (us)" $i $n.$pass.$phase.p99_us
+                    Add-NamespacePhase $table "$profile $pass $phase" $i $n.$pass.$phase $sample.workers $sample.files
                 }
                 foreach ($mode in 'open','writable') {
                     foreach ($part in 'acquire','close') {
@@ -101,6 +130,15 @@ foreach ($location in $locations) {
                 throw "Unexpected $location trace profile"
             }
             $profile = "$($p.workers) / $($p.handles) / $($p.workload)"
+            if ($sample.qpc_hz -le 0) { throw 'Missing performance counter frequency' }
+            foreach ($client in $sample.clients) {
+                if ($client.operations.end_qpc -gt $client.flush.start_qpc -or $client.operations.tid -ne $client.flush.tid -or
+                    $client.operations.pid -ne $client.flush.pid) { throw 'Mismatched transfer and flush intervals' }
+            }
+            foreach ($stage in 'operations','flush') {
+                $spans = @($sample.clients | ForEach-Object { $_.$stage })
+                Add-Observation $table "$profile $stage client CPU (ms)" $m.repetition (Get-ClientCpuMilliseconds $spans $p.workers)
+            }
             foreach ($field in 'iops','p50_us','p99_us','read_p99_us','write_p99_us','sync_p99_us','flush_ms','durability_ms') {
                 if (($field -eq 'read_p99_us' -and $p.workload -eq 'Write') -or
                     ($field -eq 'write_p99_us' -and $p.workload -eq 'Read')) { continue }
@@ -118,6 +156,9 @@ if ($Case -ceq 'development') {
     "Physical layout / bytes. Single worker, unbuffered reads. Bandwidth in MiB/s."
 } else {
     "Workers / handles / workload. Timings include open and close for reopened handles."
+}
+if ($Case -cne 'layout') {
+    "Client CPU sums user and kernel charges to issuing threads. Background workers are excluded. Short samples can round to zero."
 }
 "Five-run medians. Ratios show paired median [min, max]. Values at or below 1 favor ext4win. Zero timer samples have no ratio."
 ""
