@@ -19,7 +19,7 @@ use windows_sys::{
     Win32::System::{
         Diagnostics::Etw::*,
         Performance::{QueryPerformanceCounter, QueryPerformanceFrequency},
-        Threading::GetCurrentThreadId,
+        Threading::{GetCurrentThread, GetCurrentThreadId, GetThreadTimes},
     },
     core::GUID,
 };
@@ -592,6 +592,48 @@ impl Drop for TraceSession {
         {
             eprintln!("ETW fallback completion failed: {error}");
         }
+    }
+}
+
+/// Cumulative CPU charges on the calling thread, timestamped for matching ETW samples.
+/// Kernel charges exclude work delegated to other threads, including driver workers.
+#[derive(Debug)]
+pub struct ThreadSample {
+    /// Native identifier scoped to the thread's lifetime.
+    pub id: u32,
+    /// Machine performance counter ticks.
+    pub qpc: i64,
+    /// User-mode execution in FILETIME units.
+    pub user_100ns: u64,
+    /// Kernel-mode execution in FILETIME units.
+    pub kernel_100ns: u64,
+}
+
+impl ThreadSample {
+    /// # Errors
+    /// Propagates failure to read execution charges or the machine timestamp.
+    pub fn current() -> io::Result<Self> {
+        use windows_sys::Win32::Foundation::FILETIME;
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        // SAFETY: this pseudo-handle is consumed on the calling thread and never closed.
+        let thread = unsafe { GetCurrentThread() };
+        // SAFETY: all four distinct FILETIMEs stay writable throughout this synchronous query.
+        if unsafe { GetThreadTimes(thread, &mut creation, &mut exit, &mut kernel, &mut user) } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let ticks =
+            |time: FILETIME| u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime);
+        Ok(Self {
+            // SAFETY: the identifier is queried without arguments on this live thread.
+            id: unsafe { GetCurrentThreadId() },
+            qpc: performance_counter()?,
+            user_100ns: ticks(user),
+            kernel_100ns: ticks(kernel),
+        })
     }
 }
 

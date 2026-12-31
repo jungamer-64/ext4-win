@@ -285,8 +285,56 @@ struct Measurement {
     /// Trace start through durable flush completion, including cached-write acceptance.
     durability_ms: f64,
 }
+/// Raw timestamps and CPU charges for the client thread. Thread lifetime can be
+/// shorter than a repetition, so use the interval as well as the native identity.
+#[derive(Serialize)]
+pub(super) struct ClientSpan {
+    /// Process hosting this trace.
+    pid: u32,
+    /// ETW thread ID.
+    tid: u32,
+    /// First tick after admission.
+    start_qpc: i64,
+    /// Tick following the last operation.
+    end_qpc: i64,
+    /// Time charged to this thread in user mode, with Windows accounting granularity.
+    user_100ns: u64,
+    /// Kernel time charged to this thread only.
+    kernel_100ns: u64,
+}
+
+impl ClientSpan {
+    /// # Errors
+    /// Rejects different threads or clocks that moved backwards.
+    pub(super) fn finish(start: windows_host::ThreadSample) -> io::Result<Self> {
+        let end = windows_host::ThreadSample::current()?;
+        let invalid = || io::Error::other("inconsistent worker clock samples");
+        if start.id != end.id || start.qpc > end.qpc {
+            return Err(invalid());
+        }
+        Ok(Self {
+            pid: std::process::id(),
+            tid: start.id,
+            start_qpc: start.qpc,
+            end_qpc: end.qpc,
+            user_100ns: end
+                .user_100ns
+                .checked_sub(start.user_100ns)
+                .ok_or_else(invalid)?,
+            kernel_100ns: end
+                .kernel_100ns
+                .checked_sub(start.kernel_100ns)
+                .ok_or_else(invalid)?,
+        })
+    }
+}
+
 /// Worker-owned completion evidence, collected even when another worker fails.
 struct WorkerMeasurement {
+    /// Native client timing for operations and synchronization respectively.
+    operations: ClientSpan,
+    /// Synchronization includes handle acquisition and close.
+    flush: ClientSpan,
     /// Bounds of the operation window, excluding setup, flush and readback.
     window: (Instant, Instant),
     /// Native operation timings in nanoseconds.
@@ -551,6 +599,7 @@ fn worker(
             }
         }
         participant.begin();
+        let client = windows_host::ThreadSample::current()?;
         let started = Instant::now();
         for operation in 0_usize..OPERATIONS {
             random ^= random << 13;
@@ -630,10 +679,12 @@ fn worker(
             }
         }
         let completed = Instant::now();
+        let operations = ClientSpan::finish(client)?;
         participant.finish();
         let mut sync = Vec::new();
         sync.try_reserve_exact(paths.len())
             .map_err(io::Error::other)?;
+        let client = windows_host::ThreadSample::current()?;
         let flush_started = Instant::now();
         for path in &paths {
             let file = open(path, profile.mode)?;
@@ -648,6 +699,7 @@ fn worker(
             sync.push(u64::try_from(elapsed.as_nanos()).map_err(io::Error::other)?);
         }
         let flushed = Instant::now();
+        let flush = ClientSpan::finish(client)?;
         participant.flushed();
         // Only one participant may restore shared blocks. Require full coverage
         // before doing so instead of silently skipping an unobserved block.
@@ -697,6 +749,8 @@ fn worker(
             .map_err(|error| io::Error::other(error.to_string()))?;
         }
         Ok(WorkerMeasurement {
+            operations,
+            flush,
             window: (started, completed),
             latencies,
             sync,
@@ -804,6 +858,10 @@ pub(super) fn run(
                     let mut last = None;
                     let mut samples = Vec::new();
                     let mut sync = Vec::new();
+                    let mut clients = Vec::new();
+                    clients
+                        .try_reserve_exact(workers)
+                        .map_err(io::Error::other)?;
                     let mut flush_first = None;
                     let mut flush_last = None;
                     for result in results {
@@ -816,6 +874,7 @@ pub(super) fn run(
                             Some(last.map_or(result.window.1, |value: Instant| {
                                 value.max(result.window.1)
                             }));
+                        clients.push(serde_json::json!({"operations":result.operations, "flush":result.flush}));
                         samples.extend(result.latencies);
                         sync.extend(result.sync);
                         flush_first =
@@ -876,7 +935,7 @@ pub(super) fn run(
                             .map(|(last, first)| last.duration_since(first).as_secs_f64() * 1000.0)
                             .ok_or_else(|| io::Error::other("empty durability window"))?,
                     };
-                    let row = serde_json::json!({ "artifact_id": artifact, "transfer_bytes": TRANSFER, "operations_per_worker": OPERATIONS, "measurement": measurement });
+                    let row = serde_json::json!({ "artifact_id": artifact, "transfer_bytes": TRANSFER, "operations_per_worker": OPERATIONS, "measurement": measurement, "qpc_hz": windows_host::performance_frequency()?, "clients": clients });
                     writeln!(report, "{row}")?;
                     println!(
                         "random I/O files={files} workers={workers} repetition={repetition}: complete"
@@ -926,6 +985,8 @@ mod tests {
             };
             let measurement = worker(&dir, profile, 0, &barriers)?;
             assert_eq!(measurement.sync.len(), 1);
+            assert_eq!(measurement.operations.tid, measurement.flush.tid);
+            assert!(measurement.operations.end_qpc <= measurement.flush.start_qpc);
             assert_eq!(
                 measurement
                     .latencies

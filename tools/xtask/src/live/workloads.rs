@@ -1,6 +1,6 @@
 //! Timings for namespace churn and a fixed offline build on the session's scratch volume.
 
-use super::benchmark::percentile;
+use super::benchmark::{ClientSpan, percentile};
 use crate::{
     TaskResult,
     cargo::RepositoryCargo,
@@ -64,7 +64,10 @@ fn medians(rows: &[&Value]) -> io::Result<Value> {
                 .iter()
                 .map(|row| row.get(field).ok_or_else(invalid))
                 .collect::<io::Result<Vec<_>>>()?;
-            summary.insert(field.clone(), medians(&values)?);
+            // Thread IDs and absolute QPC ticks only identify the raw execution.
+            if field != "clients" {
+                summary.insert(field.clone(), medians(&values)?);
+            }
         }
         return Ok(Value::Object(summary));
     }
@@ -128,6 +131,7 @@ fn timed<T: Sync, const N: usize>(
                 thread::Builder::new().spawn_scoped(scope, move || -> io::Result<_> {
                     admitted.recv().map_err(io::Error::other)?;
                     barrier.wait();
+                    let client = windows_host::ThreadSample::current()?;
                     let begin = Instant::now();
                     for item in items.iter().skip(worker).step_by(workers) {
                         let before = Instant::now();
@@ -135,7 +139,7 @@ fn timed<T: Sync, const N: usize>(
                         let total = before.elapsed();
                         samples.push((total, parts));
                     }
-                    Ok((begin, Instant::now(), samples))
+                    Ok((begin, Instant::now(), samples, ClientSpan::finish(client)?))
                 })?,
             );
         }
@@ -157,9 +161,12 @@ fn timed<T: Sync, const N: usize>(
         .map(|(a, b)| b.duration_since(a))
         .filter(|d| !d.is_zero())
         .ok_or_else(|| io::Error::other("no elapsed namespace workload"))?;
+    let clients = results.iter().map(|r| &r.3).collect::<Vec<_>>();
+    let clients = json!(clients);
     let all: Vec<_> = results.into_iter().flat_map(|r| r.2).collect();
     let count = u32::try_from(all.len()).map_err(io::Error::other)?;
     let mut fields = serde_json::Map::new();
+    fields.insert("clients".into(), clients);
     fields.insert("operations".into(), json!(count));
     fields.insert("workers".into(), json!(workers));
     fields.insert(
@@ -521,7 +528,7 @@ pub(super) fn run(repository: &Path, root: &Path, output: &Path, artifact: &str)
         output: File::create_new(output)?,
     };
     let version = run_checked_output(cargo.command(&["-Vv"]), "workload cargo version")?;
-    report.record(json!({"cargo": core::str::from_utf8(&version.stdout)?, "jobs":8}))?;
+    report.record(json!({"cargo": core::str::from_utf8(&version.stdout)?, "jobs":8, "qpc_hz":windows_host::performance_frequency()?}))?;
     let mut namespace_runs = BTreeMap::new();
     let mut build_runs = Vec::new();
     let files = 256;
@@ -605,7 +612,12 @@ mod tests {
                 [(1, 1, false), (8, 1, true), (32, 8, true), (32, 32, false)]
             {
                 let times = namespace(&dir.join("data"), 64, workers, groups, shared)?;
-                if times.pointer("/create/write/p99_us").is_none()
+                if times
+                    .pointer("/create/clients")
+                    .and_then(Value::as_array)
+                    .map(Vec::len)
+                    != Some(workers)
+                    || times.pointer("/create/write/p99_us").is_none()
                     || times.pointer("/first/writable/close/p50_us").is_none()
                     || times.pointer("/create/operations") != Some(&json!(64))
                     || times.pointer("/delete/operations") != Some(&json!(64))
