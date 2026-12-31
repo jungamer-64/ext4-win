@@ -190,8 +190,7 @@ pub(crate) struct SensitiveBytes<A: Allocator = Global> {
 impl SensitiveBytes<Global> {
     /// Captures secret bytes with the driver's nonpaged global allocator.
     /// # Errors
-    /// Capacity and allocation failures precede copying. If filling the reserved buffer
-    /// fails, the owner erases any initialized prefix before releasing it.
+    /// Returns a capacity or allocation failure before copying any secret bytes.
     pub(crate) fn try_copied_from_slice(source: &[u8]) -> DriverResult<Self> {
         Self::try_copied_from_slice_in(source, Global)
     }
@@ -200,13 +199,11 @@ impl SensitiveBytes<Global> {
 impl<A: Allocator> SensitiveBytes<A> {
     /// Captures bytes under the supplied allocator's lifetime and release contract.
     /// # Errors
-    /// Returns reservation or filling failure; any copied prefix is erased before release.
+    /// Reservation failure precedes the first copy. No element code runs during capture.
     pub(crate) fn try_copied_from_slice_in(source: &[u8], allocator: A) -> DriverResult<Self> {
-        let mut output = Self {
-            bytes: KernelVec::try_with_capacity_in(source.len(), allocator)?,
-        };
-        output.bytes.try_extend_from_copy_slice(source)?;
-        Ok(output)
+        Ok(Self {
+            bytes: KernelVec::try_copied_from_slice_in(source, allocator)?,
+        })
     }
 
     /// Borrows the captured bytes without changing allocation or erasure ownership.
@@ -274,8 +271,7 @@ impl<T> KernelVec<T, Global> {
     /// Copies a slice into a newly allocated vector.
     /// # Errors
     ///
-    /// Propagates reservation or append failure from `try_copied_from_slice_in` with the
-    /// global allocator.
+    /// Propagates capacity and allocation failures before the first element is copied.
     pub(crate) fn try_copied_from_slice(source: &[T]) -> DriverResult<Self>
     where
         T: Copy,
@@ -475,18 +471,14 @@ where
     /// This does not call `Clone`. Elements are copied by value from the slice.
     /// # Errors
     ///
-    /// Reservation failure leaves the length unchanged. If a reserved push violates the
-    /// capacity invariant, earlier elements from this slice have already been appended.
+    /// Reservation failure leaves the length unchanged. The slice iterator
+    /// yields exactly the reserved number of elements without invoking user code.
     pub(crate) fn try_extend_from_copy_slice(&mut self, source: &[T]) -> DriverResult<()>
     where
         T: Copy,
     {
         self.try_reserve_exact(source.len())?;
-
-        for &item in source {
-            self.push_reserved_copy(item)?;
-        }
-
+        self.inner.extend(source.iter().copied());
         Ok(())
     }
 
@@ -544,13 +536,12 @@ where
     /// Copies a slice into a newly allocated vector using the provided allocator.
     /// # Errors
     ///
-    /// Reserving space for the source can fail. A failed append drops the local vector
-    /// rather than returning a partial copy.
+    /// Returns a capacity or allocator failure before copying any elements.
     pub(crate) fn try_copied_from_slice_in(source: &[T], allocator: A) -> DriverResult<Self>
     where
         T: Copy,
     {
-        let mut output = Self::try_with_capacity_in(source.len(), allocator)?;
+        let mut output = Self { inner: Vec::new_in(allocator) };
         output.try_extend_from_copy_slice(source)?;
         Ok(output)
     }
