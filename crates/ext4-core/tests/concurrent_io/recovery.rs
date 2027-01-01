@@ -398,7 +398,8 @@ fn legacy_orphan_chain_preserves_linked_attribute_values() -> Result<()> {
     Ok(())
 }
 
-/// Overwrites the superblock free totals, leaving the descriptors that own them unchanged.
+/// Overwrites the low words of the superblock free totals, leaving the descriptors that own them
+/// unchanged.
 /// # Errors
 /// Returns fixture superblock offset or checksum image failures.
 fn stale_free_totals(disk: &mut Disk, blocks: u32, inodes: u32) -> Result<()> {
@@ -414,7 +415,8 @@ fn stale_free_totals(disk: &mut Disk, blocks: u32, inodes: u32) -> Result<()> {
 /// Linux journals descriptor changes without the superblock, so a crash leaves its totals behind.
 #[test]
 fn writable_mount_accounts_free_space_from_group_descriptors() -> Result<()> {
-    for (blocks, inodes) in [(0, 0), (4096, 1024)] {
+    // The last pair exceeds the volume, which only makes the totals more stale.
+    for (blocks, inodes) in [(0, 0), (4096, 1024), (u32::MAX, u32::MAX)] {
         let mut fixture = Fixture::new()?;
         let free = fixture.epoch.geometry().free_cluster_count();
         let free_blocks = fixture_u32(&fixture.disk.filesystem, 1036)?;
@@ -453,22 +455,24 @@ fn read_only_mounts_report_the_free_space_of_group_descriptors() -> Result<()> {
         },
         ext4_core::ReadOnlyRecovery::Replay,
     ] {
-        let mut fixture = Fixture::new()?;
-        let free = fixture.epoch.geometry().free_cluster_count();
-        let free_blocks = fixture_u32(&fixture.disk.filesystem, 1036)?;
-        stale_free_totals(&mut fixture.disk, 0, 0)?;
-        let (_, epoch, _, _) = fixture
-            .disk
-            .mount(MountAccess::ReadOnly { recovery })?
-            .into_parts();
-        assert_eq!(epoch.geometry().free_cluster_count(), free);
-        // Only physical replay completes the interrupted session on the media.
-        let persisted = if recovery == ext4_core::ReadOnlyRecovery::Replay {
-            free_blocks
-        } else {
-            0
-        };
-        assert_eq!(fixture_u32(&fixture.disk.filesystem, 1036)?, persisted);
+        for stale in [0, u32::MAX] {
+            let mut fixture = Fixture::new()?;
+            let free = fixture.epoch.geometry().free_cluster_count();
+            let free_blocks = fixture_u32(&fixture.disk.filesystem, 1036)?;
+            stale_free_totals(&mut fixture.disk, stale, stale)?;
+            let (_, epoch, _, _) = fixture
+                .disk
+                .mount(MountAccess::ReadOnly { recovery })?
+                .into_parts();
+            assert_eq!(epoch.geometry().free_cluster_count(), free);
+            // Only physical replay completes the interrupted session on the media.
+            let persisted = if recovery == ext4_core::ReadOnlyRecovery::Replay {
+                free_blocks
+            } else {
+                stale
+            };
+            assert_eq!(fixture_u32(&fixture.disk.filesystem, 1036)?, persisted);
+        }
     }
     Ok(())
 }

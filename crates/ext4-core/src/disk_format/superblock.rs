@@ -459,24 +459,22 @@ impl OnDiskFreeBlockCount {
     }
 
     /// Converts the on-disk block count into the allocation-domain cluster count.
+    ///
+    /// The group descriptors own the free space and a mount recounts them, so a stale total is
+    /// bounded by the volume instead of refusing it.
     /// # Errors
     ///
-    /// Returns an error when the block count is not cluster-aligned or exceeds the mounted cluster
-    /// count.
+    /// Returns an error when the cluster size is zero.
     fn into_free_cluster_count(
         self,
         blocks_per_cluster: BlocksPerCluster,
         cluster_count: ClusterCount,
     ) -> Result<FreeClusterCount> {
-        let blocks_per_cluster = u64::from(blocks_per_cluster.as_u32());
         let clusters = self
             .0
-            .checked_div(blocks_per_cluster)
+            .checked_div(u64::from(blocks_per_cluster.as_u32()))
             .ok_or(Error::InvalidClusterGeometry)?;
-        if self.0.checked_rem(blocks_per_cluster) != Some(0) || clusters > cluster_count.as_u64() {
-            return Err(Error::InvalidClusterGeometry);
-        }
-        Ok(FreeClusterCount::new(clusters))
+        Ok(FreeClusterCount::new(clusters.min(cluster_count.as_u64())))
     }
 
     /// Converts an allocation-domain count into the superblock's block unit.
@@ -2335,7 +2333,9 @@ impl Superblock {
 
         let inode_count = InodeCount::new(le_u32(raw, disk_offset(0))?)?;
         let block_count_lo = le_u32(raw, disk_offset(4))?;
-        let free_inodes_count = FreeInodeCount::new(le_u32(raw, disk_offset(FREE_INODES_OFFSET))?);
+        let free_inodes_count = FreeInodeCount::new(
+            le_u32(raw, disk_offset(FREE_INODES_OFFSET))?.min(inode_count.as_u32()),
+        );
         let first_data_block = BlockAddress::new(u64::from(le_u32(raw, disk_offset(20))?));
         let log_block_size = le_u32(raw, disk_offset(24))?;
         let log_cluster_size = le_u32(raw, disk_offset(28))?;
