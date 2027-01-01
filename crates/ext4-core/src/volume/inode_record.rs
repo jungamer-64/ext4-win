@@ -1948,8 +1948,8 @@ mod tests {
                 .get_mut(116..118)
                 .ok_or(Error::InvalidInode)?
                 .fill(0xff);
-            let replayed =
-                DeltaInodeImage::parse(&encoded, original.raw.bytes.len())?.restore(original)?;
+            let replayed = DeltaInodeImage::parse(&encoded, original.raw.bytes.len())?
+                .restore(original, BlockSize::from_superblock_log(2)?)?;
             assert_eq!(mode(replayed.raw()), Ok(MODE_REGULAR | 0o600));
             assert_eq!(replayed.raw.bytes().get(40..100), Some(root.as_slice()));
             assert_eq!(le_u32(replayed.raw.bytes(), DiskOffset::new(28))?, 0);
@@ -1969,11 +1969,11 @@ mod tests {
                 DiskOffset::new(INODE_MODE_OFFSET),
                 MODE_REGULAR | 0o600,
             )?;
-            let replayed =
-                DeltaInodeImage::parse(&encoded, original.raw.bytes.len())?.restore(original)?;
+            let replayed = DeltaInodeImage::parse(&encoded, original.raw.bytes.len())?
+                .restore(original, BlockSize::from_superblock_log(2)?)?;
             assert_eq!(mode(replayed.raw()), Ok(MODE_REGULAR | 0o600));
-            let replayed =
-                DeltaInodeImage::parse(&encoded, replayed.raw.bytes.len())?.restore(replayed)?;
+            let replayed = DeltaInodeImage::parse(&encoded, replayed.raw.bytes.len())?
+                .restore(replayed, BlockSize::from_superblock_log(2)?)?;
             assert_eq!(replayed.raw.bytes(), encoded);
             let mut changed_mapping = memory::copied_slice(&encoded)?;
             *changed_mapping.get_mut(40).ok_or(Error::InvalidInode)? ^= 1;
@@ -1985,7 +1985,7 @@ mod tests {
                     .ok_or(Error::InvalidInode)?,
             )?;
             let replayed = DeltaInodeImage::parse(&changed_mapping, replayed.raw.bytes.len())?
-                .restore(replayed)?;
+                .restore(replayed, BlockSize::from_superblock_log(2)?)?;
             assert_eq!(replayed.raw.bytes().get(40..100), Some(root.as_slice()));
             Ok(())
         })();

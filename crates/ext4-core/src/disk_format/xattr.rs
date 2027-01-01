@@ -494,6 +494,95 @@ pub(crate) fn serialize_inline_xattrs(set: &InodeXattrSet, capacity: usize) -> R
     Ok(bytes)
 }
 
+/// Lays out the attributes of an inode body again in a body of `capacity` bytes, without the inline
+/// payload. Entries keep their order, hashes and external value inodes, so no ownership changes.
+/// # Errors
+///
+/// Returns malformed entries, allocation failure, or `NoSpace` when the attributes do not fit.
+pub(crate) fn repack_inline_attributes(region: &[u8], capacity: usize) -> Result<Vec<u8>> {
+    let parsed = parse_inline_xattrs(region)?;
+    // Each kept entry with its name, and the value words that its hash covers.
+    let mut kept: Vec<(&[u8], &[u8])> = Vec::new();
+    let mut cursor = EXT4_XATTR_INODE_HEADER_BYTES;
+    for attribute in &parsed.entries {
+        let name_len = usize::from(*region.get(cursor).ok_or(Error::InvalidXattr)?);
+        let end = cursor
+            .checked_add(EXT4_XATTR_ENTRY_BYTES)
+            .and_then(|end| end.checked_add(name_len))
+            .ok_or(Error::ArithmeticOverflow)?;
+        let entry = region.get(cursor..end).ok_or(Error::InvalidXattr)?;
+        cursor = align_up(end)?;
+        if matches!(attribute.slot, ParsedDiskXattrSlot::InlineData) {
+            continue;
+        }
+        let words = match attribute.value {
+            ParsedValue::Local(value) if !value.is_empty() => {
+                let start = EXT4_XATTR_INODE_HEADER_BYTES
+                    .checked_add(usize::from(le_u16(entry, disk_offset(2))?))
+                    .ok_or(Error::ArithmeticOverflow)?;
+                let end = align_up(
+                    start
+                        .checked_add(value.len())
+                        .ok_or(Error::ArithmeticOverflow)?,
+                )?;
+                region
+                    .get(start..end.min(region.len()))
+                    .ok_or(Error::InvalidXattr)?
+            }
+            ParsedValue::Local(_) | ParsedValue::Inode(_) => &[],
+        };
+        kept.try_push((entry, words))?;
+    }
+    let mut bytes = memory::repeated_vec(0_u8, capacity)?;
+    if kept.is_empty() {
+        return Ok(bytes);
+    }
+    let mut entries_end = EXT4_XATTR_INODE_HEADER_BYTES
+        .checked_add(EXT4_XATTR_TERMINATOR_BYTES)
+        .ok_or(Error::ArithmeticOverflow)?;
+    for (entry, _) in &kept {
+        entries_end = entries_end
+            .checked_add(align_up(entry.len())?)
+            .ok_or(Error::ArithmeticOverflow)?;
+    }
+    if entries_end > capacity {
+        return Err(Error::NoSpace);
+    }
+    put_le_u32(&mut bytes, disk_offset(0), EXT4_XATTR_MAGIC)?;
+    let mut cursor = EXT4_XATTR_INODE_HEADER_BYTES;
+    let mut value_end = align_down(capacity);
+    for (entry, words) in kept {
+        let end = cursor
+            .checked_add(entry.len())
+            .ok_or(Error::ArithmeticOverflow)?;
+        memory::copy_exact(bytes.get_mut(cursor..end).ok_or(Error::NoSpace)?, entry)?;
+        if !words.is_empty() {
+            let start = value_end
+                .checked_sub(align_up(words.len())?)
+                .filter(|start| *start >= entries_end)
+                .ok_or(Error::NoSpace)?;
+            let words_end = start
+                .checked_add(words.len())
+                .ok_or(Error::ArithmeticOverflow)?;
+            memory::copy_exact(
+                bytes.get_mut(start..words_end).ok_or(Error::NoSpace)?,
+                words,
+            )?;
+            let offset = start
+                .checked_sub(EXT4_XATTR_INODE_HEADER_BYTES)
+                .ok_or(Error::ArithmeticOverflow)?;
+            put_le_u16(
+                &mut bytes,
+                disk_offset(cursor).checked_add_bytes(2)?,
+                u16::try_from(offset).map_err(|_| Error::NoSpace)?,
+            )?;
+            value_end = start;
+        }
+        cursor = align_up(end)?;
+    }
+    Ok(bytes)
+}
+
 /// Parses an external xattr block and verifies its checksum when metadata
 /// checksums are active.
 /// # Errors

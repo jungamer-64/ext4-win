@@ -9,7 +9,7 @@ use crate::volume::orphan::{OrphanSource, ValidatedOrphanInventory};
 
 #[cfg(test)]
 use crate::disk::block::DeviceLength;
-use crate::disk::block::{BlockAddress, ByteOffset};
+use crate::disk::block::{BlockAddress, BlockSize, ByteOffset};
 #[cfg(test)]
 use crate::disk::endian::le_u16;
 #[cfg(test)]
@@ -167,12 +167,13 @@ impl<'a> ReplayRetirement<'a> {
         &mut self,
         raw: RawInodeRecord<Vec<u8>>,
         image: DeltaInodeImage<'_>,
+        block_size: BlockSize,
     ) -> Result<LiveInodeRecord> {
         let id = raw.id();
         let RecoverableOrphanInode::Unlinked(raw) = RecoverableOrphanInode::parse(raw)? else {
             return Err(Error::UnsupportedJournal);
         };
-        let named = image.restore(LiveInodeRecord::retained(raw)?)?;
+        let named = image.restore(LiveInodeRecord::retained(raw)?, block_size)?;
         self.untracked.try_push(id)?;
         Ok(named)
     }
@@ -436,9 +437,12 @@ fn prepare_inode(
                     .ok_or(Error::UnsupportedJournal)?;
                 mutation.recover_created_inode(id, parent, image, program, retirement)?
             }
-            Some(image) if named && retirement.awaits_reclaim(id) => mutation.replay_named_inode(
-                NamedInodeRecord::Stream(retirement.name_orphan(raw, image)?),
-            )?,
+            Some(image) if named && retirement.awaits_reclaim(id) => {
+                let block_size = mutation.volume.superblock.block_size();
+                mutation.replay_named_inode(NamedInodeRecord::Stream(
+                    retirement.name_orphan(raw, image, block_size)?,
+                ))?
+            }
             Some(image) => mutation.replay_existing_inode(
                 NamedInodeRecord::parse(raw)?,
                 image,
@@ -448,11 +452,26 @@ fn prepare_inode(
             None => mutation.replay_named_inode(NamedInodeRecord::parse(raw)?)?,
         }
     };
-    let range = program.records().iter().any(|record| matches!(record, ParsedDelta::AddRange { inode, .. } | ParsedDelta::RemoveRange { inode, .. } if *inode == id));
-    if range
-        && !matches!(planned, ReplayInode::Absent(_) | ReplayInode::Ending(_))
-        && !matches!(&planned, ReplayInode::Live { raw, tree: Some(_) } if raw.parse()?.kind() != InodeKind::Directory)
-    {
+    let mapped = program
+        .records()
+        .iter()
+        .any(|record| matches!(record, ParsedDelta::AddRange { inode, .. } if *inode == id));
+    let holes = program
+        .records()
+        .iter()
+        .any(|record| matches!(record, ParsedDelta::RemoveRange { inode, .. } if *inode == id));
+    let accepted = match &planned {
+        ReplayInode::Absent(_) | ReplayInode::Ending(_) => true,
+        ReplayInode::Live { raw, tree } if mapped || holes => {
+            let inode = raw.parse()?;
+            // A file can be resized while it has no blocks and store inline data afterwards. The hole
+            // from the resize is then all that the log says about its mapping.
+            inode.kind() != InodeKind::Directory
+                && (tree.is_some() || !mapped && inode.flags().has_inline_data())
+        }
+        _ => !mapped && !holes,
+    };
+    if !accepted {
         return Err(Error::UnsupportedJournal);
     }
     inodes.try_push(planned)
@@ -605,7 +624,8 @@ impl MetadataMutation<'_, '_> {
             retirement.expect_unnamed(program, base.id())?;
             return Ok(ReplayInode::Ending(base));
         }
-        self.replay_named_inode(image.restore_named(base)?)
+        let block_size = self.volume.superblock.block_size();
+        self.replay_named_inode(image.restore_named(base, block_size)?)
     }
 
     /// A recorded object claims its exact ordinary inode slot. An earlier object gives up the slot

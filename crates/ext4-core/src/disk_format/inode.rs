@@ -46,6 +46,8 @@ const EXT4_PROJINHERIT_FL: u32 = 0x2000_0000;
 const EXT4_CASEFOLD_FL: u32 = 0x4000_0000;
 /// Inode flag selecting fs-verity authenticated file contents.
 const EXT4_VERITY_FL: u32 = 0x0010_0000;
+/// Inode flag of an external attribute value.
+const EXT4_ATTRIBUTE_VALUE_FL: u32 = 0x0020_0000;
 /// Persistent direct-access flag, incompatible with fs-verity.
 const EXT4_DAX_FL: u32 = 0x0200_0000;
 /// Creation inherits policy and hints, excluding mapping and per-inode protection state.
@@ -1469,6 +1471,24 @@ impl InodeFlags {
         self.0 & !layout == other.0 & !layout
     }
 
+    /// Whether a log can take a file or symbolic link from these flags to `recorded`. Protection,
+    /// casefolding and the attribute-value role never change that way, and a mapping can only give
+    /// way to inline data or replace it. Every other bit is policy.
+    pub(crate) const fn admits_file_update(self, recorded: Self) -> bool {
+        let role = EXT4_ENCRYPT_FL
+            | EXT4_VERITY_FL
+            | EXT4_CASEFOLD_FL
+            | EXT4_INDEX_FL
+            | EXT4_ATTRIBUTE_VALUE_FL;
+        let storage = EXT4_EXTENTS_FL | EXT4_INLINE_DATA_FL;
+        self.0 & role == recorded.0 & role && (self.0 & storage == 0) == (recorded.0 & storage == 0)
+    }
+
+    /// Takes over recorded flags for an inode that keeps its own `i_blocks` value and unit.
+    pub(crate) const fn keeping_block_unit_of(self, owner: Self) -> Self {
+        Self((self.0 & !EXT4_HUGE_FILE_FL) | (owner.0 & EXT4_HUGE_FILE_FL))
+    }
+
     /// Returns flags with the indexed-directory bit set.
     #[must_use]
     pub const fn with_indexed_directory(self) -> Self {
@@ -1494,11 +1514,11 @@ impl InodeFlags {
 
     /// Whether this inode owns an external attribute value rather than namespace metadata.
     pub(crate) const fn is_attribute_value(self) -> bool {
-        self.0 & 0x0020_0000 != 0
+        self.0 & EXT4_ATTRIBUTE_VALUE_FL != 0
     }
     /// Selects an external attribute value with ordinary extent storage.
     pub(crate) const fn into_attribute_value(self) -> Self {
-        Self((self.0 & !EXT4_INLINE_DATA_FL) | 0x0020_0000 | EXT4_EXTENTS_FL)
+        Self((self.0 & !EXT4_INLINE_DATA_FL) | EXT4_ATTRIBUTE_VALUE_FL | EXT4_EXTENTS_FL)
     }
     /// Directory entries use the mounted Unicode comparison contract.
     pub(crate) const fn has_casefold(self) -> bool {
@@ -1852,6 +1872,11 @@ impl InodeExtentRoot {
     #[must_use]
     pub(crate) const fn bytes(&self) -> &[u8; 60] {
         &self.bytes
+    }
+
+    /// Whether a valid root header lists no extents and no index entries.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.bytes.starts_with(&[0x0a, 0xf3, 0, 0])
     }
 }
 

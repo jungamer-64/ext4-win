@@ -69,7 +69,7 @@ fn special_birth(
 /// Borrows an inode record from the home blocks.
 /// # Errors
 /// Returns a coordinate outside the fixture.
-fn raw_inode(disk: &Disk, inode: u32) -> Result<&[u8]> {
+pub(super) fn raw_inode(disk: &Disk, inode: u32) -> Result<&[u8]> {
     usize::try_from(inode.checked_sub(1).ok_or(Error::InvalidInode)?)
         .ok()
         .and_then(|index| index.checked_mul(256))

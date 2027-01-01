@@ -10,6 +10,8 @@ use super::*;
 mod reuse;
 #[path = "fast_commit/special.rs"]
 mod special;
+#[path = "fast_commit/storage.rs"]
+mod storage;
 
 /// Encodes one complete TLV with its independently chosen wire opcode and field lengths.
 /// # Errors
