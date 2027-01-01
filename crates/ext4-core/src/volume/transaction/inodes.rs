@@ -3,7 +3,9 @@
 use crate::disk_format::inode::InodeId;
 use crate::error::{Error, Result};
 use crate::memory::FallibleVec;
-use crate::volume::inode_record::{DeletedInodeRecord, LiveInodeRecord, StagedInodeRecord};
+use crate::volume::inode_record::{
+    DeletedInodeRecord, LiveInodeRecord, SpecialInodeRecord, StagedInodeRecord,
+};
 use alloc::vec::Vec;
 
 use crate::volume::inode_record::AttributeInodeRecord;
@@ -112,6 +114,27 @@ impl StagedInodes {
         Ok((InodeEdit { position, id }, working))
     }
 
+    /// Starts an edit of a staged pipe, socket or device node, which only log replay stages.
+    /// # Errors
+    /// Rejects an absent identity, another role or an already edited record, and propagates
+    /// allocation failure.
+    pub(super) fn edit_special(&mut self, id: InodeId) -> Result<(InodeEdit, SpecialInodeRecord)> {
+        let (position, slot) = self
+            .records
+            .iter_mut()
+            .enumerate()
+            .find(|(_, slot)| slot.record.id() == id)
+            .ok_or(Error::InvalidInode)?;
+        let (StagedInodeRecord::Special(record), InodeEditAdmission::Available) =
+            (&slot.record, &slot.admission)
+        else {
+            return Err(Error::InvalidInode);
+        };
+        let working = record.try_clone()?;
+        slot.admission = InodeEditAdmission::Editing;
+        Ok((InodeEdit { position, id }, working))
+    }
+
     /// Each subsequent transfer window starts from the previous window's accepted image.
     /// # Errors
     /// Rejects a different allocation, non-orphan predecessor or overlapping edit.
@@ -144,7 +167,7 @@ impl StagedInodes {
         Ok((InodeEdit { position, id }, working))
     }
 
-    /// Accepts the live successor or its terminal retirement.
+    /// Accepts the linked successor or its terminal retirement.
     /// # Errors
     /// Rejects a successor of a different identity or a token without its active predecessor.
     pub(super) fn finish_edit(
@@ -154,7 +177,9 @@ impl StagedInodes {
     ) -> Result<()> {
         if !matches!(
             successor,
-            StagedInodeRecord::Live(_) | StagedInodeRecord::Deleted(_)
+            StagedInodeRecord::Live(_)
+                | StagedInodeRecord::Special(_)
+                | StagedInodeRecord::Deleted(_)
         ) {
             return Err(Error::InvalidInode);
         }

@@ -1,5 +1,8 @@
 //! Recorded inode bytes establish layout validity without granting allocation or publication.
-use super::{AllocatedInodeRecord, InodeRecordLayout, LiveInodeRecord};
+use super::{
+    AllocatedInodeRecord, InodeRecordLayout, LiveInodeRecord, NamedInodeRecord, RawInodeRecord,
+    SpecialInodeRecord,
+};
 use crate::disk_format::xattr::ParsedXattrs;
 
 use crate::disk::block::BlockSize;
@@ -9,8 +12,8 @@ use crate::disk_format::inode::record::{
     INODE_FLAGS_OFFSET, INODE_GENERATION_OFFSET, INODE_LINKS_COUNT_OFFSET, INODE_MODE_OFFSET,
 };
 use crate::disk_format::inode::{
-    DirectorySize, Ext4LinkCount, FileAllocationSize, InodeFlags, InodeKind, InodeMode,
-    InodeStorage,
+    DirectorySize, Ext4LinkCount, FileAllocationSize, InodeFlags, InodeGeneration, InodeKind,
+    InodeMode, InodeStorage, SpecialInodeKind,
 };
 use crate::disk_format::xattr as xattr_storage;
 use crate::error::{Error, Result};
@@ -77,8 +80,8 @@ impl<'a> DeltaInodeImage<'a> {
     /// Recorded generation is an identity observation, never permission to replace an occupied slot.
     /// # Errors
     /// Rejects a truncated generation field.
-    pub(in crate::volume) fn generation(&self) -> Result<u32> {
-        le_u32(self.bytes, DiskOffset::new(INODE_GENERATION_OFFSET))
+    pub(in crate::volume) fn generation(&self) -> Result<InodeGeneration> {
+        le_u32(self.bytes, DiskOffset::new(INODE_GENERATION_OFFSET)).map(InodeGeneration::from_u32)
     }
 
     /// Whether the inode had no name when it was recorded.
@@ -86,6 +89,66 @@ impl<'a> DeltaInodeImage<'a> {
     /// Rejects a truncated link count.
     pub(in crate::volume) fn is_unlinked(&self) -> Result<bool> {
         Ok(le_u16(self.bytes, DiskOffset::new(INODE_LINKS_COUNT_OFFSET))? == 0)
+    }
+
+    /// Generation and attribute-block spans must match; the recorded layout must leave the base
+    /// record's attribute body where it is.
+    /// # Errors
+    /// Rejects a malformed extra-field boundary in the base record.
+    fn fits(&self, base: &RawInodeRecord<Vec<u8>>) -> Result<bool> {
+        let original = base.bytes();
+        Ok(
+            self.layout.xattr_offset() == InodeRecordLayout::parse(original)?.xattr_offset()
+                && original.get(100..108) == self.bytes.get(100..108)
+                && original.get(118..120) == self.bytes.get(118..120),
+        )
+    }
+
+    /// Copies every metadata field except the block charge, `i_block` and the attribute body.
+    /// # Errors
+    /// Returns a record shorter than its declared extra fields.
+    fn copy_metadata(&self, base: &mut RawInodeRecord<Vec<u8>>) -> Result<()> {
+        for span in [0..28, 32..40, 100..116, 118..self.layout.xattr_offset()] {
+            memory::copy_exact(
+                base.bytes
+                    .get_mut(span.clone())
+                    .ok_or(Error::InvalidInode)?,
+                self.bytes.get(span).ok_or(Error::InvalidInode)?,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Restores the metadata of an object under the role that its base record has.
+    /// # Errors
+    /// Rejects an image that changes the role, identity, storage or attributes of the object,
+    /// malformed metadata or allocation failure.
+    pub(in crate::volume) fn restore_named(
+        self,
+        base: NamedInodeRecord,
+    ) -> Result<NamedInodeRecord> {
+        match base {
+            NamedInodeRecord::Stream(base) => self.restore(base).map(NamedInodeRecord::Stream),
+            NamedInodeRecord::Special(base) => self.restore_special(base),
+        }
+    }
+
+    /// Restores a pipe, socket or device node. Its device number is part of its identity.
+    /// # Errors
+    /// Rejects zero links, another kind, generation, device or attribute block, and flags that
+    /// describe a payload.
+    fn restore_special(self, base: SpecialInodeRecord) -> Result<NamedInodeRecord> {
+        let kind = base.kind();
+        let mut raw = base.into_raw();
+        if !self.fits(&raw)?
+            || self.is_unlinked()?
+            || SpecialInodeKind::of_record(self.bytes)? != Some(kind)
+            || raw.bytes().get(40..100) != self.bytes.get(40..100)
+        {
+            return Err(Error::UnsupportedJournal);
+        }
+        self.copy_metadata(&mut raw)?;
+        NamedInodeRecord::parse(raw)
     }
 
     /// Restores metadata and resident file bytes without changing mapping or attribute ownership.
@@ -103,16 +166,13 @@ impl<'a> DeltaInodeImage<'a> {
             inode.flags() == recorded_flags
         };
         let original = base.raw.bytes();
-        let original_layout = InodeRecordLayout::parse(original)?;
-        if self.layout.xattr_offset() != original_layout.xattr_offset()
+        if !self.fits(&base.raw)?
             || self.is_unlinked()?
             || inode.kind()
                 != InodeMode::from_disk(le_u16(self.bytes, DiskOffset::new(INODE_MODE_OFFSET))?)?
                     .kind()
             || !flags_match
             || (directory && !recorded_flags.has_extent_tree() && !recorded_flags.has_inline_data())
-            || original.get(100..108) != self.bytes.get(100..108)
-            || original.get(118..120) != self.bytes.get(118..120)
         {
             return Err(Error::UnsupportedJournal);
         }
@@ -140,18 +200,9 @@ impl<'a> DeltaInodeImage<'a> {
                 }
             }
         }
-        let prefix = self.layout.xattr_offset();
-        for span in [0..28, 32..40, 100..116, 118..prefix] {
-            memory::copy_exact(
-                base.raw
-                    .bytes
-                    .get_mut(span.clone())
-                    .ok_or(Error::InvalidInode)?,
-                self.bytes.get(span).ok_or(Error::InvalidInode)?,
-            )?;
-        }
+        self.copy_metadata(&mut base.raw)?;
         if matches!(self.payload, DeltaPayload::Inline(_)) && !directory {
-            for span in [40..100, prefix..self.bytes.len()] {
+            for span in [40..100, self.layout.xattr_offset()..self.bytes.len()] {
                 memory::copy_exact(
                     base.raw
                         .bytes
@@ -180,7 +231,7 @@ impl<'a> DeltaInodeImage<'a> {
         self,
         mut allocation: AllocatedInodeRecord,
         block_size: BlockSize,
-    ) -> Result<LiveInodeRecord> {
+    ) -> Result<NamedInodeRecord> {
         if self.bytes.len() > allocation.raw.bytes.len()
             || (matches!(self.payload, DeltaPayload::Inline(_))
                 && self.bytes.len() != allocation.raw.bytes.len())
@@ -204,6 +255,19 @@ impl<'a> DeltaInodeImage<'a> {
             // The names left in the directories decide whether the object lasts. Until they are
             // counted, it is as complete as any other creation.
             allocation.raw.set_links_count(Ext4LinkCount::TWO)?;
+        }
+        if SpecialInodeKind::of_record(&allocation.raw.bytes)?.is_some() {
+            // The image is the only source of a new device's number, so `i_block` stays as recorded.
+            if allocation.raw.xattr_block()?.is_some() {
+                return Err(Error::UnsupportedJournal);
+            }
+            allocation.raw.set_encoded_allocation_size(
+                allocation
+                    .raw
+                    .encoding
+                    .encode_allocation_size(FileAllocationSize::from_bytes(0))?,
+            )?;
+            return NamedInodeRecord::parse(allocation.raw);
         }
         let kind = InodeMode::from_disk(allocation.raw.mode()?)?.kind();
         if matches!(self.payload, DeltaPayload::Mapping) {
@@ -238,6 +302,6 @@ impl<'a> DeltaInodeImage<'a> {
         {
             return Err(Error::UnsupportedJournal);
         }
-        allocation.raw.into_live()
+        allocation.raw.into_live().map(NamedInodeRecord::Stream)
     }
 }

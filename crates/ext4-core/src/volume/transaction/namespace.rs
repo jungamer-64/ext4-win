@@ -21,7 +21,7 @@ use crate::memory;
 use crate::memory::FallibleVec;
 use crate::volume::block_group::{BitmapBitState, InodeBitmapPosition, round_up_div};
 use crate::volume::directory::DirectoryLookup;
-use crate::volume::inode_record::{LiveInodeRecord, StagedInodeRecord};
+use crate::volume::inode_record::{LiveInodeRecord, NamedInodeRecord, StagedInodeRecord};
 use crate::volume::node::{DirectoryNodeId, FileNodeId, SymlinkNodeId};
 use alloc::vec::Vec;
 
@@ -39,6 +39,16 @@ const fn directory_entry_kind(kind: InodeKind) -> DirectoryEntryKind {
     }
 }
 
+/// Selects the directory entry type for an inode without a stream.
+const fn special_entry_kind(kind: SpecialInodeKind) -> DirectoryEntryKind {
+    match kind {
+        SpecialInodeKind::Fifo => DirectoryEntryKind::Fifo,
+        SpecialInodeKind::Socket => DirectoryEntryKind::Socket,
+        SpecialInodeKind::CharacterDevice => DirectoryEntryKind::CharacterDevice,
+        SpecialInodeKind::BlockDevice => DirectoryEntryKind::BlockDevice,
+    }
+}
+
 /// Rejects `.` and `..` as caller-supplied child names.
 /// # Errors
 ///
@@ -51,7 +61,7 @@ fn reject_reserved_directory_name(name: &Ext4Name) -> Result<()> {
     }
 }
 
-use crate::disk_format::inode::InodeInlineData;
+use crate::disk_format::inode::{InodeInlineData, SpecialInodeKind};
 use crate::disk_format::name::{NameKey, NameSemantics};
 use crate::volume::htree::HtreePath;
 
@@ -2282,7 +2292,7 @@ impl MetadataMutation<'_, '_> {
                     && (program.replaces(*child)
                         || retirement.awaits_reclaim(*child)
                         || self.replay_inode_bit(*child)? == BitmapBitState::Free
-                        || self.inode_for_policy(*child)?.kind() == InodeKind::Directory)
+                        || self.replayed_entry_kind(*child)? == DirectoryEntryKind::Directory)
                 {
                     structural_change = true;
                     break;
@@ -2303,6 +2313,23 @@ impl MetadataMutation<'_, '_> {
         Ok(())
     }
 
+    /// Entry type of a linked inode, read from its staged or committed record.
+    /// # Errors
+    /// Returns an inode that is not linked, invalid metadata, source I/O or allocation failure.
+    fn replayed_entry_kind(&mut self, inode: InodeId) -> Result<DirectoryEntryKind> {
+        let record = match self.inode_updates.find(inode) {
+            Some(StagedInodeRecord::Special(record)) => {
+                return Ok(special_entry_kind(record.kind()));
+            }
+            Some(record) => return Ok(directory_entry_kind(record.live()?.parse()?.kind())),
+            None => NamedInodeRecord::parse(self.volume.read_raw_inode_record(inode)?)?,
+        };
+        Ok(match record {
+            NamedInodeRecord::Stream(record) => directory_entry_kind(record.parse()?.kind()),
+            NamedInodeRecord::Special(record) => special_entry_kind(record.kind()),
+        })
+    }
+
     /// Counts a child using its validated inode kind, without relying on the dirent type hint.
     /// # Errors
     /// Returns invalid namespace identities, source I/O, allocation or directory-count overflow.
@@ -2313,8 +2340,7 @@ impl MetadataMutation<'_, '_> {
         links: &mut Ext4LinkCount,
     ) -> Result<()> {
         self.volume.superblock.require_namespace_inode(child)?;
-        let inode = self.inode_for_policy(child)?;
-        if inode.kind() == InodeKind::Directory {
+        if self.replayed_entry_kind(child)? == DirectoryEntryKind::Directory {
             *links = links.directory_incremented(
                 self.volume
                     .superblock

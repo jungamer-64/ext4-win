@@ -28,6 +28,7 @@ fn metadata_update_kind(
         ) => Some(MetadataUpdateKind::Retained),
         StagedInodeRecord::Deleted(_) => Some(MetadataUpdateKind::Retired),
         StagedInodeRecord::Live(_)
+        | StagedInodeRecord::Special(_)
         | StagedInodeRecord::ChainLink(_)
         | StagedInodeRecord::Recovering(_)
         | StagedInodeRecord::Attribute(_) => None,

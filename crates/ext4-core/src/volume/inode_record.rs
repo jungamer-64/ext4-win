@@ -42,7 +42,9 @@ use crate::disk_format::inode::record::TimestampField;
 use crate::disk_format::inode::{AttributeInode, InodeData, InodeRecordLayout};
 
 mod delta;
+mod special;
 pub(super) use delta::DeltaInodeImage;
+pub(super) use special::{NamedInodeRecord, SpecialInodeRecord};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 /// Raw inode image paired with its identity and device offset. Read-only consumers may borrow
@@ -153,6 +155,8 @@ pub(super) struct DeletedInodeRecord {
 pub(super) enum StagedInodeRecord {
     /// Live inode metadata rewrite.
     Live(LiveInodeRecord),
+    /// Log replay's rewrite of a linked inode that maps no payload.
+    Special(SpecialInodeRecord),
     /// Attribute value data/refcount update with no namespace publication.
     Attribute(AttributeInodeRecord),
     /// Deleted inode cleanup rewrite.
@@ -166,6 +170,21 @@ pub(super) enum StagedInodeRecord {
 impl From<LiveInodeRecord> for StagedInodeRecord {
     fn from(record: LiveInodeRecord) -> Self {
         Self::Live(record)
+    }
+}
+
+impl From<SpecialInodeRecord> for StagedInodeRecord {
+    fn from(record: SpecialInodeRecord) -> Self {
+        Self::Special(record)
+    }
+}
+
+impl From<NamedInodeRecord> for StagedInodeRecord {
+    fn from(record: NamedInodeRecord) -> Self {
+        match record {
+            NamedInodeRecord::Stream(record) => Self::Live(record),
+            NamedInodeRecord::Special(record) => Self::Special(record),
+        }
     }
 }
 
@@ -1027,6 +1046,7 @@ impl StagedInodeRecord {
                 raw: record.raw.try_clone_record()?,
                 binding: record.binding,
             }),
+            Self::Special(record) => Self::Special(record.try_clone()?),
             Self::Attribute(record) => Self::Attribute(record.try_clone()?),
             Self::Deleted(record) => Self::Deleted(DeletedInodeRecord {
                 raw: record.raw.try_clone_record()?,
@@ -1040,6 +1060,7 @@ impl StagedInodeRecord {
     pub(super) const fn id(&self) -> InodeId {
         match self {
             Self::Live(record) => record.raw.id(),
+            Self::Special(record) => record.raw().id(),
             Self::Attribute(record) => record.raw.id(),
             Self::Deleted(record) => record.raw.id(),
             Self::ChainLink(raw) => raw.id(),
@@ -1053,9 +1074,11 @@ impl StagedInodeRecord {
     pub(super) fn live(&self) -> Result<&LiveInodeRecord> {
         match self {
             Self::Live(record) => Ok(record),
-            Self::Deleted(_) | Self::ChainLink(_) | Self::Recovering(_) | Self::Attribute(_) => {
-                Err(Error::InvalidInode)
-            }
+            Self::Special(_)
+            | Self::Deleted(_)
+            | Self::ChainLink(_)
+            | Self::Recovering(_)
+            | Self::Attribute(_) => Err(Error::InvalidInode),
         }
     }
 
@@ -1076,6 +1099,7 @@ impl StagedInodeRecord {
     pub(super) fn refresh_checksum(&mut self, superblock: &Superblock) -> Result<()> {
         match self {
             Self::Live(record) => record.raw.refresh_checksum(superblock),
+            Self::Special(record) => record.refresh_checksum(superblock),
             Self::Attribute(record) => record.raw.refresh_checksum(superblock),
             Self::Deleted(record) => record.raw.refresh_checksum(superblock),
             Self::ChainLink(raw) => raw.refresh_checksum(superblock),
@@ -1087,6 +1111,7 @@ impl StagedInodeRecord {
     pub(super) fn into_write_parts(self) -> (ByteOffset, Vec<u8>) {
         let raw = match self {
             Self::Live(record) => record.raw,
+            Self::Special(record) => record.into_raw(),
             Self::Attribute(record) => record.raw,
             Self::Deleted(record) => record.raw,
             Self::ChainLink(raw) => raw,

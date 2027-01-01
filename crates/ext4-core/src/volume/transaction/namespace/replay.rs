@@ -161,15 +161,11 @@ impl MetadataMutation<'_, '_> {
         }
         let binding = match change {
             NamespaceChange::Create | NamespaceChange::Link => {
-                let child = self.inode_for_policy(target)?;
-                if child.kind() == InodeKind::Directory && change == NamespaceChange::Link {
+                let kind = self.replayed_entry_kind(target)?;
+                if kind == DirectoryEntryKind::Directory && change == NamespaceChange::Link {
                     return Err(Error::UnsupportedJournal);
                 }
-                LoggedBinding::Present(RawDirectoryEntry::new(
-                    target,
-                    name,
-                    directory_entry_kind(child.kind()),
-                )?)
+                LoggedBinding::Present(RawDirectoryEntry::new(target, name, kind)?)
             }
             NamespaceChange::Unlink => LoggedBinding::AbsentIf {
                 inode: target,

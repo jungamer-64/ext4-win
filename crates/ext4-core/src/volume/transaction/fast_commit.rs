@@ -4,7 +4,7 @@ use crate::disk_format::journal::fast_commit::{
     DeltaProgram, LogicalRange, NamespaceChange, ParsedDelta,
 };
 use crate::volume::fast_commit::ResolvedDeltaImages;
-use crate::volume::inode_record::DeltaInodeImage;
+use crate::volume::inode_record::{DeltaInodeImage, NamedInodeRecord, SpecialInodeRecord};
 use crate::volume::orphan::{OrphanSource, ValidatedOrphanInventory};
 
 #[cfg(test)]
@@ -16,6 +16,7 @@ use crate::disk::endian::le_u16;
 use crate::disk::endian::put_le_u16;
 #[cfg(test)]
 use crate::disk::endian::put_le_u32;
+#[cfg(test)]
 use crate::disk::endian::{DiskOffset, le_u32};
 use crate::disk_format::extent::{
     Extent, ExtentInitialization, ExtentLength, LogicalBlock, MutableExtentTree,
@@ -23,7 +24,6 @@ use crate::disk_format::extent::{
 use crate::disk_format::group::{
     AllocationBitmapInitialization, AllocationBitmapKind, BlockGroupDescriptor,
 };
-use crate::disk_format::inode::record::INODE_GENERATION_OFFSET;
 use crate::disk_format::inode::{
     DirectorySize, Ext4LinkCount, FileDataPersistence, InodeId, InodeKind, InodeMode, InodeStorage,
 };
@@ -78,6 +78,12 @@ enum ReplayInode {
         /// The logged birth parent supplies the mandatory dot-dot postcondition.
         parent: InodeId,
     },
+    /// A pipe, socket or device node has no mapping that a range record could change.
+    Special(SpecialInodeRecord),
+    /// An object that ends with the log. Its base record names all the storage to release: blocks
+    /// that the log assigned to it afterwards, or to an unnamed successor of its number, were never
+    /// marked in use.
+    Ending(NamedInodeRecord),
     /// A free bitmap slot grants no access to a stale inode-table body.
     Absent(InodeId),
 }
@@ -86,6 +92,8 @@ impl ReplayInode {
     fn id(&self) -> InodeId {
         match self {
             Self::Live { raw, .. } | Self::NewDirectory { raw, .. } => raw.id(),
+            Self::Special(record) => record.raw().id(),
+            Self::Ending(record) => record.id(),
             Self::Absent(id) => *id,
         }
     }
@@ -103,8 +111,8 @@ pub(super) enum SupersededInode {
 /// Objects that end during replay, and the tracker entries that end with the log.
 ///
 /// The tracker describes the last full commit. Closing the last handle of an unlinked inode frees
-/// its number without a log record, so a creation under that number is the evidence that the
-/// tracked object is gone. A link without a creation gives the tracked object itself a name.
+/// its number without a log record, so a name for an object of another generation is the evidence
+/// that the tracked object is gone. A name for its own generation makes it an ordinary object.
 #[derive(Debug)]
 pub(super) struct ReplayRetirement<'a> {
     /// Tracker state that the log starts from.
@@ -151,25 +159,6 @@ impl<'a> ReplayRetirement<'a> {
         self.unnamed.try_push(inode)
     }
 
-    /// Brings an existing object to its last logged state. One that ends without a name keeps its
-    /// base state, which names all the storage to release.
-    /// # Errors
-    /// Rejects an unexplained loss of names or an image that does not fit the object, and propagates
-    /// allocation failure.
-    fn restore_named(
-        &mut self,
-        program: &DeltaProgram,
-        raw: LiveInodeRecord,
-        image: DeltaInodeImage<'_>,
-    ) -> Result<LiveInodeRecord> {
-        if image.is_unlinked()? {
-            self.expect_unnamed(program, raw.id())?;
-            Ok(raw)
-        } else {
-            image.restore(raw)
-        }
-    }
-
     /// Turns a tracked object that the log gave a name into an ordinary one.
     /// # Errors
     /// Rejects an image of another object, special inodes and malformed records, and propagates
@@ -188,7 +177,7 @@ impl<'a> ReplayRetirement<'a> {
         Ok(named)
     }
 
-    /// Ends a tracked object in favor of the creation that reused its number.
+    /// Ends a tracked object in favor of the one that reused its number.
     /// # Errors
     /// Rejects a record that still has names or malformed storage, and propagates allocation failure.
     fn replace_orphan(&mut self, raw: RawInodeRecord<Vec<u8>>) -> Result<()> {
@@ -305,6 +294,15 @@ pub(in crate::volume) fn resolve_delta_postconditions(
         let (mut raw, tree) = match inode {
             ReplayInode::Live { raw, tree } => (raw, tree),
             ReplayInode::Absent(_) => continue,
+            // Replay cannot change its attributes, so the base record's block charge still holds.
+            ReplayInode::Special(record) => {
+                mutation.inode_updates.insert(record.into())?;
+                continue;
+            }
+            ReplayInode::Ending(record) => {
+                mutation.inode_updates.insert(record.into())?;
+                continue;
+            }
             ReplayInode::NewDirectory { mut raw, parent } => {
                 let mut tree = MutableExtentTree::from_extents(Vec::new())?;
                 mutation.initialize_delta_directory(&mut raw, &mut tree, parent)?;
@@ -400,13 +398,7 @@ fn prepare_inode(
         }
     }
     let image = program
-        .records()
-        .iter()
-        .rev()
-        .find_map(|record| match record {
-            ParsedDelta::Inode { inode, encoded } if *inode == id => Some(encoded.as_slice()),
-            _ => None,
-        })
+        .final_image(id)?
         .map(|encoded| {
             DeltaInodeImage::parse(
                 encoded,
@@ -420,55 +412,50 @@ fn prepare_inode(
         .transpose()?
         .unwrap_or(false);
     let removed = program.removes(id);
+    let named = program.names(id);
     // Creating an inode without a name is not logged. Its image, and the link that names it later,
     // then describe a number that is still free on disk.
-    let free = (removed || unlinked || program.names(id))
-        && mutation.replay_inode_bit(id)? == BitmapBitState::Free;
-    if let Some(parent) = program.first_parent(id, free) {
-        inodes.try_push(mutation.recover_created_inode(
-            id,
-            parent,
-            image.ok_or(Error::UnsupportedJournal)?,
-            program,
-            retirement,
-        )?)?;
-    } else if free || (removed || unlinked) && retirement.awaits_reclaim(id) && !program.names(id) {
+    let free =
+        (removed || unlinked || named) && mutation.replay_inode_bit(id)? == BitmapBitState::Free;
+    let planned = if let Some(parent) = program.first_parent(id, free) {
+        let image = image.ok_or(Error::UnsupportedJournal)?;
+        mutation.recover_created_inode(id, parent, image, program, retirement)?
+    } else if free || (removed || unlinked) && retirement.awaits_reclaim(id) && !named {
         // Orphan recovery reclaims a tracked object from its last full commit. Blocks that the log
         // assigned to it afterwards, or to an object that never had a number on disk, were never
         // marked in use.
         mutation.volume.superblock.require_namespace_inode(id)?;
-        inodes.try_push(ReplayInode::Absent(id))?;
+        ReplayInode::Absent(id)
     } else {
-        let raw = if retirement.awaits_reclaim(id) && program.names(id) {
-            let raw = mutation
-                .volume
-                .read_allocated_inode_record(id)?
-                .ok_or(Error::InvalidOrphanTracking)?;
-            retirement.name_orphan(raw, image.ok_or(Error::UnsupportedJournal)?)?
-        } else {
-            let raw = mutation.volume.read_live_inode_record(id)?;
-            match image {
-                Some(image) => retirement.restore_named(program, raw, image)?,
-                None => raw,
+        let raw = mutation.volume.read_raw_inode_record(id)?;
+        match image {
+            // The same goes for a name on a number that an earlier object still holds on disk.
+            Some(image) if named && image.generation()? != raw.generation()? => {
+                let parent = program
+                    .first_parent(id, true)
+                    .ok_or(Error::UnsupportedJournal)?;
+                mutation.recover_created_inode(id, parent, image, program, retirement)?
             }
-        };
-        let inode = raw.parse()?;
-        let tree = if matches!(inode.storage(), InodeStorage::Extents(_)) {
-            Some(mutation.mutable_extent_tree(&inode)?)
-        } else {
-            None
-        };
-        inodes.try_push(ReplayInode::Live { raw, tree })?;
-    }
-    let planned = inodes.last().ok_or(Error::InvalidInode)?;
+            Some(image) if named && retirement.awaits_reclaim(id) => mutation.replay_named_inode(
+                NamedInodeRecord::Stream(retirement.name_orphan(raw, image)?),
+            )?,
+            Some(image) => mutation.replay_existing_inode(
+                NamedInodeRecord::parse(raw)?,
+                image,
+                program,
+                retirement,
+            )?,
+            None => mutation.replay_named_inode(NamedInodeRecord::parse(raw)?)?,
+        }
+    };
     let range = program.records().iter().any(|record| matches!(record, ParsedDelta::AddRange { inode, .. } | ParsedDelta::RemoveRange { inode, .. } if *inode == id));
     if range
-        && !matches!(planned, ReplayInode::Absent(_))
-        && !matches!(planned, ReplayInode::Live { raw, tree: Some(_) } if raw.parse()?.kind() != InodeKind::Directory)
+        && !matches!(planned, ReplayInode::Absent(_) | ReplayInode::Ending(_))
+        && !matches!(&planned, ReplayInode::Live { raw, tree: Some(_) } if raw.parse()?.kind() != InodeKind::Directory)
     {
         return Err(Error::UnsupportedJournal);
     }
-    Ok(())
+    inodes.try_push(planned)
 }
 
 /// Birth edges cannot introduce a cycle even before newly allocated directory bodies exist.
@@ -585,13 +572,49 @@ fn replace_range(
 }
 
 impl MetadataMutation<'_, '_> {
+    /// Loads the mapping that range records of a linked inode change.
+    /// # Errors
+    /// Returns malformed storage, tree reads or allocation failure.
+    fn replay_named_inode(&mut self, record: NamedInodeRecord) -> Result<ReplayInode> {
+        let raw = match record {
+            NamedInodeRecord::Stream(raw) => raw,
+            NamedInodeRecord::Special(record) => return Ok(ReplayInode::Special(record)),
+        };
+        let inode = raw.parse()?;
+        let tree = if matches!(inode.storage(), InodeStorage::Extents(_)) {
+            Some(self.mutable_extent_tree(&inode)?)
+        } else {
+            None
+        };
+        Ok(ReplayInode::Live { raw, tree })
+    }
+
+    /// Brings an object on disk to its last logged state. Once it lost its last name, the image can
+    /// also describe a later object that used the number and has no name either.
+    /// # Errors
+    /// Rejects an unexplained loss of names or an image that does not fit the object, and propagates
+    /// storage and allocation failures.
+    fn replay_existing_inode(
+        &mut self,
+        base: NamedInodeRecord,
+        image: DeltaInodeImage<'_>,
+        program: &DeltaProgram,
+        retirement: &mut ReplayRetirement<'_>,
+    ) -> Result<ReplayInode> {
+        if image.is_unlinked()? || image.generation()? != base.raw().generation()? {
+            retirement.expect_unnamed(program, base.id())?;
+            return Ok(ReplayInode::Ending(base));
+        }
+        self.replay_named_inode(image.restore_named(base)?)
+    }
+
     /// A recorded object claims its exact ordinary inode slot. An earlier object gives up the slot
     /// only when it was already unlinked at the last full commit, or when the log removed its names
     /// first. It joins `retirement`, which releases its storage once every successor mapping is
     /// counted.
     /// # Errors
     /// Returns reserved identities, conflicting generations, children left in a replaced directory,
-    /// records of two objects under one number, unsupported metadata or bitmap/I/O failure.
+    /// unsupported metadata or bitmap/I/O failure.
     fn recover_created_inode(
         &mut self,
         id: InodeId,
@@ -603,19 +626,6 @@ impl MetadataMutation<'_, '_> {
         self.volume.superblock.require_namespace_inode(id)?;
         if id == InodeId::ROOT {
             return Err(Error::CannotRemoveRoot);
-        }
-        if program.names(id) {
-            // A number can pass to an unlogged creation. Its records must not extend the object that
-            // lost the number before.
-            let generation = image.generation()?;
-            for record in program.records() {
-                if let ParsedDelta::Inode { inode, encoded } = record
-                    && *inode == id
-                    && le_u32(encoded, DiskOffset::new(INODE_GENERATION_OFFSET))? != generation
-                {
-                    return Err(Error::UnsupportedJournal);
-                }
-            }
         }
         let position = InodeBitmapPosition::from_inode(&self.volume.superblock, id)?;
         let group = position.group();
@@ -641,62 +651,60 @@ impl MetadataMutation<'_, '_> {
             }
             retirement.replace_orphan(raw)?;
         } else {
-            let raw = self.volume.read_live_inode_record(id)?;
-            if le_u32(raw.raw().bytes(), DiskOffset::new(INODE_GENERATION_OFFSET))?
-                == image.generation()?
-            {
-                let raw = retirement.restore_named(program, raw, image)?;
-                let tree = if matches!(raw.parse()?.storage(), InodeStorage::Extents(_)) {
-                    Some(self.mutable_extent_tree(&raw.parse()?)?)
-                } else {
-                    None
-                };
-                if raw.parse()?.kind() == InodeKind::Directory
-                    && tree.as_ref().is_some_and(|tree| tree.extents().is_empty())
-                {
-                    return Ok(ReplayInode::NewDirectory { raw, parent });
-                }
-                return Ok(ReplayInode::Live { raw, tree });
+            let raw = NamedInodeRecord::parse(self.volume.read_raw_inode_record(id)?)?;
+            if raw.raw().generation()? == image.generation()? {
+                return Ok(
+                    match self.replay_existing_inode(raw, image, program, retirement)? {
+                        ReplayInode::Live {
+                            raw,
+                            tree: Some(tree),
+                        } if tree.extents().is_empty()
+                            && raw.parse()?.kind() == InodeKind::Directory =>
+                        {
+                            ReplayInode::NewDirectory { raw, parent }
+                        }
+                        complete => complete,
+                    },
+                );
             }
             if !program.replaces(id) {
                 return Err(Error::UnsupportedJournal);
             }
-            let earlier = raw.parse()?;
-            if earlier.kind() == InodeKind::Directory {
-                if self
-                    .visit_directory_children(&earlier, |_, child| {
-                        Ok(if program.removes(child) {
-                            core::ops::ControlFlow::Continue(())
-                        } else {
-                            core::ops::ControlFlow::Break(())
-                        })
-                    })?
-                    .is_break()
-                {
-                    return Err(Error::DirectoryNotEmpty);
+            let earlier = match raw {
+                NamedInodeRecord::Stream(raw) => {
+                    let inode = raw.parse()?;
+                    if inode.kind() == InodeKind::Directory {
+                        if self
+                            .visit_directory_children(&inode, |_, child| {
+                                Ok(if program.removes(child) {
+                                    core::ops::ControlFlow::Continue(())
+                                } else {
+                                    core::ops::ControlFlow::Break(())
+                                })
+                            })?
+                            .is_break()
+                        {
+                            return Err(Error::DirectoryNotEmpty);
+                        }
+                        self.record_group_used_dirs_delta(group, -1)?;
+                    }
+                    SupersededInode::Stream(raw)
                 }
-                self.record_group_used_dirs_delta(group, -1)?;
-            }
-            retirement
-                .superseded
-                .try_push(SupersededInode::Stream(raw))?;
+                NamedInodeRecord::Special(record) => SupersededInode::Special(record.into_raw()),
+            };
+            retirement.superseded.try_push(earlier)?;
         }
         if image.is_unlinked()? {
             retirement.expect_unnamed(program, id)?;
         }
         let block_size = self.volume.superblock.block_size();
         let allocation = self.empty_allocated_inode_record(id, position, &descriptor)?;
-        let raw = image.initialize(allocation, block_size)?;
-        if raw.parse()?.kind() == InodeKind::Directory {
-            self.record_group_used_dirs_delta(group, 1)?;
-            Ok(ReplayInode::NewDirectory { raw, parent })
-        } else {
-            let tree = if matches!(raw.parse()?.storage(), InodeStorage::Extents(_)) {
-                Some(self.mutable_extent_tree(&raw.parse()?)?)
-            } else {
-                None
-            };
-            Ok(ReplayInode::Live { raw, tree })
+        match image.initialize(allocation, block_size)? {
+            NamedInodeRecord::Stream(raw) if raw.parse()?.kind() == InodeKind::Directory => {
+                self.record_group_used_dirs_delta(group, 1)?;
+                Ok(ReplayInode::NewDirectory { raw, parent })
+            }
+            record => self.replay_named_inode(record),
         }
     }
 
@@ -804,6 +812,9 @@ impl MetadataMutation<'_, '_> {
                     continue;
                 }
                 let inode = if let Some(record) = self.inode_updates.find(id) {
+                    if matches!(record, StagedInodeRecord::Special(_)) {
+                        continue;
+                    }
                     record.live()?.parse()?
                 } else {
                     // This position belongs to the same group as the authenticated descriptor.
@@ -834,12 +845,29 @@ impl MetadataMutation<'_, '_> {
                 }
                 continue;
             }
+            if references != 0 && retirement.unnamed.contains(id) {
+                return Err(Error::UnsupportedJournal);
+            }
+            if matches!(
+                self.inode_updates.find(*id),
+                Some(StagedInodeRecord::Special(_))
+            ) {
+                let (edit, mut record) = self.inode_updates.edit_special(*id)?;
+                let settled = if references == 0 {
+                    self.reclaim_inode(record.raw())?;
+                    record.retire_replayed()?.into()
+                } else {
+                    record.replace_links(Ext4LinkCount::new(
+                        u16::try_from(references).map_err(|_| Error::InvalidInode)?,
+                    )?)?;
+                    record.into()
+                };
+                self.inode_updates.finish_edit(edit, settled)?;
+                continue;
+            }
             let (edit, mut raw) = self.edit_live_inode(*id)?;
             let inode = raw.parse()?;
             if references != 0 {
-                if retirement.unnamed.contains(id) {
-                    return Err(Error::UnsupportedJournal);
-                }
                 if inode.kind() == InodeKind::Directory {
                     if references != 1 {
                         return Err(Error::InvalidDirectoryEntry);

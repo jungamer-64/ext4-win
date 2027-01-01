@@ -8,6 +8,7 @@ use super::{BlockSize, JournalSequence, crc32c, disk_offset, le_u16, le_u32};
 use crate::disk_format::{
     extent::{Extent, LogicalBlock, parse_extent},
     inode::InodeId,
+    inode::record::{INODE_GENERATION_OFFSET, INODE_LINKS_COUNT_OFFSET},
     name::Ext4Name,
 };
 use crate::memory;
@@ -274,24 +275,128 @@ impl ParsedDelta {
     }
 }
 
-/// The last logged creation of one inode number.
-struct FinalBirth {
+/// The object that holds an inode number when the log ends.
+struct FinalObject {
     /// Number that later records name without a generation.
     inode: InodeId,
-    /// Directory that received the first name.
-    parent: InodeId,
-    /// Index of the creation record.
-    position: usize,
+    /// Logged creation of this object. Linux logs none for a file that starts without a name.
+    creation: Option<Creation>,
     /// Records before this index describe earlier objects that used the same number.
     first: usize,
 }
 
+/// Where a creation record places the first name of its object.
+struct Creation {
+    /// Directory that received the name.
+    parent: InodeId,
+    /// Index of the creation record.
+    position: usize,
+}
+
 /// Index from which records naming `inode` describe the object that finally owns the number.
-fn final_object_start(births: &[FinalBirth], inode: InodeId) -> usize {
-    births
+fn final_object_start(objects: &[FinalObject], inode: InodeId) -> usize {
+    objects
         .iter()
-        .find(|birth| birth.inode == inode)
-        .map_or(0, |birth| birth.first)
+        .find(|object| object.inode == inode)
+        .map_or(0, |object| object.first)
+}
+
+/// Index after the first record from `from` up to `end` that removes a name of `inode`.
+fn after_removal(
+    records: &[ParsedDelta],
+    inode: InodeId,
+    from: usize,
+    end: usize,
+) -> Option<usize> {
+    records
+        .iter()
+        .enumerate()
+        .take(end)
+        .skip(from)
+        .find(|(_, record)| record.removed() == Some(inode))
+        .map(|(position, _)| position.saturating_add(1))
+}
+
+/// Finds the last creation of `inode`, and the start of the created object's records.
+fn last_creation(records: &[ParsedDelta], inode: InodeId) -> Option<(Creation, usize)> {
+    let (position, parent) = records
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(position, record)| match record {
+            ParsedDelta::Namespace {
+                change: NamespaceChange::Create,
+                parent,
+                inode: created,
+                ..
+            } if *created == inode => Some((position, *parent)),
+            _ => None,
+        })?;
+    let first = records
+        .iter()
+        .take(position)
+        .rposition(|record| record.removed() == Some(inode))
+        .map_or(0, |removal| removal.saturating_add(1));
+    Some((Creation { parent, position }, first))
+}
+
+/// Separates two objects by the generations in their inode images.
+///
+/// An image without links belongs to an object that ends without further records once its last
+/// handle closes. Any other object has to lose a name first. Without that removal the images
+/// contradict each other, and they all stay for replay to refuse.
+/// # Errors
+/// Returns an image shorter than the fields that it must carry.
+fn start_after_earlier_generation(records: &[ParsedDelta], inode: InodeId) -> Result<usize> {
+    let mut owner = None;
+    let mut next = records.len();
+    for (position, record) in records.iter().enumerate().rev() {
+        let ParsedDelta::Inode { inode: id, encoded } = record else {
+            continue;
+        };
+        if *id != inode {
+            continue;
+        }
+        let generation = le_u32(encoded, disk_offset(INODE_GENERATION_OFFSET))?;
+        if *owner.get_or_insert(generation) == generation {
+            next = position;
+            continue;
+        }
+        // Only the creation that an image introduces follows it under the same object.
+        let end = records
+            .iter()
+            .take(next)
+            .skip(position)
+            .position(|record| {
+                matches!(record, ParsedDelta::Namespace { change: NamespaceChange::Create, inode: created, .. } if *created == inode)
+            })
+            .map_or(position, |creation| position.saturating_add(creation))
+            .saturating_add(1);
+        return Ok(
+            if le_u16(encoded, disk_offset(INODE_LINKS_COUNT_OFFSET))? == 0 {
+                end
+            } else {
+                after_removal(records, inode, end, next).unwrap_or(0)
+            },
+        );
+    }
+    Ok(0)
+}
+
+/// Separates a removed directory from the file that took its number. Directories are never linked,
+/// so a number that held names and is linked later changed its owner in between.
+fn start_after_earlier_directory(records: &[ParsedDelta], inode: InodeId) -> usize {
+    let linked = records.iter().position(|record| {
+        matches!(record, ParsedDelta::Namespace { change: NamespaceChange::Link, inode: target, .. } if *target == inode)
+    });
+    linked
+        .and_then(|linked| {
+            let held = records.iter().take(linked).rposition(|record| {
+                matches!(record, ParsedDelta::Namespace { parent, .. } if *parent == inode)
+            })?;
+            after_removal(records, inode, held, linked)
+        })
+        .unwrap_or(0)
 }
 
 /// Whether the name that the record at `position` gives an inode is still there at the end of the log.
@@ -337,57 +442,71 @@ fn retain_final_links(records: &mut Vec<ParsedDelta>) -> Result<()> {
 
 /// Reduces the log to the objects that own each inode number at its end.
 ///
-/// Records carry inode numbers without generations. A number is allocated again only after its last
-/// name was removed, so a removal logged before the last creation separates two objects. An object
-/// created inside a superseded directory cannot have kept that name either. Removals always survive,
-/// since they are the evidence that an object already on disk was retired.
+/// Records carry inode numbers without generations. A number is allocated again only after its
+/// object lost the last name and the last handle, so the evidence for a new owner is a removal before
+/// a creation, an inode image of another generation, or a link to what was a directory. Removals
+/// always survive, since they are the evidence that an object already on disk was retired.
 /// # Errors
-/// Returns allocation failure for the creation table.
+/// Returns malformed inode images or allocation failure for the object table.
 fn retain_final_objects(records: &mut Vec<ParsedDelta>) -> Result<()> {
-    let mut births: Vec<FinalBirth> = Vec::new();
-    for (position, record) in records.iter().enumerate() {
-        let ParsedDelta::Namespace {
-            change: NamespaceChange::Create,
-            parent,
+    let mut objects: Vec<FinalObject> = Vec::new();
+    for record in records.iter() {
+        let (ParsedDelta::Inode { inode, .. }
+        | ParsedDelta::Namespace {
+            change: NamespaceChange::Create | NamespaceChange::Link,
             inode,
             ..
-        } = record
+        }) = record
         else {
             continue;
         };
-        let first = records
-            .iter()
-            .take(position)
-            .rposition(|record| {
-                matches!(record, ParsedDelta::Namespace { change: NamespaceChange::Unlink, inode: removed, .. } if removed == inode)
-            })
-            .map_or(0, |removal| removal.saturating_add(1));
-        let birth = FinalBirth {
+        if objects.iter().any(|object| object.inode == *inode) {
+            continue;
+        }
+        let (creation, created) = last_creation(records, *inode)
+            .map_or((None, 0), |(creation, first)| (Some(creation), first));
+        objects.try_push(FinalObject {
             inode: *inode,
-            parent: *parent,
-            position,
-            first,
-        };
-        if let Some(previous) = births.iter_mut().find(|birth| birth.inode == *inode) {
-            *previous = birth;
-        } else {
-            births.try_push(birth)?;
+            creation,
+            first: created
+                .max(start_after_earlier_generation(records, *inode)?)
+                .max(start_after_earlier_directory(records, *inode)),
+        })?;
+    }
+    // A superseded directory takes the creations inside it along. What was linked elsewhere before
+    // stays, like a file that got its first name there. A directory cannot leave that way, so its own
+    // contents are superseded too, at any depth.
+    while let Some((index, creation)) =
+        objects
+            .iter()
+            .enumerate()
+            .find_map(|(index, object)| match &object.creation {
+                Some(creation)
+                    if object.first <= creation.position
+                        && creation.position < final_object_start(&objects, creation.parent) =>
+                {
+                    Some((index, creation.position))
+                }
+                _ => None,
+            })
+    {
+        let object = objects.get_mut(index).ok_or(Error::JournalCorrupt)?;
+        object.creation = None;
+        let inode = object.inode;
+        if !records.iter().skip(creation).any(|record| {
+            matches!(record, ParsedDelta::Namespace { change: NamespaceChange::Link, inode: linked, .. } if *linked == inode)
+        }) {
+            object.first = records.len();
         }
     }
-    // Superseding a directory can supersede the objects created inside it, at any depth.
-    while let Some(index) = births.iter().position(|birth| {
-        birth.first <= birth.position && birth.position < final_object_start(&births, birth.parent)
-    }) {
-        births.get_mut(index).ok_or(Error::JournalCorrupt)?.first = records.len();
-    }
-    if births.iter().all(|birth| birth.first == 0) {
+    if objects.iter().all(|object| object.first == 0) {
         return Ok(());
     }
     let mut next = 0_usize;
     records.retain_mut(|record| {
         let position = next;
         next = next.saturating_add(1);
-        let superseded = |inode| position < final_object_start(&births, inode);
+        let superseded = |inode| position < final_object_start(&objects, inode);
         match record {
             ParsedDelta::Namespace {
                 change: NamespaceChange::Unlink,
@@ -439,9 +558,9 @@ impl DeltaProgram {
         })
     }
 
-    /// Directory of the name that brought an object into being: the one it was created with or, when
-    /// its number is still `free` on disk, the first one it was linked to.
-    pub(crate) fn first_parent(&self, target: InodeId, free: bool) -> Option<InodeId> {
+    /// Directory of the name that brought an object into being: the one it was created with or, for
+    /// an object whose creation is known to be `unlogged`, the first one it was linked to.
+    pub(crate) fn first_parent(&self, target: InodeId, unlogged: bool) -> Option<InodeId> {
         let named = |wanted| {
             self.records.iter().find_map(|record| match record {
                 ParsedDelta::Namespace {
@@ -454,22 +573,44 @@ impl DeltaProgram {
             })
         };
         named(NamespaceChange::Create)
-            .or_else(|| free.then(|| named(NamespaceChange::Link)).flatten())
+            .or_else(|| unlogged.then(|| named(NamespaceChange::Link)).flatten())
     }
 
-    /// Whether the log retired an earlier object before creating the one that now owns the number.
+    /// Whether the log removed a name of an earlier object before it first named the one that now
+    /// owns the number.
     pub(crate) fn replaces(&self, inode: InodeId) -> bool {
         self.records
             .iter()
-            .position(|record| {
-                matches!(record, ParsedDelta::Namespace { change: NamespaceChange::Create, inode: created, .. } if *created == inode)
+            .find_map(|record| match record {
+                ParsedDelta::Namespace {
+                    change: NamespaceChange::Create | NamespaceChange::Link,
+                    inode: named,
+                    ..
+                } if *named == inode => Some(false),
+                _ => (record.removed() == Some(inode)).then_some(true),
             })
-            .and_then(|creation| self.records.get(..creation))
-            .is_some_and(|earlier| {
-                earlier
-                    .iter()
-                    .any(|record| record.removed() == Some(inode))
-            })
+            .unwrap_or(false)
+    }
+
+    /// Last logged image of an inode. All images that remain for a number describe one object.
+    /// # Errors
+    /// Rejects images of different generations and returns truncated images.
+    pub(crate) fn final_image(&self, target: InodeId) -> Result<Option<&[u8]>> {
+        let mut last: Option<(u32, &[u8])> = None;
+        for record in &self.records {
+            let ParsedDelta::Inode { inode, encoded } = record else {
+                continue;
+            };
+            if *inode != target {
+                continue;
+            }
+            let generation = le_u32(encoded, disk_offset(INODE_GENERATION_OFFSET))?;
+            if last.is_some_and(|(earlier, _)| earlier != generation) {
+                return Err(Error::UnsupportedJournal);
+            }
+            last = Some((generation, encoded));
+        }
+        Ok(last.map(|(_, encoded)| encoded))
     }
 }
 

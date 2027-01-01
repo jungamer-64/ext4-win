@@ -6,6 +6,11 @@ use super::recovery::{
 };
 use super::*;
 
+#[path = "fast_commit/reuse.rs"]
+mod reuse;
+#[path = "fast_commit/special.rs"]
+mod special;
+
 /// Encodes one complete TLV with its independently chosen wire opcode and field lengths.
 /// # Errors
 /// Returns field-width overflow or a record crossing this vector's block.
@@ -1390,10 +1395,10 @@ fn an_unnamed_file_without_a_lasting_name_is_reclaimed() -> Result<()> {
     Ok(())
 }
 
-/// A name for another object under the same number, or one that no image confirms, is refused before
-/// the log changes anything.
+/// A name that no image confirms is refused before the log changes anything. So is an object of
+/// another generation that claims the attribute block of the tracked one.
 #[test]
-fn a_first_name_requires_the_image_of_the_tracked_object() -> Result<()> {
+fn a_first_name_requires_an_image_that_fits_the_number() -> Result<()> {
     for case in 0..3 {
         let mut fixture = Fixture::new()?;
         let orphans = open_orphans(&mut fixture, OrphanTracker::Chain)?;
@@ -1659,8 +1664,8 @@ fn short_lived_objects_under_one_number_leave_no_allocation() -> Result<()> {
     Ok(())
 }
 
-/// An image without names has to agree with the names in the directories, and the records of one
-/// lasting object cannot come from two.
+/// An image without names has to agree with the names in the directories, and a number cannot pass
+/// to another object while the earlier one still has a name.
 #[test]
 fn contradictory_final_images_are_rejected_before_any_recovery_write() -> Result<()> {
     for case in 0..5 {
@@ -1676,19 +1681,13 @@ fn contradictory_final_images_are_rejected_before_any_recovery_write() -> Result
         let first = birth_inode(&fixture, 100, BirthKind::File, 1)?;
         let mut second = first.clone();
         put(&mut second, 104, &0x0bad_u32.to_le_bytes())?;
-        let block = added_block(100, 0, 1000)?;
+        let replaced = birth_inode(&fixture, id, BirthKind::File, 1)?;
         let records: &[(u16, &[u8])] = match case {
             0 => &[(6, &open)],
             1 => &[(4, &kept), (5, &old), (6, &open)],
             2 => &[(6, &unnamed), (3, &born)],
-            3 => &[(6, &unnamed), (1, &block), (6, &second), (4, &linked)],
-            _ => &[
-                (6, &first),
-                (3, &born),
-                (5, &born),
-                (6, &second),
-                (4, &linked),
-            ],
+            3 => &[(4, &kept), (6, &replaced)],
+            _ => &[(6, &first), (3, &born), (4, &linked), (6, &second)],
         };
         install_delta(&mut fixture, records)?;
         let home = fixture.disk.filesystem.clone();

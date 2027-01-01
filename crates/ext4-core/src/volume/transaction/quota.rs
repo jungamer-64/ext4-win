@@ -217,6 +217,11 @@ impl MetadataMutation<'_, '_> {
                     &mut self.volume,
                     &self.xattr_updates,
                 )?),
+                StagedInodeRecord::Special(record) => Some(InodeCharge::read(
+                    record.raw(),
+                    &mut self.volume,
+                    &self.xattr_updates,
+                )?),
                 StagedInodeRecord::Deleted(_) => None,
                 StagedInodeRecord::Recovering(record) => Some(InodeCharge::read(
                     record.raw(),
