@@ -18,7 +18,7 @@ use core::mem::MaybeUninit;
 use super::block_group::{AllocationIndexBuild, FreeSpaceCount};
 use super::orphan::{OrphanRecoveryQueue, ValidatedOrphanInventory, orphan_metadata_budget};
 
-use super::session_marker::prepare_session_checkpoint;
+use super::session_marker::{prepare_error_checkpoint, prepare_session_checkpoint};
 use super::transaction::{
     OrphanBatchCompletion, StorageRequestSequence, StorageRequestSequenceStep, prepare_orphan_batch,
 };
@@ -357,13 +357,14 @@ enum MountState {
         /// Owns the program, original allocation evidence and candidate validation continuation.
         operation: Box<super::fast_commit::DeltaReplayOperation>,
     },
-    /// Fully allocated full-commit conversion and home checkpoint requests.
-    DeltaWrites {
+    /// Fully allocated checkpoint that replaces fast commits or records a journal error. The
+    /// resulting primary is verified again.
+    RecoveryWrites {
         /// Only matching lower completions can advance this sequence.
         sequence: StorageRequestSequence<PreparedCleanJournal>,
     },
-    /// A submitted delta-conversion transfer remains owned even after cancellation.
-    DeltaWritePending {
+    /// A submitted recovery checkpoint transfer remains owned even after cancellation.
+    RecoveryWritePending {
         /// Consuming continuation revealed by the exact transfer completion.
         pending: crate::PendingStorageTransfer<StorageRequestSequence<PreparedCleanJournal>>,
     },
@@ -798,8 +799,8 @@ impl MountOperation {
                 operation.complete(completion)?;
                 self.state = MountState::PreparingDeltas { operation };
             }
-            MountState::DeltaWritePending { pending } => {
-                self.state = MountState::DeltaWrites {
+            MountState::RecoveryWritePending { pending } => {
+                self.state = MountState::RecoveryWrites {
                     sequence: pending.complete(completion)?,
                 };
             }
@@ -820,7 +821,7 @@ impl MountOperation {
             state @ (MountState::AwaitingExternal { .. }
             | MountState::SessionWrites { .. }
             | MountState::OrphanWrites { .. }
-            | MountState::DeltaWrites { .. }
+            | MountState::RecoveryWrites { .. }
             | MountState::ReadyToPublish(_)) => {
                 self.state = state;
                 return Err(Error::DeviceIo);
@@ -1046,9 +1047,9 @@ impl MountOperation {
                         operation,
                     };
                 }
-                MountState::DeltaWrites { sequence } => match sequence.advance() {
+                MountState::RecoveryWrites { sequence } => match sequence.advance() {
                     StorageRequestSequenceStep::Submit { request, suspended } => {
-                        self.state = MountState::DeltaWritePending { pending: suspended };
+                        self.state = MountState::RecoveryWritePending { pending: suspended };
                         return MountStep::Yield(MountTransition::SubmitLower {
                             request,
                             suspended: self,
@@ -1064,7 +1065,7 @@ impl MountOperation {
                         };
                     }
                 },
-                MountState::DeltaWritePending { .. } => {
+                MountState::RecoveryWritePending { .. } => {
                     return MountStep::Yield(self.fail(Error::DeviceIo));
                 }
                 MountState::ValidatingRoot(publication) => {
@@ -1324,6 +1325,12 @@ impl MountOperation {
                 if matches!(self.ownership, MountOwnership::ReadyToClaim(_)) {
                     return self.claim_ownership();
                 }
+                if matches!(
+                    &completion,
+                    JournalRecoveryCompletion::Clean(journal) if journal.has_recorded_error()
+                ) {
+                    return self.record_journal_error(superblock.block_size(), completion);
+                }
                 self.state = match completion {
                     JournalRecoveryCompletion::Clean(journal) => {
                         MountState::ValidatingRoot(MountPublicationSeed {
@@ -1360,6 +1367,31 @@ impl MountOperation {
         MountStep::Continue(self)
     }
 
+    /// Moves the error of an aborted journal into the primary before the mount relies on either.
+    #[inline(never)]
+    fn record_journal_error(
+        mut self: Box<Self>,
+        block_size: BlockSize,
+        completion: JournalRecoveryCompletion,
+    ) -> MountStep {
+        let JournalRecoveryCompletion::Clean(journal) = &completion else {
+            return MountStep::Yield(self.fail(Error::JournalCorrupt));
+        };
+        let prepared = {
+            let mut device = OperationDevice::new(&mut self.filesystem);
+            prepare_error_checkpoint(&mut device, block_size, journal)
+        };
+        match prepared {
+            Ok(sequence) => self.state = MountState::RecoveryWrites { sequence },
+            Err(Error::OperationSuspended) => {
+                self.state = MountState::VerifyingReplayedPrimary { completion };
+                return self.submit_pending_read();
+            }
+            Err(error) => return MountStep::Yield(self.fail(error)),
+        }
+        MountStep::Continue(self)
+    }
+
     /// Resolves delta recovery with a frame independent of ordinary mount phases.
     #[inline(never)]
     fn prepare_deltas(
@@ -1375,7 +1407,7 @@ impl MountOperation {
                 });
             }
             Ok(None) => match (*operation).into_sequence() {
-                Ok(sequence) => self.state = MountState::DeltaWrites { sequence },
+                Ok(sequence) => self.state = MountState::RecoveryWrites { sequence },
                 Err(error) => return MountStep::Yield(self.fail(error)),
             },
             Err(error) => return MountStep::Yield(self.fail(error)),
@@ -1628,7 +1660,10 @@ impl MountOperation {
                             && marked.uuid() == self.primary_uuid =>
                     {
                         match marked.with_free_space(indexed.superblock.free_space()) {
-                            Ok(marked) => marked,
+                            Ok(mut marked) => {
+                                marked.inherit_filesystem_error(&indexed.superblock);
+                                marked
+                            }
                             Err(error) => return MountStep::Yield(self.fail(error)),
                         }
                     }
@@ -1763,11 +1798,15 @@ impl MountOperation {
             if matches!(primary, ResolvedPrimary::JournalRepairRequired(_)) {
                 return MountStep::Yield(self.fail(Error::ChecksumMismatch));
             }
-            let superblock = primary.recovery_bootstrap();
+            let mut superblock = primary.recovery_bootstrap();
             if superblock.recovery_state()
                 == crate::disk_format::superblock::RecoveryState::NeedsRecovery
             {
                 return MountStep::Yield(self.fail(Error::ReadOnlyFilesystem));
+            }
+            // Read-only media cannot record the error, but the session still reports it.
+            if journal.has_recorded_error() {
+                superblock.mark_filesystem_error();
             }
             self.state = MountState::ValidatingRoot(MountPublicationSeed {
                 superblock,

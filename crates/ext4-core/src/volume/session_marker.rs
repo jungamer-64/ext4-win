@@ -30,6 +30,22 @@ pub(super) fn prepare_session_checkpoint(
     StorageRequestSequence::checkpoint(prepared, flush_before, |journal| journal)
 }
 
+/// Prepares the checkpoint that records a journal error in the primary superblock. The journal
+/// keeps its copy until that primary is durable.
+/// # Errors
+/// Returns source-read suspension, invalid coordinates, serialization or allocation failure.
+#[inline(never)]
+pub(super) fn prepare_error_checkpoint(
+    device: &mut OperationDevice<'_>,
+    block_size: BlockSize,
+    journal: &Journal<Checkpointed>,
+) -> Result<StorageRequestSequence<PreparedCleanJournal>> {
+    let raw = Superblock::prepare_error_mark(device)?;
+    let blocks = prepare_primary_images(device, &raw, block_size)?;
+    let prepared = journal.prepare_error_checkpoint_commit(block_size, blocks)?;
+    StorageRequestSequence::checkpoint(prepared, &[], |journal| journal)
+}
+
 /// Retains bytes outside the primary payload in its complete home-block image.
 /// # Errors
 /// Returns source suspension, range or allocation failure before submission.

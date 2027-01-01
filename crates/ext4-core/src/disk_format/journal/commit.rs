@@ -105,7 +105,7 @@ impl JournalData {
     /// Prepares the clean marker write and the journal that it leaves behind.
     /// # Errors
     /// Returns encoding, location or allocation failures.
-    fn prepare_retirement(
+    pub(super) fn prepare_retirement(
         &self,
         cursor: JournalCursor,
     ) -> Result<(PlannedStorageWrite, PreparedCleanJournal)> {

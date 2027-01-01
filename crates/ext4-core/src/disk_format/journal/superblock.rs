@@ -31,7 +31,7 @@ pub(crate) struct JournalSuperblock {
     pub(super) sequence: JournalSequence,
     /// First pending transaction block recorded by `s_start`.
     pub(super) start: u32,
-    /// Aborted-journal error code recorded by JBD2.
+    /// Error code of an aborted journal, kept until the filesystem records the error itself.
     pub(super) errno: u32,
     /// JBD2 compatible feature bits.
     pub(super) compat: u32,
@@ -208,6 +208,15 @@ impl JournalSuperblock {
         format: ReplayFormat,
     ) -> Result<Vec<u8>> {
         self.encode_with_state(block_size, sequence, start, start, format)
+    }
+
+    /// Drops the recorded error from the base of later images, which refresh the checksum.
+    /// # Errors
+    /// Returns a truncated retained block.
+    pub(super) fn clear_error(&mut self) -> Result<()> {
+        put_be_u32(&mut self.raw, disk_offset(0x20), 0)?;
+        self.errno = 0;
+        Ok(())
     }
 
     /// Keeps the exact tail still discoverable by recovery while the in-memory

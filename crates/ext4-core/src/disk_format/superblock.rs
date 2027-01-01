@@ -2130,6 +2130,24 @@ impl Superblock {
         self.state |= EXT4_ERROR_FS;
     }
 
+    /// Keeps an error that is known to this mount but absent from a reloaded primary image.
+    pub(crate) fn inherit_filesystem_error(&mut self, known: &Self) {
+        self.state |= known.state & EXT4_ERROR_FS;
+    }
+
+    /// Loads the current primary image with the error-state bit set, ready for a checkpoint.
+    /// # Errors
+    /// Returns source-read suspension or a truncated field.
+    pub(crate) fn prepare_error_mark(
+        device: &mut OperationDevice<'_>,
+    ) -> Result<[u8; SUPERBLOCK_SIZE]> {
+        let mut raw = [0_u8; SUPERBLOCK_SIZE];
+        device.read_exact_at(ByteOffset::new(SUPERBLOCK_OFFSET), &mut raw)?;
+        Self::mark_filesystem_error_in_raw(&mut raw)?;
+        Self::refresh_checksum(&mut raw)?;
+        Ok(raw)
+    }
+
     /// Adds the persistent error-state bit to an already authenticated superblock image.
     /// # Errors
     /// Returns a truncated state field; the caller refreshes the complete metadata checksum.
@@ -2519,6 +2537,19 @@ impl Superblock {
         block_size: BlockSize,
         access: crate::MountAccess,
     ) -> Result<Self> {
+        Self::parse_mount_primary(
+            block
+                .get(Self::primary_payload(block_size)?)
+                .ok_or(Error::TruncatedStructure)?,
+            access,
+            SuperblockChecksumValidation::Required,
+        )
+    }
+
+    /// Byte range of the superblock payload within its complete home block.
+    /// # Errors
+    /// Returns an unrepresentable offset.
+    fn primary_payload(block_size: BlockSize) -> Result<core::ops::Range<usize>> {
         let offset = if block_size.bytes() == 1024 {
             0
         } else {
@@ -2527,11 +2558,7 @@ impl Superblock {
         let end = offset
             .checked_add(SUPERBLOCK_SIZE)
             .ok_or(Error::ArithmeticOverflow)?;
-        Self::parse_mount_primary(
-            block.get(offset..end).ok_or(Error::TruncatedStructure)?,
-            access,
-            SuperblockChecksumValidation::Required,
-        )
+        Ok(offset..end)
     }
 
     /// Validated block size.
@@ -3150,6 +3177,92 @@ impl Superblock {
             disk_offset(FREE_INODES_OFFSET),
             self.free.inodes.as_u32(),
         )
+    }
+}
+
+/// Error evidence stored in a primary superblock before journal replay.
+///
+/// Linux writes it straight to the primary once it has aborted the journal, so the log can hold
+/// older images of the same block. Replaying one of them must not hide the need for a check.
+#[derive(Debug)]
+pub(crate) struct FilesystemErrorRecord {
+    /// Error bit of `s_state`.
+    state: u16,
+    /// Errors counted by this record, which only a filesystem check resets.
+    count: u32,
+    /// `s_error_count` through `s_last_error_func`.
+    details: [u8; 108],
+    /// High time bytes and error codes of the first and last error.
+    extension: [u8; 4],
+}
+
+impl FilesystemErrorRecord {
+    /// Location of `details` inside the superblock.
+    const DETAILS: core::ops::Range<usize> = 0x194..0x200;
+    /// Location of `extension` inside the superblock.
+    const EXTENSION: core::ops::Range<usize> = 0x278..0x27C;
+
+    /// Reads the record from the complete home block of an authenticated primary.
+    /// # Errors
+    /// Returns a truncated block.
+    pub(crate) fn from_primary_block(block: &[u8], block_size: BlockSize) -> Result<Self> {
+        let raw = block
+            .get(Superblock::primary_payload(block_size)?)
+            .ok_or(Error::TruncatedStructure)?;
+        let mut record = Self {
+            state: le_u16(raw, disk_offset(58))? & EXT4_ERROR_FS,
+            count: le_u32(raw, disk_offset(Self::DETAILS.start))?,
+            details: [0; 108],
+            extension: [0; 4],
+        };
+        memory::copy_exact(
+            &mut record.details,
+            raw.get(Self::DETAILS).ok_or(Error::TruncatedStructure)?,
+        )?;
+        memory::copy_exact(
+            &mut record.extension,
+            raw.get(Self::EXTENSION).ok_or(Error::TruncatedStructure)?,
+        )?;
+        Ok(record)
+    }
+
+    /// Merges the record into a replayed primary block. The image keeps its own details when it
+    /// counts at least as many errors. An image that is not an authentic superblock stays
+    /// unchanged, so validation after replay still rejects it.
+    /// # Errors
+    /// Returns a truncated block.
+    pub(crate) fn carry_into(&self, block: &mut [u8], block_size: BlockSize) -> Result<()> {
+        let raw = block
+            .get_mut(Superblock::primary_payload(block_size)?)
+            .ok_or(Error::TruncatedStructure)?;
+        if le_u16(raw, disk_offset(56))? != EXT4_SUPER_MAGIC {
+            return Ok(());
+        }
+        let checksum = if le_u32(raw, disk_offset(100))? & RO_COMPAT_METADATA_CSUM == 0 {
+            MetadataChecksum::None
+        } else {
+            MetadataChecksum::Crc32c
+        };
+        match validate_superblock_checksum(raw, checksum, SuperblockChecksumValidation::Required) {
+            Ok(()) => {}
+            Err(Error::ChecksumMismatch) => return Ok(()),
+            Err(error) => return Err(error),
+        }
+        let state = le_u16(raw, disk_offset(58))?;
+        put_le_u16(raw, disk_offset(58), state | self.state)?;
+        if self.count > le_u32(raw, disk_offset(Self::DETAILS.start))? {
+            memory::copy_exact(
+                raw.get_mut(Self::DETAILS)
+                    .ok_or(Error::TruncatedStructure)?,
+                &self.details,
+            )?;
+            memory::copy_exact(
+                raw.get_mut(Self::EXTENSION)
+                    .ok_or(Error::TruncatedStructure)?,
+                &self.extension,
+            )?;
+        }
+        Superblock::refresh_checksum(raw)
     }
 }
 

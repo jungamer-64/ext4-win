@@ -144,7 +144,7 @@ fn seed_count(disk: &mut Disk, count: u16) -> Result<()> {
 /// Drives exact lower completions and can reject one write/flush without acknowledging close.
 /// # Errors
 /// Returns the actual finalization or storage failure, without retrying uncertain effects.
-fn close(
+pub(super) fn close(
     disk: &mut Disk,
     profile: &MountedProfile,
     coordinator: &MutationCoordinatorState,

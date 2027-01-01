@@ -2,6 +2,8 @@
 
 use super::record::JournalTag;
 use super::*;
+use crate::disk_format::superblock::FilesystemErrorRecord;
+use alloc::boxed::Box;
 
 #[cfg(test)]
 mod tests;
@@ -104,6 +106,19 @@ pub(crate) struct JournalRecoveryOperation {
     /// Proof that a checksum-invalid primary block has a committed, independently validated
     /// replacement before any journal-clean transition can begin.
     primary_repair: PrimaryRepairValidation,
+    /// Error evidence that replay of an older primary image must preserve.
+    primary_errors: PrimaryErrors,
+}
+
+/// Error evidence of an authenticated primary that the committed log overwrites.
+#[derive(Debug)]
+enum PrimaryErrors {
+    /// No validated payload targets an authenticated primary.
+    Untouched,
+    /// The current primary must be read before the first home write.
+    Unread,
+    /// Record merged into every replayed primary image.
+    Retained(Box<FilesystemErrorRecord>),
 }
 
 /// Recovery action selected from the primary ext4 recovery marker.
@@ -156,6 +171,8 @@ enum RecoveryPhase {
     Failed,
     /// Revalidate every committed structure, payload, address, and revoke before writes.
     Validate,
+    /// Read the error evidence of the primary that replay is about to overwrite.
+    ReadPrimaryErrors,
     /// Re-read and replay one payload buffer at a time.
     Replay,
     /// Flush replayed home blocks before invalidating the journal tail.
@@ -285,6 +302,8 @@ enum RecoveryIoAction {
         /// Exclusive descriptor tag-range end.
         end: usize,
     },
+    /// Read of the primary home block before replay overwrites it.
+    PrimaryErrorsRead,
     /// Filesystem home-block write.
     HomeWrite {
         /// Next tag after the completed home write.
@@ -413,6 +432,7 @@ impl JournalRecoveryOperation {
             pending: RecoveryPending::Control,
             wrote_home: false,
             primary_repair,
+            primary_errors: PrimaryErrors::Untouched,
         })
     }
 
@@ -461,6 +481,20 @@ impl JournalRecoveryOperation {
                     buffer: self.buffer.take().ok_or(Error::DeviceIo)?,
                 },
                 RecoveryIoAction::FastCommitRead,
+            ),
+            RecoveryPhase::ReadPrimaryErrors => (
+                StorageRequest::Read {
+                    scope: crate::StorageReadScope::Required,
+                    target: StorageTarget::Filesystem,
+                    offset: self
+                        .journal
+                        .data
+                        .geometry
+                        .block_size
+                        .offset_of(self.primary_home())?,
+                    buffer: self.buffer.take().ok_or(Error::DeviceIo)?,
+                },
+                RecoveryIoAction::PrimaryErrorsRead,
             ),
             RecoveryPhase::FlushFilesystem => (
                 StorageRequest::Flush {
@@ -613,6 +647,19 @@ impl JournalRecoveryOperation {
                 self.process_control_block(&buffer)?;
                 self.buffer = Some(buffer);
             }
+            RecoveryIoAction::PrimaryErrorsRead => {
+                let CompletedStorageTransfer::Read { buffer, .. } = transfer else {
+                    return Err(Error::DeviceIo);
+                };
+                self.primary_errors = PrimaryErrors::Retained(memory::try_box(
+                    FilesystemErrorRecord::from_primary_block(
+                        &buffer,
+                        self.journal.data.geometry.block_size,
+                    )?,
+                )?);
+                self.buffer = Some(buffer);
+                self.phase = RecoveryPhase::Replay;
+            }
             RecoveryIoAction::PayloadRead { index, end } => {
                 let CompletedStorageTransfer::Read { mut buffer, .. } = transfer else {
                     return Err(Error::DeviceIo);
@@ -632,6 +679,7 @@ impl JournalRecoveryOperation {
                     put_be_u32(&mut buffer, disk_offset(0), JBD2_MAGIC)?;
                 }
                 self.validate_primary_repair_payload(tag, &buffer)?;
+                self.preserve_primary_errors(tag, &mut buffer)?;
                 let next = index.checked_add(1).ok_or(Error::ArithmeticOverflow)?;
                 if matches!(self.phase, RecoveryPhase::Replay)
                     && tag.flags & JBD2_TAG_FLAG_DELETED == 0
@@ -1096,7 +1144,10 @@ impl JournalRecoveryOperation {
         self.tags.clear();
         self.reset_walk();
         self.phase = if self.policy == RecoveryPolicy::Replay && self.summary.transactions != 0 {
-            RecoveryPhase::Replay
+            match self.primary_errors {
+                PrimaryErrors::Unread => RecoveryPhase::ReadPrimaryErrors,
+                PrimaryErrors::Untouched | PrimaryErrors::Retained(_) => RecoveryPhase::Replay,
+            }
         } else {
             self.release_pass_storage();
             self.after_home_checkpoint()
@@ -1136,6 +1187,35 @@ impl JournalRecoveryOperation {
             sequence: tag.sequence,
         };
         Ok(())
+    }
+
+    /// Home block of the primary superblock.
+    const fn primary_home(&self) -> BlockAddress {
+        Superblock::primary_block(self.journal.data.geometry.block_size)
+    }
+
+    /// Finds primary images while validating and merges the retained errors while replaying.
+    /// A primary that needs repair is not authentic evidence, so its errors are not retained.
+    /// # Errors
+    ///
+    /// Returns an error when the payload does not cover the primary superblock.
+    fn preserve_primary_errors(&mut self, tag: RecoveryTag, payload: &mut [u8]) -> Result<()> {
+        if tag.home != self.primary_home()
+            || tag.flags & JBD2_TAG_FLAG_DELETED != 0
+            || self.primary_repair != PrimaryRepairValidation::NotRequired
+        {
+            return Ok(());
+        }
+        match (&self.phase, &self.primary_errors) {
+            (RecoveryPhase::Validate, _) => {
+                self.primary_errors = PrimaryErrors::Unread;
+                Ok(())
+            }
+            (RecoveryPhase::Replay, PrimaryErrors::Retained(errors)) => {
+                errors.carry_into(payload, self.journal.data.geometry.block_size)
+            }
+            _ => Err(Error::JournalCorrupt),
+        }
     }
 
     /// Resets a bounded pass to the committed prefix start.

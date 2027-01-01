@@ -594,25 +594,22 @@ fn journal_profile_rejects_every_unsupported_feature_boundary() {
     let outcome = (|| -> Result<()> {
         let block_size = BlockSize::from_superblock_log(0)?;
         let mut cases = [
-            (JBD2_FEATURE_COMPAT_CHECKSUM, 0, 0, 0, JBD2_CHECKSUM_CRC32C),
+            (JBD2_FEATURE_COMPAT_CHECKSUM, 0, 0, JBD2_CHECKSUM_CRC32C),
             (
                 0,
                 JBD2_FEATURE_INCOMPAT_CSUM_V2 | JBD2_FEATURE_INCOMPAT_CSUM_V3,
                 0,
-                0,
                 JBD2_CHECKSUM_CRC32C,
             ),
-            (0, JBD2_FEATURE_INCOMPAT_ASYNC_COMMIT, 0, 0, 0),
-            (0, 0x8000_0000, 0, 0, 0),
-            (0, 0, 1, 0, 0),
-            (0, 0, 0, 5, 0),
-            (0, JBD2_FEATURE_INCOMPAT_CSUM_V3, 0, 0, 1),
+            (0, JBD2_FEATURE_INCOMPAT_ASYNC_COMMIT, 0, 0),
+            (0, 0x8000_0000, 0, 0),
+            (0, 0, 1, 0),
+            (0, JBD2_FEATURE_INCOMPAT_CSUM_V3, 0, 1),
         ];
-        for (compat, incompat, ro_compat, errno, checksum_type) in &mut cases {
+        for (compat, incompat, ro_compat, checksum_type) in &mut cases {
             let mut superblock = test_superblock(block_size, *incompat, 64, 2, 9, 0, 2)?;
             superblock.compat = *compat;
             superblock.ro_compat = *ro_compat;
-            superblock.errno = *errno;
             superblock.checksum_type = *checksum_type;
             assert_eq!(
                 JournalProfile::from_superblock(&superblock),

@@ -336,7 +336,6 @@ impl JournalProfile {
             || superblock.ro_compat != 0
             || superblock.incompat & JBD2_FEATURE_INCOMPAT_ASYNC_COMMIT != 0
             || superblock.incompat & !JBD2_SUPPORTED_INCOMPAT != 0
-            || superblock.errno != 0
         {
             return Err(Error::UnsupportedJournal);
         }
@@ -679,6 +678,11 @@ impl<State> Journal<State> {
     pub(crate) const fn storage_target(&self) -> StorageTarget {
         self.data.location.storage_target()
     }
+
+    /// Whether an aborted journal left an error that the filesystem has not recorded yet.
+    pub(crate) const fn has_recorded_error(&self) -> bool {
+        self.data.superblock.errno != 0
+    }
 }
 
 impl Journal<Checkpointed> {
@@ -745,6 +749,24 @@ impl Journal<Checkpointed> {
         }
         self.data
             .prepare_checkpointed_commit(blocks, ReplayTail::Advance)
+    }
+
+    /// Prepares the transaction that moves the recorded error into the filesystem. Every earlier
+    /// journal superblock write keeps the error; only the final retirement, after the home images
+    /// are durable, clears it.
+    /// # Errors
+    /// Returns the errors of `prepare_checkpoint_commit`.
+    pub(crate) fn prepare_error_checkpoint_commit(
+        &self,
+        block_size: BlockSize,
+        blocks: Vec<JournalBlock>,
+    ) -> Result<PreparedCheckpointCommit> {
+        let mut prepared = self.prepare_checkpoint_commit(block_size, blocks)?;
+        let mut acknowledged = self.data.try_clone()?;
+        acknowledged.superblock.clear_error()?;
+        (prepared.clean_write, prepared.successor) =
+            acknowledged.prepare_retirement(prepared.successor.0.cursor)?;
+        Ok(prepared)
     }
 
     /// Transaction capacity that stays valid while commits and checkpoints advance the cursor.
