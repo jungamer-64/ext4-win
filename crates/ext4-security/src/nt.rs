@@ -12,6 +12,8 @@ use alloc::vec::Vec;
 const VALUE_VERSION: [u8; 4] = 1_u32.to_le_bytes();
 /// `SE_DACL_PROTECTED`: a parent's inheritable entries stop here.
 const DACL_PROTECTED: u16 = 0x1000;
+/// `SE_DACL_AUTO_INHERITED`: children record which entries came from their directory.
+const DACL_AUTO_INHERITED: u16 = 0x0400;
 /// Object and container inheritance.
 const INHERIT: u8 = 0x3;
 /// The entry applies to children only.
@@ -101,6 +103,15 @@ impl NtDescriptor {
         self.image.bytes()
     }
 
+    /// `SECURITY_DESCRIPTOR_CONTROL` bits.
+    pub fn control(&self) -> u16 {
+        // Every accepted image starts with a complete fixed header.
+        self.bytes()
+            .get(2..4)
+            .and_then(|bits| bits.try_into().ok())
+            .map_or(0, u16::from_le_bytes)
+    }
+
     /// Policy of a volume root without a stored descriptor.
     /// # Errors
     /// Reports allocation or native construction failure.
@@ -174,7 +185,8 @@ impl NtDescriptor {
         Ok(Self { image })
     }
 
-    /// Builds a descriptor owned by the administrators group.
+    /// Builds a descriptor owned by the administrators group. It starts automatic inheritance,
+    /// so tools can replace the entries that its children received.
     /// # Errors
     /// Reports allocation or native construction failure.
     fn build(grants: &[Grant]) -> Result<Self, Error> {
@@ -190,9 +202,9 @@ impl NtDescriptor {
         for (flags, mask, sid) in grants {
             list.push(AceKind::Allow, *flags, *mask, Sid::parse(sid)?)?;
         }
-        Ok(Self {
-            image: NativeImage::build(owner, owner, Some(&list), Components::ALL)?,
-        })
+        let mut image = NativeImage::build(owner, owner, Some(&list), Components::ALL)?;
+        image.add_control(DACL_AUTO_INHERITED);
+        Ok(Self { image })
     }
 }
 

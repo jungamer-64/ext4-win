@@ -186,7 +186,7 @@ fn inodes_without_a_descriptor_follow_the_directory_that_reached_them() -> Drive
             // A file reference names no directory to inherit from.
             assert_eq!(
                 policy(access, disk, &security, nested, None)?,
-                "O:BAG:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)"
+                "O:BAG:BAD:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)"
             );
             // A directory finds its own parent.
             assert_eq!(
@@ -199,7 +199,7 @@ fn inodes_without_a_descriptor_follow_the_directory_that_reached_them() -> Drive
                 access,
                 disk,
                 NodeId::Directory(directory),
-                &descriptor("O:SYG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FR;;;S-1-5-21-1-2-3-1001)")?,
+                &descriptor("O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FR;;;S-1-5-21-1-2-3-1001)")?,
             )?;
             assert_eq!(
                 policy(access, disk, &security, nested, Some(directory))?,
@@ -235,7 +235,7 @@ fn a_linux_installation_grants_users_no_more_than_linux_does() -> DriverResult<(
             let check = |access: &mut MountedVolumeAccess<'_>, disk: &mut Device| {
                 assert_eq!(
                     policy(access, disk, &security, NodeId::Directory(etc), None)?,
-                    "O:BAG:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)"
+                    "O:BAG:BAD:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)"
                 );
                 for (node, parent, expected) in [
                     (hosts, etc, alloc::format!("O:BAG:BAD:AI{READABLE}")),
@@ -245,7 +245,7 @@ fn a_linux_installation_grants_users_no_more_than_linux_does() -> DriverResult<(
                     (
                         swap,
                         root,
-                        String::from("O:BAG:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)"),
+                        String::from("O:BAG:BAD:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)"),
                     ),
                 ] {
                     assert_eq!(
@@ -265,7 +265,7 @@ fn a_linux_installation_grants_users_no_more_than_linux_does() -> DriverResult<(
                 access,
                 disk,
                 NodeId::Directory(root),
-                &descriptor("O:BAG:BAD:(A;OICI;FA;;;WD)")?,
+                &descriptor("O:BAG:BAD:AI(A;OICI;FA;;;WD)")?,
             )?;
             check(access, disk)?;
             // An individual grant on a directory reaches its closed files; a general one does not.
@@ -273,7 +273,7 @@ fn a_linux_installation_grants_users_no_more_than_linux_does() -> DriverResult<(
                 access,
                 disk,
                 NodeId::Directory(etc),
-                &descriptor("O:BAG:BAD:(A;OICI;FA;;;WD)(A;OICI;FA;;;S-1-5-21-1-2-3-1001)")?,
+                &descriptor("O:BAG:BAD:AI(A;OICI;FA;;;WD)(A;OICI;FA;;;S-1-5-21-1-2-3-1001)")?,
             )?;
             assert_eq!(
                 policy(access, disk, &security, shadow, Some(etc))?,
@@ -297,7 +297,7 @@ fn a_move_or_link_elsewhere_keeps_the_inherited_policy() -> DriverResult<()> {
                 access,
                 disk,
                 NodeId::Directory(source),
-                &descriptor("O:BAG:BAD:(A;OICI;FR;;;BG)")?,
+                &descriptor("O:BAG:BAD:AI(A;OICI;FR;;;BG)")?,
             )?;
             let mut detached = |source, target, authority: AccessAuthority<'_>| {
                 read(access, disk, |pass, _actor| {

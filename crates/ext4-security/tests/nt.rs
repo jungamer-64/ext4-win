@@ -117,19 +117,19 @@ fn sddl(descriptor: &NtDescriptor) -> Result<String, Error> {
 fn default_policies_match_their_windows_text() -> Result<(), Error> {
     assert_eq!(
         sddl(&NtDescriptor::volume_root(VolumeTemplate::Data)?)?,
-        "O:BAG:BAD:(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;AU)(A;OICI;0x1200a9;;;BU)"
+        "O:BAG:BAD:AI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;AU)(A;OICI;0x1200a9;;;BU)"
     );
     assert_eq!(
         sddl(&NtDescriptor::volume_root(VolumeTemplate::LinuxSystem)?)?,
-        "O:BAG:BAD:(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)(A;OICIIO;0x1301bf;;;AU)(A;;LC;;;AU)"
+        "O:BAG:BAD:AI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)(A;OICIIO;0x1301bf;;;AU)(A;;LC;;;AU)"
     );
     assert_eq!(
         sddl(&NtDescriptor::system_entry()?)?,
-        "O:BAG:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)"
+        "O:BAG:BAD:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)"
     );
     assert_eq!(
         sddl(&NtDescriptor::administrators_only()?)?,
-        "O:BAG:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)"
+        "O:BAG:BAD:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)"
     );
     Ok(())
 }
@@ -193,7 +193,7 @@ fn general_grants_are_withheld_without_losing_individual_entries() -> Result<(),
         // No access list at all grants everything to everyone.
         (
             "O:SYG:SYD:NO_ACCESS_CONTROL",
-            "O:BAG:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)",
+            "O:BAG:BAD:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)",
         ),
     ] {
         let withheld = NtDescriptor::parse(&image(before)?)?.withhold_general_access()?;

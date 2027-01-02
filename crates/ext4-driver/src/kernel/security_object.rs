@@ -6,10 +6,31 @@
 use crate::kernel::status::{DriverError, DriverResult};
 use ext4_security::NtDescriptor;
 
-/// Auto-inheritance of access entries: children record which entries came from the parent.
-const INHERIT: u32 = wdk_sys::SEF_DACL_AUTO_INHERIT | wdk_sys::SEF_SACL_AUTO_INHERIT;
 /// Identity and privilege decisions were made elsewhere or do not apply to a default.
 const TRUSTED: u32 = wdk_sys::SEF_AVOID_OWNER_CHECK | wdk_sys::SEF_AVOID_PRIVILEGE_CHECK;
+
+/// Selects automatic inheritance per list. As on NTFS, the directory's list must be managed by
+/// automatic inheritance and the creator must supply no list, not even a defaulted one.
+/// `supplied` holds the creator descriptor's control bits.
+fn automatic_inheritance(parent: &NtDescriptor, supplied: u32) -> u32 {
+    let control = u32::from(parent.control());
+    let select = |inherited, present, flag| {
+        if control & inherited == 0 || supplied & present != 0 {
+            0
+        } else {
+            flag
+        }
+    };
+    select(
+        wdk_sys::SE_DACL_AUTO_INHERITED,
+        wdk_sys::SE_DACL_PRESENT,
+        wdk_sys::SEF_DACL_AUTO_INHERIT,
+    ) | select(
+        wdk_sys::SE_SACL_AUTO_INHERITED,
+        wdk_sys::SE_SACL_PRESENT,
+        wdk_sys::SEF_SACL_AUTO_INHERIT,
+    )
+}
 
 /// Computes the descriptor that an existing child without a stored one receives from its
 /// containing directory. Owner and group follow the directory, so no caller token takes part.
@@ -21,7 +42,7 @@ pub(crate) fn inherit(parent: &NtDescriptor, directory: bool) -> DriverResult<Nt
             parent,
             core::ptr::null_mut(),
             directory,
-            INHERIT
+            automatic_inheritance(parent, 0)
                 | TRUSTED
                 | wdk_sys::SEF_DEFAULT_OWNER_FROM_PARENT
                 | wdk_sys::SEF_DEFAULT_GROUP_FROM_PARENT,
@@ -41,14 +62,23 @@ pub(crate) fn inherit(parent: &NtDescriptor, directory: bool) -> DriverResult<Nt
     unsafe_code,
     reason = "the create IRP lends its captured subject and optional descriptor to the security runtime"
 )]
-#[cfg(not(test))]
 pub(crate) unsafe fn create(
     parent: &NtDescriptor,
     explicit: wdk_sys::PSECURITY_DESCRIPTOR,
     directory: bool,
-    subject: *mut wdk_sys::SECURITY_SUBJECT_CONTEXT,
+    subject: native::Subject,
 ) -> DriverResult<NtDescriptor> {
-    native::assign(parent, explicit, directory, INHERIT, subject)
+    let supplied = if explicit.is_null() {
+        0
+    } else {
+        u32::from(unsafe {
+            // SAFETY: Absolute and self-relative descriptors share this initialized header field,
+            // and the caller retains the descriptor for the call.
+            (*explicit.cast::<wdk_sys::SECURITY_DESCRIPTOR_RELATIVE>()).Control
+        })
+    };
+    let flags = automatic_inheritance(parent, supplied);
+    native::assign(parent, explicit, directory, flags, subject)
 }
 
 /// Applies the selected components of a captured modification to the current descriptor.
@@ -410,5 +440,301 @@ mod native {
         })?;
         output.truncate(usize::try_from(length).map_err(|_| DriverError::InvalidBufferSize)?);
         Ok(output)
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
+#[expect(
+    unsafe_code,
+    reason = "NTFS is the independent oracle and exchanges raw descriptors through advapi32"
+)]
+mod tests {
+    use super::{create, inherit, modify};
+    use alloc::{format, string::String, vec, vec::Vec};
+    use core::ffi::c_void;
+    use ext4_security::NtDescriptor;
+    use std::{io, os::windows::ffi::OsStrExt as _, path::Path};
+
+    /// Owner, group and access list.
+    const COMPLETE: u32 = 7;
+    /// Access list alone.
+    const DACL: u32 = 4;
+
+    /// Security attributes accepted by object creation.
+    #[repr(C)]
+    struct Attributes {
+        /// Size of this structure.
+        length: u32,
+        /// Explicit descriptor or null.
+        descriptor: *const c_void,
+        /// Handle inheritance, unused here.
+        inherit: i32,
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        /// Allocates a self-relative descriptor for terminated SDDL.
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            text: *const u16,
+            revision: u32,
+            descriptor: *mut *mut c_void,
+            size: *mut u32,
+        ) -> i32;
+        /// Allocates terminated SDDL for a self-relative descriptor.
+        fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor: *const c_void,
+            revision: u32,
+            information: u32,
+            text: *mut *mut u16,
+            length: *mut u32,
+        ) -> i32;
+        /// Replaces descriptor components without propagation.
+        fn SetFileSecurityW(path: *const u16, information: u32, descriptor: *const c_void) -> i32;
+        /// Copies the stored descriptor.
+        fn GetFileSecurityW(
+            path: *const u16,
+            information: u32,
+            descriptor: *mut c_void,
+            length: u32,
+            needed: *mut u32,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        /// Creates a directory.
+        fn CreateDirectoryW(path: *const u16, attributes: *const Attributes) -> i32;
+        /// Creates a file.
+        fn CreateFileW(
+            path: *const u16,
+            access: u32,
+            share: u32,
+            attributes: *const Attributes,
+            disposition: u32,
+            flags: u32,
+            template: *mut c_void,
+        ) -> *mut c_void;
+        /// Closes an owned handle.
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    /// Terminates UTF-16 path text.
+    fn wide(path: &Path) -> Vec<u16> {
+        path.as_os_str().encode_wide().chain([0]).collect()
+    }
+
+    /// Converts a failed Win32 call.
+    /// # Errors
+    /// Returns the thread's last error for a zero result.
+    fn succeeded(result: i32) -> io::Result<()> {
+        if result == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Parses SDDL into an aligned process-lifetime test allocation.
+    /// # Errors
+    /// Returns the parser failure.
+    fn parse(sddl: &str) -> io::Result<(*mut c_void, Vec<u8>)> {
+        let text: Vec<u16> = sddl.encode_utf16().chain([0]).collect();
+        let (mut image, mut size) = (core::ptr::null_mut(), 0);
+        let bytes = unsafe {
+            // SAFETY: The text is terminated and the successful conversion initializes `size`
+            // bytes of an allocation that the test never frees.
+            succeeded(ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                text.as_ptr(),
+                1,
+                &raw mut image,
+                &raw mut size,
+            ))?;
+            core::slice::from_raw_parts(
+                image.cast::<u8>(),
+                usize::try_from(size).map_err(io::Error::other)?,
+            )
+        };
+        Ok((image, bytes.to_vec()))
+    }
+
+    /// Prints selected components.
+    /// # Errors
+    /// Returns the printer failure.
+    fn print(descriptor: &NtDescriptor, information: u32) -> io::Result<String> {
+        let (mut text, mut length) = (core::ptr::null_mut(), 0);
+        let units = unsafe {
+            // SAFETY: The descriptor owns an aligned validated image. The successful conversion
+            // initializes `length` units of an allocation that the test never frees.
+            succeeded(ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                descriptor.bytes().as_ptr().cast(),
+                1,
+                information,
+                &raw mut text,
+                &raw mut length,
+            ))?;
+            core::slice::from_raw_parts(text, usize::try_from(length).map_err(io::Error::other)?)
+        };
+        Ok(String::from(
+            String::from_utf16_lossy(units).trim_end_matches('\0'),
+        ))
+    }
+
+    /// Reads the descriptor that NTFS stored.
+    /// # Errors
+    /// Returns native query or validation failure.
+    fn stored(path: &Path) -> io::Result<NtDescriptor> {
+        let path = wide(path);
+        let mut bytes = vec![0_u8; 4096];
+        let mut needed = 0;
+        unsafe {
+            // SAFETY: The path is terminated and the output is writable for its declared length.
+            succeeded(GetFileSecurityW(
+                path.as_ptr(),
+                COMPLETE,
+                bytes.as_mut_ptr().cast(),
+                4096,
+                &raw mut needed,
+            ))?;
+        }
+        bytes.truncate(usize::try_from(needed).map_err(io::Error::other)?);
+        NtDescriptor::parse(&bytes).map_err(|error| io::Error::other(format!("{error:?}")))
+    }
+
+    /// Creates one child on NTFS.
+    /// # Errors
+    /// Returns native creation or close failure.
+    fn create_on_ntfs(path: &Path, directory: bool, explicit: *const c_void) -> io::Result<()> {
+        let path = wide(path);
+        let attributes = Attributes {
+            length: u32::try_from(size_of::<Attributes>()).map_err(io::Error::other)?,
+            descriptor: explicit,
+            inherit: 0,
+        };
+        unsafe {
+            // SAFETY: The path is terminated; the attributes and descriptor outlive the calls and
+            // a successful file creation transfers one handle, closed here.
+            if directory {
+                succeeded(CreateDirectoryW(path.as_ptr(), &raw const attributes))
+            } else {
+                let handle = CreateFileW(
+                    path.as_ptr(),
+                    0x8000_0000,
+                    7,
+                    &raw const attributes,
+                    1,
+                    0x80,
+                    core::ptr::null_mut(),
+                );
+                if handle.addr() == usize::MAX {
+                    return Err(io::Error::last_os_error());
+                }
+                succeeded(CloseHandle(handle))
+            }
+        }
+    }
+
+    #[test]
+    fn inheritance_and_modification_match_ntfs() -> io::Result<()> {
+        // A refusal is compared like any other result.
+        let text = |result: crate::kernel::status::DriverResult<NtDescriptor>, information| {
+            result.map_or_else(
+                |error| Ok(format!("{error:?}")),
+                |descriptor| print(&descriptor, information),
+            )
+        };
+        let root = std::env::temp_dir().join(format!("ext4win-acl-{}", std::process::id()));
+        std::fs::create_dir(&root)?;
+        let result = (|| {
+            let mut differences = Vec::new();
+            let mut compare = |case: String, ours: String, ntfs: String| {
+                if ours != ntfs {
+                    differences.push(format!("{case}\n  ours {ours}\n  ntfs {ntfs}"));
+                }
+            };
+            // With and without the automatic inheritance mark and protection.
+            let lists = [
+                "D:(A;OICI;FA;;;WD)(A;CI;FR;;;BU)",
+                "D:P(A;OICI;FA;;;WD)(A;OI;FR;;;BU)",
+                "D:AI(A;OICI;FA;;;WD)",
+                "D:ARAI(A;OICI;FA;;;WD)(A;OICIIO;GA;;;CO)",
+                "D:PARAI(A;OICI;FA;;;WD)(A;OICINP;FR;;;BU)",
+                "D:ARAI(A;OICIID;FA;;;WD)(D;OIIO;WP;;;BG)",
+                "D:ARAI(A;;FA;;;WD)",
+            ];
+            let explicits = [
+                None,
+                Some("D:(A;;FA;;;WD)"),
+                Some("D:P(A;;FA;;;WD)"),
+                Some("D:ARAI(A;OICI;FR;;;WD)"),
+                Some("D:PAI(A;OICI;GA;;;WD)"),
+                Some("D:NO_ACCESS_CONTROL"),
+                Some("G:WD"),
+                Some("default"),
+            ];
+            // Creators may mark a list as a default, which yields to an inherited one.
+            let (defaulted, _) = parse("D:(A;;FR;;;WD)")?;
+            unsafe {
+                // SAFETY: The aligned parser allocation starts with a complete header.
+                (*defaulted.cast::<wdk_sys::SECURITY_DESCRIPTOR_RELATIVE>()).Control |= 0x8;
+            }
+            for (index, list) in lists.iter().enumerate() {
+                let parent = root.join(format!("parent-{index}"));
+                std::fs::create_dir(&parent)?;
+                let before = stored(&parent)?;
+                let (image, bytes) = parse(list)?;
+                unsafe {
+                    // SAFETY: The path is terminated and the parsed descriptor is never freed.
+                    succeeded(SetFileSecurityW(wide(&parent).as_ptr(), DACL, image))?;
+                }
+                let directory = stored(&parent)?;
+                compare(
+                    format!("set {list}"),
+                    text(modify(&before, DACL, &bytes), COMPLETE)?,
+                    print(&directory, COMPLETE)?,
+                );
+                for container in [false, true] {
+                    for (number, explicit) in explicits.iter().enumerate() {
+                        let image = match *explicit {
+                            None => core::ptr::null_mut(),
+                            Some("default") => defaulted,
+                            Some(text) => parse(text)?.0,
+                        };
+                        let child = parent.join(format!("{container}-{number}"));
+                        create_on_ntfs(&child, container, image)?;
+                        let reference = stored(&child)?;
+                        let case = format!("{list} container={container} explicit={explicit:?}");
+                        let assigned = super::native::with_own_subject(|subject| unsafe {
+                            // SAFETY: The explicit descriptor is null or never freed, and the
+                            // subject is the live process token.
+                            create(&directory, image, container, subject)
+                        });
+                        compare(
+                            format!("create {case}"),
+                            text(assigned, COMPLETE)?,
+                            print(&reference, COMPLETE)?,
+                        );
+                        if explicit.is_none() && !list.contains("CO)") {
+                            compare(
+                                format!("inherit {case}"),
+                                text(inherit(&directory, container), DACL)?,
+                                print(&reference, DACL)?,
+                            );
+                        }
+                    }
+                }
+            }
+            assert!(differences.is_empty(), "{}", differences.join("\n"));
+            Ok(())
+        })();
+        let removed = std::fs::remove_dir_all(&root);
+        result.and(removed)
     }
 }
