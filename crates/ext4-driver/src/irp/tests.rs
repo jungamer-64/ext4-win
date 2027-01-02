@@ -2508,12 +2508,26 @@ fn forced_user_access_does_not_reuse_kernel_grants() -> Result<(), DriverError> 
         assert_eq!(state.intent, super::CreateIntent::Ordinary);
         assert_eq!(state.disposition, CreateDisposition::Supersede);
         let result = state.authorize_requested(descriptor.as_native(), requested, None, 0);
+        let mut create = |requested| {
+            state
+                .authorize_new_object(descriptor.as_native(), requested)
+                .map(super::GrantedAccess::as_raw)
+        };
+        let created = create(requested);
+        let system = create(super::DesiredAccess::from_raw(
+            wdk_sys::ACCESS_SYSTEM_SECURITY,
+        ));
         match policy {
             CreateAccessCheck::HonorRequestorMode => {
                 assert_eq!(result?.as_raw(), wdk_sys::FILE_ALL_ACCESS);
+                assert_eq!(created, Ok(wdk_sys::FILE_ALL_ACCESS));
+                assert_eq!(system, Ok(wdk_sys::FILE_ALL_ACCESS));
             }
             CreateAccessCheck::ForceUserMode => {
                 assert_eq!(result, Err(DriverError::NotSupported));
+                // A new object needs no check beyond its directory's, except for the system list.
+                assert_eq!(created, Ok(wdk_sys::FILE_GENERIC_WRITE));
+                assert_eq!(system, Err(DriverError::NotSupported));
             }
         }
     }

@@ -722,21 +722,7 @@ impl CreateAccessState<'_> {
             ));
         }
 
-        let (desired, previously_granted) = unsafe {
-            // SAFETY: Snapshot fields before the native check; no reference is retained across
-            // the call that may update the ACCESS_STATE privilege set.
-            let state = self.access_state.as_ref();
-            match self.access_check {
-                CreateAccessCheck::HonorRequestorMode => (
-                    map_file_generic_access(state.RemainingDesiredAccess),
-                    map_file_generic_access(state.PreviouslyGrantedAccess),
-                ),
-                CreateAccessCheck::ForceUserMode => (
-                    map_file_generic_access(requested.as_raw() | state.RemainingDesiredAccess),
-                    0,
-                ),
-            }
-        };
+        let (desired, previously_granted) = self.open_rights(requested);
         // A grant on the selected parent applies only to this attempt. Supersede's
         // operation-only DELETE never expands the returned handle.
         let link_rights = self.link_rights(parent, descriptor, desired | operation)?;
@@ -772,27 +758,41 @@ impl CreateAccessState<'_> {
         Ok(grant)
     }
 
+    /// Returns the rights still to be decided and the rights already granted. A forced check
+    /// trusts no earlier grant, because the I/O Manager made it for a kernel-mode caller.
+    #[expect(
+        unsafe_code,
+        reason = "the access-state observation is confined to the active create owner"
+    )]
+    fn open_rights(&self, requested: DesiredAccess) -> (u32, u32) {
+        let state = unsafe {
+            // SAFETY: This create IRP retains ACCESS_STATE, and the reference ends before any
+            // native check can update its privilege set.
+            self.access_state.as_ref()
+        };
+        match self.access_check {
+            CreateAccessCheck::HonorRequestorMode => (
+                map_file_generic_access(state.RemainingDesiredAccess),
+                map_file_generic_access(state.PreviouslyGrantedAccess),
+            ),
+            CreateAccessCheck::ForceUserMode => (
+                map_file_generic_access(requested.as_raw() | state.RemainingDesiredAccess),
+                0,
+            ),
+        }
+    }
+
     /// Grants a new object's first handle everything it asked for once its directory admitted the
     /// name (MS-FSA 2.1.5.1.1 step 17). The new descriptor does not constrain this handle.
     /// # Errors
     ///
     /// Denies system-list access without the security privilege. Native failures propagate.
-    #[expect(
-        unsafe_code,
-        reason = "the access-state observation is confined to the active create owner"
-    )]
     pub(crate) fn authorize_new_object(
         &mut self,
         directory: SecurityDescriptorRef<'_>,
+        requested: DesiredAccess,
     ) -> DriverResult<GrantedAccess> {
-        let (desired, previous) = unsafe {
-            // SAFETY: This create IRP retains ACCESS_STATE; no reference outlives the snapshot.
-            let state = self.access_state.as_ref();
-            (
-                map_file_generic_access(state.RemainingDesiredAccess),
-                map_file_generic_access(state.PreviouslyGrantedAccess),
-            )
-        };
+        let (desired, previous) = self.open_rights(requested);
         let rights = if desired & wdk_sys::MAXIMUM_ALLOWED != 0 {
             (desired & !wdk_sys::MAXIMUM_ALLOWED) | wdk_sys::FILE_ALL_ACCESS
         } else {
