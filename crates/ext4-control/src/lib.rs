@@ -336,6 +336,16 @@ pub enum AccessMode {
     /// Filesystem mutations are denied after mount recovery.
     ReadOnly,
 }
+/// Sole authority for access decisions on one mounted volume.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SecurityModel {
+    /// Stored or inherited Windows security descriptors. Inode owner, mode and POSIX ACL
+    /// take no part in a decision.
+    Nt,
+    /// Inode owner, mode and POSIX ACL projected through the identity mapping. Stored
+    /// Windows descriptors are retained but never consulted.
+    Posix,
+}
 /// Authoritative policy and durable-selection generation for one ext4 UUID.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PolicySnapshot {
@@ -345,6 +355,8 @@ pub struct PolicySnapshot {
     pub generation: u64,
     /// Policy copied into each admitted session.
     pub policy: MountAccess,
+    /// Access authority copied into each admitted session.
+    pub security: SecurityModel,
 }
 impl PolicySnapshot {
     /// Unsaved defaults for one filesystem identity.
@@ -353,6 +365,7 @@ impl PolicySnapshot {
             uuid,
             generation: 0,
             policy: MountAccess::ReadWrite,
+            security: SecurityModel::Nt,
         }
     }
     /// Encodes the entire persistent value without allocation or native-layout dependence.
@@ -370,6 +383,10 @@ impl PolicySnapshot {
                 recovery: ReadOnlyRecovery::Memory { limit },
             } => (1, 2, u64::try_from(limit.bytes()).unwrap_or(u64::MAX)),
         };
+        let security: u32 = match self.security {
+            SecurityModel::Nt => 0,
+            SecurityModel::Posix => 1,
+        };
         let fields = b"E4MP\x01\0\0\0"
             .iter()
             .copied()
@@ -377,7 +394,8 @@ impl PolicySnapshot {
             .chain(self.generation.to_le_bytes())
             .chain(access.to_le_bytes())
             .chain(recovery.to_le_bytes())
-            .chain(budget.to_le_bytes());
+            .chain(budget.to_le_bytes())
+            .chain(security.to_le_bytes());
         for (target, value) in bytes.iter_mut().zip(fields) {
             *target = value;
         }
@@ -390,7 +408,7 @@ impl PolicySnapshot {
         if bytes.len() != POLICY_RECORD_BYTES
             || bytes.get(..8) != Some(b"E4MP\x01\0\0\0")
             || bytes
-                .get(48..)
+                .get(52..)
                 .is_none_or(|reserved| reserved.iter().any(|v| *v != 0))
         {
             return Err(Error::MalformedEncoding);
@@ -418,10 +436,16 @@ impl PolicySnapshot {
             },
             _ => return Err(Error::MalformedEncoding),
         };
+        let security = match u32::from_le_bytes(field(bytes, 48)?) {
+            0 => SecurityModel::Nt,
+            1 => SecurityModel::Posix,
+            _ => return Err(Error::MalformedEncoding),
+        };
         Ok(Self {
             uuid: FilesystemUuid::from_bytes(field(bytes, 8)?),
             generation: u64::from_le_bytes(field(bytes, 24)?),
             policy,
+            security,
         })
     }
 }
@@ -499,12 +523,18 @@ impl PolicyReplacement {
     /// Prepares a whole replacement before any persistent effect.
     /// # Errors
     /// Rejects generation exhaustion.
-    pub fn new(previous: u64, uuid: FilesystemUuid, policy: MountAccess) -> Result<Self, Error> {
+    pub fn new(
+        previous: u64,
+        uuid: FilesystemUuid,
+        policy: MountAccess,
+        security: SecurityModel,
+    ) -> Result<Self, Error> {
         Ok(Self {
             next: PolicySnapshot {
                 uuid,
                 generation: previous.checked_add(1).ok_or(Error::InvalidGeneration)?,
                 policy,
+                security,
             },
         })
     }
@@ -745,6 +775,7 @@ mod tests {
                 generation: 8,
                 uuid,
                 policy: MountAccess::ReadWrite,
+                security: SecurityModel::Posix,
             },
         };
         let mut reply = PolicyState {
@@ -773,15 +804,20 @@ mod tests {
         let snapshot = PolicySnapshot::defaults(FilesystemUuid::from_bytes([7; 16]));
         let bytes = snapshot.encode();
         assert_eq!(
-            bytes.get(24..48),
-            Some(
-                [
-                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
-                ]
-                .as_slice()
-            )
+            bytes.get(24..),
+            Some([0; POLICY_RECORD_BYTES - 24].as_slice())
         );
+        assert_eq!(snapshot.security, SecurityModel::Nt);
         assert_eq!(PolicySnapshot::decode(&bytes), Ok(snapshot));
+        let posix = PolicySnapshot {
+            security: SecurityModel::Posix,
+            ..snapshot
+        };
+        assert_eq!(
+            posix.encode().get(48..),
+            Some([1, 0, 0, 0, 0, 0, 0, 0].as_slice())
+        );
+        assert_eq!(PolicySnapshot::decode(&posix.encode()), Ok(posix));
         let state = PolicyState {
             outcome: PolicyOutcome::Unknown,
             status: -123,
@@ -791,10 +827,10 @@ mod tests {
         for length in 0..POLICY_RECORD_BYTES {
             assert!(PolicySnapshot::decode(bytes.get(..length).unwrap_or_default()).is_err());
         }
-        for offset in [36, 48] {
+        for (offset, invalid) in [(36, 1), (48, 2), (52, 1)] {
             let mut reserved = bytes;
             if let Some(value) = reserved.get_mut(offset) {
-                *value = 1;
+                *value = invalid;
             }
             assert_eq!(
                 PolicySnapshot::decode(&reserved),
@@ -806,7 +842,7 @@ mod tests {
             Err(Error::InvalidGeneration)
         );
         assert_eq!(
-            PolicyReplacement::new(u64::MAX, snapshot.uuid, snapshot.policy),
+            PolicyReplacement::new(u64::MAX, snapshot.uuid, snapshot.policy, snapshot.security),
             Err(Error::InvalidGeneration)
         );
     }

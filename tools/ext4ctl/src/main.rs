@@ -40,7 +40,7 @@ fn replace_policy_fields(
 }
 
 /// User-visible grammar; replacements contain the entire desired table.
-const USAGE: &str = "ext4ctl volumes\next4ctl features <volume-path>\next4ctl whoami\next4ctl identity show <volume-path|ext4-uuid>\next4ctl identity replace <volume-path|ext4-uuid> [--user <account|SID> <UID>]... [--group <account|SID> <GID>]...\next4ctl identity clear <volume-path|ext4-uuid>\next4ctl policy show <volume-path|ext4-uuid>\next4ctl policy set <volume-path|ext4-uuid> [--access read-write|read-only] [--recovery replay|noload|memory] [--recovery-memory <bytes>]\next4ctl case-sensitive show <directory>\next4ctl case-sensitive set <directory> on|off";
+const USAGE: &str = "ext4ctl volumes\next4ctl features <volume-path>\next4ctl whoami\next4ctl identity show <volume-path|ext4-uuid>\next4ctl identity replace <volume-path|ext4-uuid> [--user <account|SID> <UID>]... [--group <account|SID> <GID>]...\next4ctl identity clear <volume-path|ext4-uuid>\next4ctl policy show <volume-path|ext4-uuid>\next4ctl policy set <volume-path|ext4-uuid> [--access read-write|read-only] [--recovery replay|noload|memory] [--recovery-memory <bytes>] [--security nt|linux]\next4ctl case-sensitive show <directory>\next4ctl case-sensitive set <directory> on|off";
 /// Fully parsed action before any replacement can be submitted.
 #[derive(Debug, Eq, PartialEq)]
 enum Command {
@@ -73,6 +73,8 @@ enum Command {
         recovery: Option<ext4_core::ReadOnlyRecovery>,
         /// Explicit logical recovery-memory budget.
         recovery_memory: Option<ext4_core::RecoveryMemoryLimit>,
+        /// Explicit access-decision authority.
+        security: Option<ext4_control::SecurityModel>,
     },
     /// Full replacement, including empty tables for clear.
     Replace {
@@ -131,6 +133,7 @@ fn parse_policy(args: &mut impl Iterator<Item = String>) -> Result<Command, Stri
             let mut access = None;
             let mut recovery = None;
             let mut recovery_memory = None;
+            let mut security = None;
             while let Some(option) = args.next() {
                 let value = args
                     .next()
@@ -162,12 +165,23 @@ fn parse_policy(args: &mut impl Iterator<Item = String>) -> Result<Command, Stri
                                 .map_err(|error| error.to_string())?,
                         );
                     }
+                    "--security" if security.is_none() => {
+                        security = Some(match value.as_str() {
+                            "nt" => ext4_control::SecurityModel::Nt,
+                            "linux" => ext4_control::SecurityModel::Posix,
+                            _ => return Err(format!("invalid security model: {value}")),
+                        });
+                    }
                     _ => {
                         return Err(format!("unknown or repeated policy option: {option}"));
                     }
                 }
             }
-            if access.is_none() && recovery.is_none() && recovery_memory.is_none() {
+            if access.is_none()
+                && recovery.is_none()
+                && recovery_memory.is_none()
+                && security.is_none()
+            {
                 return Err("policy set requires at least one option".to_owned());
             }
             Command::PolicySet {
@@ -175,6 +189,7 @@ fn parse_policy(args: &mut impl Iterator<Item = String>) -> Result<Command, Stri
                 access,
                 recovery,
                 recovery_memory,
+                security,
             }
         }
         _ => return Err(USAGE.to_owned()),
@@ -341,14 +356,19 @@ fn show_policy(state: &ext4_control::PolicyState) {
             recovery: ReadOnlyRecovery::Memory { .. },
         } => ("read-only", "memory"),
     };
+    let security = match state.selected.security {
+        ext4_control::SecurityModel::Nt => "nt",
+        ext4_control::SecurityModel::Posix => "linux",
+    };
     println!(
-        "UUID {}\nsaved generation {}\noutcome {:?}\nstatus {:#010x}\naccess {}\nrecovery {}\napplies to subsequent mounts",
+        "UUID {}\nsaved generation {}\noutcome {:?}\nstatus {:#010x}\naccess {}\nrecovery {}\nsecurity {}\napplies to subsequent mounts",
         uuid_text(state.selected.uuid),
         state.selected.generation,
         state.outcome,
         state.status,
         access,
-        recovery
+        recovery,
+        security
     );
     if let MountAccess::ReadOnly {
         recovery: ReadOnlyRecovery::Memory { limit },
@@ -422,6 +442,7 @@ fn execute(command: Command) -> Result<(), String> {
             access,
             recovery,
             recovery_memory,
+            security,
         } => {
             let uuid = target_uuid(&target)?;
             let observed = control_reply(windows_host::query_policy(uuid), show_policy)?;
@@ -433,9 +454,13 @@ fn execute(command: Command) -> Result<(), String> {
             }
             let policy =
                 replace_policy_fields(observed.selected.policy, access, recovery, recovery_memory)?;
-            let replacement =
-                ext4_control::PolicyReplacement::new(observed.selected.generation, uuid, policy)
-                    .map_err(|error| format!("invalid policy replacement: {error:?}"))?;
+            let replacement = ext4_control::PolicyReplacement::new(
+                observed.selected.generation,
+                uuid,
+                policy,
+                security.unwrap_or(observed.selected.security),
+            )
+            .map_err(|error| format!("invalid policy replacement: {error:?}"))?;
             let state = control_reply(windows_host::replace_policy(replacement), show_policy)?;
             show_policy(&state);
             if state.outcome != ext4_control::PolicyOutcome::Saved {
@@ -628,10 +653,31 @@ mod tests {
                 access: Some(ext4_control::AccessMode::ReadOnly),
                 recovery: None,
                 recovery_memory: None,
+                security: None,
             })
         );
+        for (text, security) in [
+            ("nt", ext4_control::SecurityModel::Nt),
+            ("linux", ext4_control::SecurityModel::Posix),
+        ] {
+            assert_eq!(
+                parse(
+                    ["policy", "set", "X:", "--security", text]
+                        .into_iter()
+                        .map(str::to_owned)
+                ),
+                Ok(Command::PolicySet {
+                    target: "X:".to_owned(),
+                    access: None,
+                    recovery: None,
+                    recovery_memory: None,
+                    security: Some(security),
+                })
+            );
+        }
         for args in [
             vec!["policy", "set", "X:"],
+            vec!["policy", "set", "X:", "--security", "posix"],
             vec!["policy", "set", "X:", "--recovery-memory", "0"],
             vec![
                 "policy",
