@@ -3295,12 +3295,15 @@ impl NamespaceTargetPath {
         }
         // The I/O Manager already resolved the destination parent. Ignore the captured
         // DOS/NT prefix and own only the final component, splitting on whole UTF-16 units.
+        // Like the open that resolved the parent, this accepts one trailing separator.
         if let Some(parent) = target_parent {
             let leaf = units
+                .strip_suffix(&[UTF16_BACKSLASH_LE])
+                .unwrap_or(units)
                 .rsplit(|unit| *unit == UTF16_BACKSLASH_LE)
                 .next()
                 .filter(|leaf| !leaf.is_empty())
-                .ok_or(DriverError::InvalidParameter)?;
+                .ok_or(DriverError::InvalidName)?;
             return Ok(Self {
                 parent,
                 path: NonEmptyWindowsPath {

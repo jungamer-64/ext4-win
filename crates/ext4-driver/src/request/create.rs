@@ -567,6 +567,7 @@ fn resolve_target<R: CommittedReadPass>(
         LookupOptions {
             names: operations.names(),
             disposition: parameters.disposition(),
+            requirement: parameters.target_requirement(),
             name_case: parameters.name_case(),
             reparse_point_mode: parameters.reparse_point_mode(),
             target_selection: parameters.target_selection(),

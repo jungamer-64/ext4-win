@@ -6,7 +6,8 @@ use ext4_core::{ChildLookup, CommittedReadPass, DirectoryNodeId, Ext4Name, NodeI
 
 use crate::{
     irp::{
-        CreateDisposition, CreateNameInterpretation, CreateReparsePointMode, CreateTargetSelection,
+        CreateDisposition, CreateNameInterpretation, CreateReparsePointMode,
+        CreateTargetRequirement, CreateTargetSelection,
     },
     kernel::{
         name_expression::NameCase,
@@ -20,6 +21,8 @@ use crate::{
         OpenedLocation, OpenedNodeMode, OpenedObject, UninitializedFileObject, VolumeControlBlock,
     },
 };
+
+use super::existing::ExistingLeafKind;
 
 /// UTF-16 backslash separator.
 const UTF16_BACKSLASH: u16 = 0x005C;
@@ -154,6 +157,8 @@ pub(super) struct LookupOptions<'a> {
     pub(super) names: &'a crate::namespace::NameIndex,
     /// Determines whether a missing named leaf can enter child authorization.
     pub(super) disposition: CreateDisposition,
+    /// Kind that the create options demand, which a trailing separator can only narrow.
+    pub(super) requirement: CreateTargetRequirement,
     /// Caller-requested name comparison, subject to the directory's policy.
     pub(super) name_case: NameCase,
     /// Selects whether a final reparse point may be opened directly.
@@ -379,6 +384,8 @@ struct CreatePathName {
     rooting: CreateNameRooting,
     /// Validated Windows path components after removing the syntactic root prefix.
     components: PathComponents,
+    /// Whether a separator follows the last component, so that it can only name a directory.
+    trailing_separator: bool,
 }
 
 /// Keep a single leaf in the captured create. Only paths with parents need a list.
@@ -404,7 +411,31 @@ impl CreatePathName {
         Ok(Self {
             rooting,
             components: PathComponents::decode(components)?,
+            trailing_separator: components.ends_with(&[UTF16_BACKSLASH]),
         })
+    }
+
+    /// Refuses a leaf that is not a directory, or would be created as another kind, when a
+    /// separator follows its name. A create that demands a directory keeps its own, more
+    /// specific refusal.
+    ///
+    /// MS-FSA 2.1.5.1 step 31.1 assigns `STATUS_OBJECT_NAME_INVALID` here, but NTFS has
+    /// returned `STATUS_NOT_A_DIRECTORY` since Windows 11 24H2. Callers see that on their other
+    /// volumes, and it also distinguishes this refusal from a malformed name.
+    /// # Errors
+    /// Returns not-a-directory for such a leaf.
+    fn admit_leaf(
+        &self,
+        leaf: ExistingLeafKind,
+        requirement: CreateTargetRequirement,
+    ) -> DriverResult<()> {
+        if self.trailing_separator
+            && leaf == ExistingLeafKind::NonDirectory
+            && requirement != CreateTargetRequirement::Directory
+        {
+            return Err(DriverError::NotADirectory);
+        }
+        Ok(())
     }
 
     /// Returns the decoded rooting syntax.
@@ -615,7 +646,8 @@ fn file_reference_lookup_error(error: ext4_core::Error) -> DriverError {
 /// Resolves a root-relative Windows path to an existing node or missing leaf.
 /// # Errors
 ///
-/// Returns the first traversal or location denial, an invalid intermediate component, or a lookup failure.
+/// Returns the first traversal or location denial, an invalid intermediate component, a separator
+/// after a name that is not a directory, or a lookup failure.
 fn resolve_path<R: CommittedReadPass>(
     name: CreatePathName,
     anchor: CreatePathAnchor,
@@ -628,6 +660,7 @@ fn resolve_path<R: CommittedReadPass>(
     let LookupOptions {
         names,
         disposition,
+        requirement,
         reparse_point_mode,
         name_case,
         target_selection,
@@ -666,6 +699,7 @@ fn resolve_path<R: CommittedReadPass>(
                 if !disposition.allows_creation() {
                     return Err(DriverError::ObjectNameNotFound);
                 }
+                name.admit_leaf(ExistingLeafKind::NonDirectory, requirement)?;
                 return Ok(CreateTargetLookup::Missing {
                     parent: parent_id,
                     name: lookup.into_requested(),
@@ -684,6 +718,7 @@ fn resolve_path<R: CommittedReadPass>(
                 ));
             }
             Ok(ChildLookup::Special(_)) if position == PathComponentPosition::Final => {
+                name.admit_leaf(ExistingLeafKind::NonDirectory, requirement)?;
                 return Ok(CreateTargetLookup::SpecialFile);
             }
             Ok(ChildLookup::NotFound | ChildLookup::Special(_)) => {
@@ -691,8 +726,11 @@ fn resolve_path<R: CommittedReadPass>(
             }
             Err(error) => return Err(error),
         };
-        let (parent, name, child_node) = child.into_parts();
-        let child_location = OpenedLocation::DirectoryEntry { parent, name };
+        let (parent, stored_name, child_node) = child.into_parts();
+        let child_location = OpenedLocation::DirectoryEntry {
+            parent,
+            name: stored_name,
+        };
         ensure_location_openable(child_node, &child_location)?;
         if position == PathComponentPosition::Final
             && matches!(target_selection, CreateTargetSelection::ParentDirectory)
@@ -715,6 +753,11 @@ fn resolve_path<R: CommittedReadPass>(
                     });
                 }
                 ReparsePointEncounter::OpenFinal => {
+                    // An ext4 symlink does not record whether its target is a directory, so a
+                    // trailing separator alone is no reason to refuse it.
+                    if !matches!(child_node, NodeId::Symlink(_)) {
+                        name.admit_leaf(ExistingLeafKind::of(child_node), requirement)?;
+                    }
                     return Ok(CreateTargetLookup::Existing(ResolvedNode {
                         node: child_node,
                         node_mode: OpenedNodeMode::ReparsePoint,
@@ -724,6 +767,7 @@ fn resolve_path<R: CommittedReadPass>(
             }
         }
         if position == PathComponentPosition::Final {
+            name.admit_leaf(ExistingLeafKind::of(child_node), requirement)?;
             return Ok(CreateTargetLookup::Existing(ResolvedNode {
                 node: child_node,
                 node_mode: OpenedNodeMode::Direct,
@@ -972,13 +1016,18 @@ mod tests {
     fn missing_leaf_respects_disposition_after_traversal() -> DriverResult<()> {
         let leaf = "Cafe\u{301}-\u{1f4c1}.rs";
         let units: Vec<_> = leaf.encode_utf16().collect();
-        let resolve = |disposition, target_selection, traversal: DriverResult<()>| {
+        let resolve_units = |units: &[u16],
+                             disposition,
+                             requirement,
+                             target_selection,
+                             traversal: DriverResult<()>| {
             resolve_path(
-                CreatePathName::decode(&units)?,
+                CreatePathName::decode(units)?,
                 CreatePathAnchor::VolumeRoot,
                 LookupOptions {
                     names: &crate::namespace::NameIndex::default(),
                     disposition,
+                    requirement,
                     name_case: NameCase::Exact,
                     reparse_point_mode: CreateReparsePointMode::ResolveFinalTarget,
                     target_selection,
@@ -987,6 +1036,15 @@ mod tests {
                 |_| Ok(()),
                 |_, _| Ok(()),
                 |_, _| traversal,
+            )
+        };
+        let resolve = |disposition, target_selection, traversal| {
+            resolve_units(
+                &units,
+                disposition,
+                CreateTargetRequirement::Any,
+                target_selection,
+                traversal,
             )
         };
         let named = CreateTargetSelection::NamedObject;
@@ -1032,6 +1090,82 @@ mod tests {
                 }
             ))
         );
+
+        let mut named_directory = units.clone();
+        named_directory.push(UTF16_BACKSLASH);
+        let missing = |requirement, disposition| {
+            resolve_units(&named_directory, disposition, requirement, named, Ok(()))
+        };
+        for requirement in [
+            CreateTargetRequirement::Any,
+            CreateTargetRequirement::NonDirectory,
+        ] {
+            assert_eq!(
+                missing(requirement, CreateDisposition::Open),
+                Err(DriverError::ObjectNameNotFound)
+            );
+            for disposition in [CreateDisposition::Create, CreateDisposition::OpenIf] {
+                assert_eq!(
+                    missing(requirement, disposition),
+                    Err(DriverError::NotADirectory)
+                );
+            }
+        }
+        assert!(matches!(
+            missing(
+                CreateTargetRequirement::Directory,
+                CreateDisposition::Create
+            ),
+            Ok(CreateTargetLookup::Missing { .. })
+        ));
+        // A rename or link destination takes its kind from the source, not from this name.
+        assert!(matches!(
+            resolve_units(
+                &named_directory,
+                CreateDisposition::Open,
+                CreateTargetRequirement::Any,
+                CreateTargetSelection::ParentDirectory,
+                Ok(())
+            ),
+            Ok(CreateTargetLookup::ParentDirectory(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_trailing_separator_names_only_a_directory() -> DriverResult<()> {
+        use CreateTargetRequirement::{Any, Directory, NonDirectory};
+
+        let decode = |name: &str| {
+            let units: Vec<_> = name.encode_utf16().collect();
+            CreatePathName::decode(&units)
+        };
+        for name in ["leaf\\", "\\parent\\leaf\\"] {
+            let name = decode(name)?;
+            for requirement in [Any, NonDirectory] {
+                assert_eq!(
+                    name.admit_leaf(ExistingLeafKind::NonDirectory, requirement),
+                    Err(DriverError::NotADirectory)
+                );
+            }
+            // Create options decide between a collision and not-a-directory.
+            assert_eq!(
+                name.admit_leaf(ExistingLeafKind::NonDirectory, Directory),
+                Ok(())
+            );
+            for requirement in [Any, NonDirectory, Directory] {
+                assert_eq!(
+                    name.admit_leaf(ExistingLeafKind::Directory, requirement),
+                    Ok(())
+                );
+            }
+        }
+        for name in ["leaf", "\\parent\\leaf"] {
+            assert_eq!(
+                decode(name)?.admit_leaf(ExistingLeafKind::NonDirectory, Any),
+                Ok(())
+            );
+        }
         Ok(())
     }
 
@@ -1043,6 +1177,7 @@ mod tests {
                 LookupOptions {
                     names: &crate::namespace::NameIndex::default(),
                     disposition: CreateDisposition::Open,
+                    requirement: CreateTargetRequirement::Any,
                     name_case: NameCase::Exact,
                     reparse_point_mode: CreateReparsePointMode::ResolveFinalTarget,
                     target_selection,

@@ -587,16 +587,24 @@ fn resolved_namespace_leaf_uses_utf16_separators_and_defers_ext4_length() {
 }
 
 #[test]
-fn resolved_namespace_target_rejects_a_missing_leaf() {
-    let units: Vec<u16> = "\\??\\X:\\projects\\".encode_utf16().collect();
-    let decoded = namespace_information_input(&units).map(|input| {
-        super::NamespaceTargetPath::decode(
-            &input,
-            DirectoryNodeId::ROOT,
-            Some(DirectoryNodeId::ROOT),
-        )
-    });
-    assert_eq!(decoded, Some(Err(DriverError::InvalidParameter)));
+fn resolved_namespace_target_accepts_one_trailing_separator() {
+    let decode = |path: &str| {
+        let units: Vec<u16> = path.encode_utf16().collect();
+        namespace_information_input(&units).map(|input| {
+            super::NamespaceTargetPath::decode(
+                &input,
+                DirectoryNodeId::ROOT,
+                Some(DirectoryNodeId::ROOT),
+            )
+        })
+    };
+    let plain = decode("\\??\\X:\\parent\\projects");
+    assert!(matches!(plain, Some(Ok(_))));
+    assert_eq!(decode("\\??\\X:\\parent\\projects\\"), plain);
+    assert_eq!(
+        decode("\\??\\X:\\parent\\\\"),
+        Some(Err(DriverError::InvalidName))
+    );
 }
 
 #[test]
