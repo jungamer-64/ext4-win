@@ -2935,12 +2935,13 @@ mod tests {
         assert!(result.is_ok(), "{result:?}");
     }
 
-    /// Runs the descriptor-based namespace denial scenario in the host temporary directory.
+    /// Runs the descriptor-based namespace denial and name syntax scenarios in the host temporary
+    /// directory.
     ///
     /// # Panics
     /// Fails on setup or cleanup errors or when the host filesystem disagrees with the scenario.
     #[test]
-    fn native_open_namespace_denial_contract() {
+    fn native_open_namespace_and_name_syntax_contract() {
         let result = (|| {
             let nonce = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -2951,7 +2952,8 @@ mod tests {
                 std::process::id()
             ));
             std::fs::create_dir(&root)?;
-            let result = verify_open_namespace_denial(&root, NamespaceAccess::Descriptor);
+            let result = verify_open_namespace_denial(&root, NamespaceAccess::Descriptor)
+                .and_then(|()| verify_component_names(&root, NamespaceAccess::Descriptor));
             completed(result, std::fs::remove_dir(&root))
         })();
         assert!(result.is_ok(), "{result:?}");
@@ -3016,6 +3018,9 @@ mod file_controls;
 pub use file_controls::{dense_file_runs, verify_handle_reopen, verify_mutable_file_controls};
 mod short_names;
 pub use short_names::verify_short_name_lifecycle;
+
+mod component_names;
+pub use component_names::verify_component_names;
 
 mod open_namespace;
 pub use open_namespace::verify_open_namespace_denial;

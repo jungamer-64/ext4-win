@@ -5,7 +5,7 @@ use super::{
     file_information_query, identity, remove_namespace_link, rename_file_link, rename_with_handle,
 };
 use core::{cell::UnsafeCell, marker::PhantomData, ptr};
-use std::{io, os::windows::ffi::OsStrExt, path::Path, sync::mpsc, thread};
+use std::{ffi::OsStr, io, os::windows::ffi::OsStrExt, path::Path, sync::mpsc, thread};
 use windows_sys::{
     Wdk::Storage::FileSystem::{
         FILE_LINK_INFORMATION, FILE_LINK_POSIX_SEMANTICS, FILE_LINK_REPLACE_IF_EXISTS,
@@ -66,12 +66,6 @@ pub(super) fn replace_name(
     semantics: ReplacementSemantics,
     expected: NTSTATUS,
 ) -> io::Result<()> {
-    const NAME: usize = core::mem::offset_of!(FILE_LINK_INFORMATION, FileName);
-    const LENGTH: usize = core::mem::offset_of!(FILE_LINK_INFORMATION, FileNameLength);
-    const _: () = {
-        assert!(NAME == core::mem::offset_of!(FILE_RENAME_INFORMATION, FileName));
-        assert!(LENGTH == core::mem::offset_of!(FILE_RENAME_INFORMATION, FileNameLength));
-    };
     let (class, replace, posix) = match form {
         ReplacementForm::Rename => (
             FileRenameInformationEx,
@@ -88,19 +82,32 @@ pub(super) fn replace_name(
         ReplacementSemantics::Ordinary => replace,
         ReplacementSemantics::Posix => replace | posix,
     };
-    let name: Vec<_> = target
+    let name = target
         .file_name()
-        .ok_or_else(|| io::Error::other("missing target name"))?
-        .encode_wide()
-        .flat_map(u16::to_le_bytes)
-        .collect();
+        .ok_or_else(|| io::Error::other("missing target name"))?;
+    file_controls::set_information(file, class, &target_record(flags, name)?, expected)
+}
+
+/// Encodes a rename or link target without a root directory.
+/// # Errors
+/// Returns a name too long for the native byte count.
+pub(super) fn target_record(flags: u32, name: &OsStr) -> io::Result<Vec<u8>> {
+    const NAME: usize = core::mem::offset_of!(FILE_LINK_INFORMATION, FileName);
+    const LENGTH: usize = core::mem::offset_of!(FILE_LINK_INFORMATION, FileNameLength);
+    const _: () = {
+        assert!(NAME == core::mem::offset_of!(FILE_RENAME_INFORMATION, FileName));
+        assert!(LENGTH == core::mem::offset_of!(FILE_RENAME_INFORMATION, FileNameLength));
+    };
+    let name: Vec<_> = name.encode_wide().flat_map(u16::to_le_bytes).collect();
     let bytes = u32::try_from(name.len()).map_err(io::Error::other)?;
     let mut record = flags.to_le_bytes().to_vec();
     record.resize(LENGTH, 0);
     record.extend_from_slice(&bytes.to_le_bytes());
     record.resize(NAME, 0);
     record.extend_from_slice(&name);
-    file_controls::set_information(file, class, &record, expected)
+    // The native structure ends with one name unit and padding, which its length must cover.
+    record.resize(record.len().max(size_of::<FILE_LINK_INFORMATION>()), 0);
+    Ok(record)
 }
 
 /// Checks which open handles prevent a rename or a hard link from taking over a name, and that
