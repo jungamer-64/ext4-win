@@ -6,7 +6,8 @@ use super::crash::{
 };
 use super::debugfs::{
     debugfs_free_space, debugfs_request_output, debugfs_require_absent, debugfs_require_file,
-    debugfs_require_xattr, debugfs_require_xattr_absent, request, verify_internal_e2fsck_clean,
+    debugfs_require_xattr, debugfs_require_xattr_absent, debugfs_stat_count, request,
+    verify_internal_e2fsck_clean,
 };
 use super::htree::format_htree_image;
 use super::image::read_image_block;
@@ -25,6 +26,7 @@ pub(super) fn verify_inode_contracts(
     fs::create_dir(&root)?;
     verify_project_inheritance(linux, &root)?;
     verify_attribute_values(linux, &root)?;
+    verify_shared_attribute_block(linux, &root)?;
     verify_casefold_names(linux, &root)?;
     verify_bitmap_publication(linux, &root)?;
     verify_64k_directories(linux, &root)?;
@@ -50,6 +52,65 @@ pub(super) fn verify_inode_contracts(
     verify_directory_links(linux, &root, &image)?;
     println!("ext4 inode field and data-journaling contracts: PASS");
     Ok(())
+}
+
+/// Lets e2fsprogs count the owners of one attribute block while core adds and removes them.
+/// # Errors
+/// Reports format, transaction, an unshared value, or an independent consistency failure.
+fn verify_shared_attribute_block(linux: LinuxEnvironment, root: &Path) -> TaskResult<()> {
+    const POLICY: [u8; 190] = [0x51; 190];
+    const NAMES: [&str; 3] = ["first", "second", "third"];
+    let image = root.join("shared-attributes.img");
+    format_htree_image(linux, &image, 32 * 1024 * 1024, 4096, true, false, 4)?;
+    let attribute = || ext4_core::XattrName::new(ext4_core::XattrNamespace::Security, b"policy");
+    drive_internal_core_mutation(&image, |pass| {
+        let directory = pass.directory(ext4_core::DirectoryNodeId::ROOT)?;
+        let mut donor = None;
+        for name in NAMES {
+            let name = ext4_core::Ext4Name::new(name.as_bytes())?;
+            let file = pass
+                .create_file(directory, &name, mutation_file_metadata()?)?
+                .id();
+            let file = ext4_core::NodeId::File(file);
+            let node = pass.node(file)?;
+            pass.set_repeated_xattr(
+                node,
+                attribute()?,
+                ext4_core::XattrValue::new(&POLICY)?,
+                donor.replace(file),
+            )?;
+        }
+        Ok(())
+    })?;
+    let block = |name: &str| {
+        debugfs_request_output(linux, &image, &format!("stat /{name}"))
+            .and_then(|stat| debugfs_stat_count(&stat, "ACL:"))
+    };
+    let shared = block("first")?;
+    if shared == 0 || block("second")? != shared || block("third")? != shared {
+        return Err(io::Error::other("equal attribute values did not share their block").into());
+    }
+    verify_internal_e2fsck_clean(linux, &image, "three owners of one attribute block")?;
+    // One owner diverges and another disappears.
+    drive_internal_core_mutation(&image, |pass| {
+        let (_, second) =
+            mutation_root_file(pass, &ext4_core::Ext4Name::new(NAMES[1].as_bytes())?)?;
+        let node = pass.node(ext4_core::NodeId::File(second))?;
+        pass.set_xattr(
+            node,
+            attribute()?,
+            ext4_core::XattrValue::new(&[0x52; 190])?,
+        )
+    })?;
+    if block("second")? == shared || block("first")? != shared || block("third")? != shared {
+        return Err(io::Error::other("a changed value kept the shared block").into());
+    }
+    verify_internal_e2fsck_clean(linux, &image, "a diverged attribute owner")?;
+    drive_internal_core_mutation(&image, |pass| {
+        let directory = pass.directory(ext4_core::DirectoryNodeId::ROOT)?;
+        pass.unlink_file(directory, &ext4_core::Ext4Name::new(NAMES[0].as_bytes())?)
+    })?;
+    verify_internal_e2fsck_clean(linux, &image, "a removed attribute owner")
 }
 
 /// Checks how e2fsprogs decodes the project metadata written by a core transaction.
