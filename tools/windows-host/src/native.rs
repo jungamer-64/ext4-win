@@ -3022,6 +3022,8 @@ pub use short_names::{verify_opened_names, verify_short_name_lifecycle};
 
 mod component_names;
 pub use component_names::verify_component_names;
+mod windows_security;
+pub use windows_security::verify_windows_security;
 
 mod open_namespace;
 pub use open_namespace::verify_open_namespace_denial;
