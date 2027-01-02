@@ -983,7 +983,9 @@ ln locked/denied allowed
 chmod 1777 shared
 touch shared/foreign shared/own
 chown 0:0 shared shared/foreign
-chown 1000:100 shared/own"#,
+chown 1000:100 shared/own
+printf 'kept' > immutable
+chattr +i immutable"#,
             "unlink-fixture",
             mount,
         ])?;
@@ -1657,17 +1659,69 @@ fn fixture_identity() -> TaskResult<ext4_security::IdentityMap> {
     )
     .map_err(|error| io::Error::other(format!("{error:?}")))?)
 }
+/// Reads the filesystem UUID through the owned mounted volume.
+/// # Errors
+/// Returns a missing volume observation or native query failure.
+fn mounted_uuid(session: &Session<LiveState>) -> TaskResult<ext4_core::FilesystemUuid> {
+    Ok(windows_host::volume_identity(
+        session
+            .state()
+            .volume()
+            .ok_or_else(|| io::Error::other("volume configuration lacks an owned volume"))?,
+    )?)
+}
+
 /// Configures the owned UUID after mounting, exercising live slot publication.
 /// # Errors
 /// Returns volume identification, configuration or native communication failure.
 fn configure_identity(session: &mut Session<LiveState>) -> TaskResult<()> {
-    let uuid = windows_host::volume_identity(
-        session
-            .state()
-            .volume()
-            .ok_or_else(|| io::Error::other("identity configuration lacks an owned volume"))?,
-    )?;
+    let uuid = mounted_uuid(session)?;
     replace_identity(session, uuid, fixture_identity()?)
+}
+
+/// Saves the access authority and dismounts, so the next open mounts with it.
+/// # Errors
+/// Returns native query, unsaved replacement or dismount failure.
+fn select_security(
+    session: &mut Session<LiveState>,
+    security: ext4_control::SecurityModel,
+) -> TaskResult<()> {
+    let uuid = mounted_uuid(session)?;
+    let selected = windows_host::query_policy(uuid)?.selected;
+    let replacement =
+        ext4_control::PolicyReplacement::new(selected.generation, uuid, selected.policy, security)
+            .map_err(|error| io::Error::other(format!("{error:?}")))?;
+    let state = windows_host::replace_policy(replacement)?;
+    if state.outcome != ext4_control::PolicyOutcome::Saved || state.selected.security != security {
+        return Err(io::Error::other("the volume policy was not saved").into());
+    }
+    dismount_filesystem(session)
+}
+
+/// Checks Windows descriptors on the mounted volume and leaves files that share one stored
+/// descriptor for the Linux integrity check.
+/// # Errors
+/// Returns filesystem, decision or publication failure.
+fn exercise_windows_security(session: &mut Session<LiveState>, root: &Path) -> TaskResult<()> {
+    println!("live filesystem I/O: verify Windows descriptors");
+    session.publish(Phase::Intent(Operation::FilesystemIo))?;
+    windows_host::verify_windows_security(root)?;
+    // Linux mode 0555 withholds nothing from this account under the default authority.
+    fs::create_dir(root.join("locked/windows"))?;
+    // The flag binds every account, and the refusal must reach the caller before the close.
+    let immutable = root.join("immutable");
+    match fs::remove_file(&immutable) {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {}
+        Err(error) => return Err(error.into()),
+        Ok(()) => return Err(io::Error::other("an immutable file accepted deletion").into()),
+    }
+    if fs::read(immutable)? != b"kept" {
+        return Err(io::Error::other("an immutable file changed").into());
+    }
+    for name in ["policy-first", "policy-second"] {
+        fs::write(root.join(name), name)?;
+    }
+    session.publish(Phase::Observed(Operation::FilesystemIo))
 }
 /// New opens observe mapping removal while an existing handle retains its acquired write authority.
 /// # Errors
@@ -2011,8 +2065,14 @@ fn exercise_driver(
     if matches!(workload, mount_timing::Workload::InitialRecovery) {
         println!("live internal journal recovery: PASS");
     }
+    // Linux permissions are checked first. Everything after them uses the default authority.
+    select_security(session, ext4_control::SecurityModel::Posix)?;
     configure_identity(session)?;
     let payload = exercise_io(root, session, &mount)?;
+    select_security(session, ext4_control::SecurityModel::Nt)?;
+    if matches!(session.state().workload, LiveWorkload::Assurance) {
+        exercise_windows_security(session, &mount.join("live-ci"))?;
+    }
     if let LiveWorkload::FileIo(case) = session.state().workload {
         session.publish(Phase::Intent(Operation::FilesystemIo))?;
         let files = mount.join("live-ci/random-io");

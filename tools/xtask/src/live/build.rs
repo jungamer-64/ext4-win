@@ -1,8 +1,8 @@
 //! Compare development builds on NTFS with builds of the same files on ext4, reached through
 //! ext4win, through the WSL file share of a Linux mount, and by tools inside Linux.
 //!
-//! Windows runs redirect only Cargo's target triple to ext4, so host tools (build scripts and
-//! proc macros) execute from NTFS. New ext4win files have mode 0644.
+//! Windows runs redirect only Cargo's target triple to ext4. Host tools (build scripts and proc
+//! macros) execute from NTFS, so every filesystem under test receives the same kind of work.
 use super::{
     LiveState, LiveWorkload, VerifierObservation, VerifierPlan, activate_driver,
     attach_wsl_partition, attachment, check_live_driver_host, cleanup_bound_driver,

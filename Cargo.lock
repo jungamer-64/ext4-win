@@ -1120,6 +1120,7 @@ dependencies = [
 name = "xtask"
 version = "0.1.0"
 dependencies = [
+ "ext4-control",
  "ext4-core",
  "ext4-security",
  "ext4-unicode-gen",

@@ -1799,12 +1799,43 @@ mod privilege_tests {
         let conditional = decode(FILE_OPEN_IF_DISPOSITION, 0, 0)?;
         let unmapped = conditional.capture_creator(|| Err(DriverError::AccessDenied))?;
         assert_eq!(unmapped.require(), Err(DriverError::AccessDenied));
+        let directory = ext4_core::Ext4Owner::new(
+            ext4_core::Ext4Uid::from_u32(7),
+            ext4_core::Ext4Gid::from_u32(8),
+        );
+        assert_eq!(unmapped.or_directory(directory)?, directory);
         let owner = ext4_core::Ext4Owner::new(
             ext4_core::Ext4Uid::from_u32(1200),
             ext4_core::Ext4Gid::from_u32(310),
         );
-        assert_eq!(conditional.capture_creator(|| Ok(owner))?.require()?, owner);
+        let mapped = conditional.capture_creator(|| Ok(owner))?;
+        assert_eq!(mapped.require()?, owner);
+        assert_eq!(mapped.or_directory(directory)?, owner);
         Ok(())
+    }
+
+    #[test]
+    fn maximum_grants_lose_only_the_rights_that_protection_withholds() {
+        use super::*;
+        let full = GrantedAccess::from_authorized(
+            wdk_sys::FILE_ALL_ACCESS,
+            ValidDataLengthAccess::Granted,
+            NamespaceReplacementAccess::CheckDescriptor,
+        );
+        let mount = full.limited_to_read_only();
+        assert_eq!(mount.require_read_only(), Ok(()));
+        assert_eq!(
+            mount.as_raw() & (wdk_sys::FILE_READ_DATA | wdk_sys::FILE_EXECUTE),
+            wdk_sys::FILE_READ_DATA | wdk_sys::FILE_EXECUTE
+        );
+        // Attributes, security and deletion stay available, so the protection can be removed.
+        assert_eq!(
+            full.without_data_writes().as_raw(),
+            wdk_sys::FILE_ALL_ACCESS
+                & !(wdk_sys::FILE_WRITE_DATA
+                    | wdk_sys::FILE_APPEND_DATA
+                    | wdk_sys::FILE_DELETE_CHILD)
+        );
     }
 
     #[test]

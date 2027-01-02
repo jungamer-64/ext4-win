@@ -17,6 +17,7 @@ serde_json.workspace = true
 quick-xml.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+ext4-control = { path = "../../crates/ext4-control" }
 ext4-security = { path = "../../crates/ext4-security" }
 quick-xml.workspace = true
 windows-host = { path = "../windows-host" }
