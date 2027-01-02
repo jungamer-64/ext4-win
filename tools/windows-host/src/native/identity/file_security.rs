@@ -69,9 +69,17 @@ impl RelativeSecurityDescriptor {
 /// # Errors
 /// Returns native query, invalid required-size or allocation failure.
 pub fn file_security(path: &Path) -> io::Result<Vec<u8>> {
+    selected_security(
+        path,
+        OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+    )
+}
+
+/// Queries the selected components with a zero-length size probe and a bounded native buffer.
+/// # Errors
+/// Returns native query, invalid required-size or allocation failure.
+pub(in crate::native) fn selected_security(path: &Path, selection: u32) -> io::Result<Vec<u8>> {
     let path = wide(path.as_os_str())?;
-    let selection =
-        OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
     let mut required = 0;
     let probed = unsafe {
         // SAFETY: The path is terminated, output is null with zero capacity, and required is writable.

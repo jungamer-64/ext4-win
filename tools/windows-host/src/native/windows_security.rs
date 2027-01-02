@@ -1,7 +1,9 @@
 //! Access decisions, inheritance and attribute rules of a filesystem that stores Windows
 //! descriptors. Every expectation holds on NTFS, which serves as the reference.
 
-use super::{identity, wide};
+use super::{
+    FileHandle, completed, field, file_information_query, identity, volume_information_query, wide,
+};
 use core::ptr;
 use std::{
     fs::{self, OpenOptions},
@@ -26,8 +28,8 @@ use windows_sys::Win32::{
     },
     Storage::FileSystem::{
         CREATE_NEW, CreateFileW, DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_NORMAL,
-        FILE_GENERIC_READ, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        FILE_WRITE_DATA,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA,
     },
     System::SystemServices::MAXIMUM_ALLOWED,
 };
@@ -59,11 +61,69 @@ fn scenario(root: &Path) -> io::Result<()> {
     require_dacl(root, &format!("D:PAI{grants}"))?;
     let inherited =
         format!("D:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;{user})(A;ID;0x1200a9;;;WD)");
+    capability(root)?;
     creation(root, &user, &inherited)?;
     decisions(root, &user)?;
+    integrity(root)?;
     propagation(root, &user, &inherited)?;
     read_only(root)?;
     execution(root)
+}
+
+/// Programs offer and preserve access lists only on a volume that reports them.
+/// # Errors
+/// Returns native query failure or a missing capability.
+fn capability(root: &Path) -> io::Result<()> {
+    /// `FILE_PERSISTENT_ACLS`.
+    const PERSISTENT_ACLS: u32 = 0x8;
+    /// `FileFsAttributeInformation`.
+    const ATTRIBUTES: i32 = 5;
+    let directory = FileHandle::open(root, FILE_READ_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS)?;
+    let record = volume_information_query(&directory, ATTRIBUTES, 64, 0);
+    let record = completed(record, directory.close())?;
+    if u32::from_le_bytes(field(&record, 0)?) & PERSISTENT_ACLS == 0 {
+        return Err(io::Error::other("the volume reports no persistent ACLs"));
+    }
+    Ok(())
+}
+
+/// A low label joins the policy without the security privilege. Only a token of that level can
+/// assign the system level. Neither the list nor the payload allocation changes.
+/// # Errors
+/// Returns native failure, a wrong decision or a changed component.
+fn integrity(root: &Path) -> io::Result<()> {
+    /// `FileStandardInformation`.
+    const STANDARD: i32 = 5;
+    /// `LABEL_SECURITY_INFORMATION`.
+    const LABEL: u32 = 0x10;
+    /// `ERROR_INVALID_LABEL`.
+    const INVALID_LABEL: u32 = 1299;
+    let file = root.join("label.txt");
+    fs::File::create_new(&file)?;
+    let before = dacl(&file)?;
+    set_component(&file, "S:(ML;;NW;;;LW)", LABEL)?;
+    refused(
+        "a label above the caller",
+        set_component(&file, "S:(ML;;NW;;;SI)", LABEL),
+        INVALID_LABEL,
+    )?;
+    let label = component(&file, LABEL)?;
+    if !label.ends_with("(ML;;NW;;;LW)") {
+        return Err(io::Error::other(format!("a low label reads as {label}")));
+    }
+    if dacl(&file)? != before {
+        return Err(io::Error::other("a label rewrote the access list"));
+    }
+    let opened = FileHandle::open(&file, FILE_READ_ATTRIBUTES, 0)?;
+    let standard = file_information_query(&opened, STANDARD, 24, 0);
+    let standard = completed(standard, opened.close())?;
+    let allocated = u64::from_le_bytes(field(&standard, 0)?);
+    if allocated != 0 {
+        return Err(io::Error::other(format!(
+            "an empty file occupies {allocated} bytes"
+        )));
+    }
+    Ok(())
 }
 
 /// A new object inherits, unless its creator supplies a descriptor.
@@ -436,7 +496,14 @@ fn create_with_descriptor(path: &Path, sddl: &str) -> io::Result<()> {
 /// # Errors
 /// Returns native query or conversion failure.
 fn dacl(path: &Path) -> io::Result<String> {
-    let bytes = identity::file_security(path)?;
+    component(path, DACL_SECURITY_INFORMATION)
+}
+
+/// Prints one descriptor component.
+/// # Errors
+/// Returns native query or conversion failure.
+fn component(path: &Path, information: u32) -> io::Result<String> {
+    let bytes = identity::selected_security(path, information)?;
     let (words, rest) = bytes.as_chunks::<4>();
     if !rest.is_empty() {
         return Err(io::Error::other("a descriptor ends inside a DWORD"));
@@ -448,7 +515,7 @@ fn dacl(path: &Path) -> io::Result<String> {
         ConvertSecurityDescriptorToStringSecurityDescriptorW(
             words.as_ptr().cast_mut().cast(),
             1,
-            DACL_SECURITY_INFORMATION,
+            information,
             &mut text,
             &mut length,
         )
