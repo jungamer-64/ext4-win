@@ -78,6 +78,7 @@ fn verify_shared_attribute_block(linux: LinuxEnvironment, root: &Path) -> TaskRe
                 attribute()?,
                 ext4_core::XattrValue::new(&POLICY)?,
                 donor.replace(file),
+                ext4_core::AttributeSpace::Available,
             )?;
         }
         Ok(())

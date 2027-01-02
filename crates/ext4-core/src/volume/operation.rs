@@ -135,6 +135,7 @@ impl EpochReadView<'_, '_> {
             self.superblock
                 .has_internal_quotas()
                 .then_some(self.superblock.block_size()),
+            self.superblock.cluster_size(),
         )
     }
 

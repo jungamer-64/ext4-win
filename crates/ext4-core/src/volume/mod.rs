@@ -76,7 +76,7 @@ pub use session::{
     ObservedResourceVersionSet, ResourceVersion, VolumeGeometry, VolumeIdentity,
 };
 pub use transaction::{
-    Acceptance, AcceptedMutation, CheckpointPublication, CleanJournalDurability,
+    Acceptance, AcceptedMutation, AttributeSpace, CheckpointPublication, CleanJournalDurability,
     CleanJournalRecordPhase, CommitDurability, CommitRecordPhase, CommittedTransaction,
     HomeBlockCompletion, HomeBlockDurability, JournalPayloadDurability,
     MutationCompletionDurability, MutationResolution, MutationResolvePass, NamespaceDestination,

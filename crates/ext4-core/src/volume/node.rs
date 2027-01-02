@@ -9,6 +9,7 @@ use crate::disk_format::inode::{
     InodeKind, InodeProtection, SpecialInode,
 };
 use crate::disk_format::name::Ext4Name;
+use crate::disk_format::superblock::ClusterSize;
 use crate::error::{Error, Result};
 
 /// Typed regular-file inode identity.
@@ -115,6 +116,8 @@ pub struct NodeMetadataSnapshot {
     size: FileSize,
     /// Allocation charge including inode-owned metadata blocks.
     allocation_size: FileAllocationSize,
+    /// Part of the charge that holds extended attributes outside the inode.
+    attribute_allocation: FileAllocationSize,
     /// POSIX owner and permission state.
     security: Ext4Security,
     /// Complete ext4 timestamp set.
@@ -172,7 +175,11 @@ pub enum NodeDataPolicy {
 
 impl NodeMetadataSnapshot {
     /// Observes one validated ext4 inode.
-    pub(super) fn from_inode(inode: &Inode, quota_block_size: Option<BlockSize>) -> Self {
+    pub(super) fn from_inode(
+        inode: &Inode,
+        quota_block_size: Option<BlockSize>,
+        cluster_size: ClusterSize,
+    ) -> Self {
         let node = match inode.kind() {
             InodeKind::File => NodeId::File(FileNodeId::new(inode.id())),
             InodeKind::Directory => NodeId::Directory(DirectoryNodeId::new(inode.id())),
@@ -200,6 +207,13 @@ impl NodeMetadataSnapshot {
             encrypted: inode.protection().is_encrypted(),
             size: inode.size(),
             allocation_size: inode.allocation_size(),
+            attribute_allocation: FileAllocationSize::from_bytes(
+                if inode.has_external_attributes() {
+                    u64::from(cluster_size.bytes()).min(inode.allocation_size().bytes())
+                } else {
+                    0
+                },
+            ),
             security: inode.security(),
             times: inode.times(),
             links_count: inode.links_count(),
@@ -270,6 +284,13 @@ impl NodeMetadataSnapshot {
     #[must_use]
     pub const fn allocation_size(self) -> FileAllocationSize {
         self.allocation_size
+    }
+
+    /// Part of the allocation charge that stores extended attributes, not payload. Every inode
+    /// that shares an attribute block is charged for it.
+    #[must_use]
+    pub const fn attribute_allocation(self) -> FileAllocationSize {
+        self.attribute_allocation
     }
 
     /// POSIX security metadata from the observed inode.

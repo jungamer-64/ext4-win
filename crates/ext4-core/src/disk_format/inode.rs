@@ -1985,6 +1985,8 @@ pub(crate) struct InodeData {
     generation: InodeGeneration,
     /// Typed interpretation of the 60-byte `i_block` field.
     storage: InodeStorage,
+    /// Whether the allocation charge includes an external attribute block.
+    external_attributes: bool,
 }
 
 impl InodeData {
@@ -2042,6 +2044,8 @@ impl InodeData {
         } else {
             InodeStorage::UnsupportedBlockMap
         };
+        let external_attributes = le_u32(raw, disk_offset(INODE_FILE_ACL_LO_OFFSET))? != 0
+            || le_u16(raw, disk_offset(INODE_FILE_ACL_HI_OFFSET))? != 0;
         Ok(Self {
             id,
             mode,
@@ -2050,6 +2054,7 @@ impl InodeData {
             flags,
             generation,
             storage,
+            external_attributes,
         })
     }
 
@@ -2068,6 +2073,10 @@ impl InodeData {
     /// Allocation charge still owned by this inode.
     pub(crate) const fn allocation_size(&self) -> FileAllocationSize {
         self.allocation_size
+    }
+    /// Whether an external block holds attributes of this inode.
+    pub(crate) const fn has_external_attributes(&self) -> bool {
+        self.external_attributes
     }
     /// Checksum generation associated with the inode identity.
     pub(crate) const fn generation(&self) -> InodeGeneration {
@@ -2172,6 +2181,11 @@ impl Inode {
     #[must_use]
     pub const fn allocation_size(&self) -> FileAllocationSize {
         self.data.allocation_size
+    }
+
+    /// Whether the allocation charge includes an external attribute block.
+    pub(crate) const fn has_external_attributes(&self) -> bool {
+        self.data.has_external_attributes()
     }
 
     /// POSIX security state parsed from owner and mode fields.

@@ -1502,8 +1502,8 @@ fn protected_allocation_tail_release_has_no_storage_effect() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn reserved_blocks_bound_staged_allocation_and_survive_remount() -> Result<()> {
+/// Mounts a volume whose reserved pool leaves one free cluster to ordinary allocation.
+pub(super) fn nearly_full_fixture() -> Result<Fixture> {
     let baseline = Fixture::new()?;
     let reserved = u32::try_from(baseline.epoch.geometry().free_cluster_count().as_u64())
         .map_err(|_| Error::ArithmeticOverflow)?
@@ -1532,7 +1532,22 @@ fn reserved_blocks_bound_staged_allocation_and_survive_remount() -> Result<()> {
     {
         *destination = source;
     }
-    let mut fixture = Fixture::from_disk(disk)?;
+    Fixture::from_disk(disk)
+}
+
+#[test]
+fn reserved_blocks_bound_staged_allocation_and_survive_remount() -> Result<()> {
+    let mut fixture = nearly_full_fixture()?;
+    let reserved = u32::try_from(
+        fixture
+            .epoch
+            .geometry()
+            .free_cluster_count()
+            .as_u64()
+            .checked_sub(1)
+            .ok_or(Error::NoSpace)?,
+    )
+    .map_err(|_| Error::ArithmeticOverflow)?;
     let file = fixture.a;
     let block_bytes = u64::from(fixture.epoch.geometry().block_size().bytes());
     let two_blocks = FileAllocationSize::from_bytes(

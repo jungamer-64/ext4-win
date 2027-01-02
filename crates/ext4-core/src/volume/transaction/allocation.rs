@@ -882,7 +882,11 @@ impl MetadataMutation<'_, '_> {
         // authority to consume the reserved pool, including exact-placement allocation.
         let mut superblock = self.volume.superblock;
         superblock.apply_free_cluster_delta(self.primary.clusters)?;
-        if superblock.available_cluster_count().as_u64() == 0 {
+        let remaining = match self.attribute_space {
+            super::AttributeSpace::Available => superblock.available_cluster_count(),
+            super::AttributeSpace::Reserved => superblock.free_cluster_count(),
+        };
+        if remaining.as_u64() == 0 {
             return Err(Error::NoSpace);
         }
         let bitmap = self

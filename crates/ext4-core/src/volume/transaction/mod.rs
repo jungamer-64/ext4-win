@@ -474,6 +474,8 @@ struct MetadataMutation<'storage, 'epoch> {
     quota_graces: Vec<(crate::QuotaKind, crate::QuotaGrace)>,
     /// Admission snapshot scoped to user charges. Group and project limits always apply.
     user_quota: crate::QuotaPolicy,
+    /// Clusters that the attribute edit in progress may take.
+    attribute_space: AttributeSpace,
     /// Scoped to the current resolve attempt, never retained by a suspended request.
     user_observer: Option<&'storage mut dyn FnMut(crate::UserQuotaEvent)>,
 }
@@ -484,6 +486,16 @@ impl core::fmt::Debug for MutationResolvePass<'_, '_, '_> {
             .debug_struct("MutationResolvePass")
             .finish_non_exhaustive()
     }
+}
+
+/// Clusters available to one attribute edit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AttributeSpace {
+    /// Free clusters outside the filesystem's reserved pool.
+    Available,
+    /// Any free cluster. An edit that only preserves state while freeing or moving other data
+    /// may use the reserved pool, so a full volume can still be tidied up.
+    Reserved,
 }
 
 /// Only a pass with persistent work may enter the intent queue.
@@ -1176,6 +1188,7 @@ impl<'storage, 'epoch> MetadataMutation<'storage, 'epoch> {
             quota_edits: Vec::new(),
             quota_graces: Vec::new(),
             user_quota: crate::QuotaPolicy::default(),
+            attribute_space: AttributeSpace::Available,
             user_observer: None,
         }
     }

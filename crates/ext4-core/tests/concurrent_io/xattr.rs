@@ -1569,6 +1569,7 @@ fn repeated_values_share_a_block_until_an_owner_diverges() -> Result<()> {
                 policy.clone(),
                 XattrValue::new(&POLICY)?,
                 files.last().copied().map(NodeId::File),
+                AttributeSpace::Available,
             )?;
             files.push(file);
         }
@@ -1595,12 +1596,14 @@ fn repeated_values_share_a_block_until_an_owner_diverges() -> Result<()> {
             Ok((
                 pass.read_xattr(node, &policy)?,
                 pass.read_xattr(node, &note)?,
-                pass.load_node_metadata(node)?.allocation_size().bytes(),
+                pass.load_node_metadata(node)?,
             ))
         })?;
         assert_eq!(value.ok_or(Error::InvalidXattr)?.bytes(), POLICY);
         assert_eq!(text.ok_or(Error::InvalidXattr)?.bytes(), name);
-        assert_eq!(charge, 4096);
+        // Each owner is charged for the block, which holds no payload.
+        assert_eq!(charge.allocation_size().bytes(), 4096);
+        assert_eq!(charge.attribute_allocation().bytes(), 4096);
     }
 
     // Changing a row in the inode body leaves the shared block alone.
@@ -1618,6 +1621,7 @@ fn repeated_values_share_a_block_until_an_owner_diverges() -> Result<()> {
             policy.clone(),
             XattrValue::new(&[0x52; 190])?,
             Some(NodeId::File(*first)),
+            AttributeSpace::Available,
         )
     })?;
     let (own, references) = external_block(&fixture, *again)?;
@@ -1633,6 +1637,7 @@ fn repeated_values_share_a_block_until_an_owner_diverges() -> Result<()> {
             policy.clone(),
             XattrValue::new(&POLICY)?,
             Some(NodeId::File(*third)),
+            AttributeSpace::Available,
         )
     })?;
     assert_eq!(external_block(&fixture, *again)?, (block, 3));
@@ -1660,10 +1665,94 @@ fn repeated_values_share_a_block_until_an_owner_diverges() -> Result<()> {
             policy.clone(),
             XattrValue::new(&POLICY)?,
             Some(NodeId::File(donor)),
+            AttributeSpace::Available,
         )?;
         Ok(file)
     })?;
     assert_eq!(external_block(&fixture, last)?.1, 1);
+    Ok(())
+}
+
+#[test]
+fn a_damaged_donor_does_not_affect_other_inodes() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let (first, second) = (fixture.a, fixture.b);
+    let store = |fixture: &mut Fixture, file, donor: Option<FileNodeId>| {
+        fixture.mutate(|pass| {
+            let node = pass.node(NodeId::File(file))?;
+            pass.set_repeated_xattr(
+                node,
+                XattrName::new(XattrNamespace::Security, b"policy")?,
+                XattrValue::new(&[0x51; 190])?,
+                donor.map(NodeId::File),
+                AttributeSpace::Available,
+            )
+        })
+    };
+    store(&mut fixture, first, None)?;
+    let (block, _) = external_block(&fixture, first)?;
+    // Flip one stored value byte behind the mounted volume, then forget cached blocks.
+    let byte = usize::try_from(block)
+        .ok()
+        .and_then(|block| block.checked_mul(4096))
+        .and_then(|base| base.checked_add(4095))
+        .ok_or(Error::ArithmeticOverflow)?;
+    *fixture
+        .disk
+        .filesystem
+        .get_mut(byte)
+        .ok_or(Error::DeviceRange)? ^= 0xff;
+    fixture.cache = MetadataCache::try_new(&fixture.epoch)?;
+    store(&mut fixture, second, Some(first))?;
+    let (own, references) = external_block(&fixture, second)?;
+    assert_ne!(own, block);
+    assert_eq!(references, 1);
+    Ok(())
+}
+
+#[test]
+fn preserved_attributes_may_use_the_reserved_pool() -> Result<()> {
+    let mut fixture = super::allocation::nearly_full_fixture()?;
+    let (full, moved) = (fixture.a, fixture.b);
+    let block = u64::from(fixture.epoch.geometry().block_size().bytes());
+    fixture.mutate(|pass| {
+        let file = pass.file(full)?;
+        pass.reserve_file_allocation(
+            file,
+            FileAllocationSize::from_bytes(block.checked_mul(2).ok_or(Error::ArithmeticOverflow)?),
+        )
+    })?;
+    assert_eq!(
+        fixture.epoch.geometry().available_cluster_count().as_u64(),
+        0
+    );
+    let mut store = |space| {
+        fixture.mutate(|pass| {
+            let node = pass.node(NodeId::File(moved))?;
+            pass.set_repeated_xattr(
+                node,
+                XattrName::new(XattrNamespace::Security, b"policy")?,
+                XattrValue::new(&[0x51; 190])?,
+                None,
+                space,
+            )
+        })
+    };
+    assert_eq!(store(AttributeSpace::Available), Err(Error::NoSpace));
+    store(AttributeSpace::Reserved)?;
+    // The permission ends with the edit that received it.
+    assert_eq!(
+        fixture.mutate(|pass| {
+            let file = pass.file(moved)?;
+            pass.reserve_file_allocation(
+                file,
+                FileAllocationSize::from_bytes(
+                    block.checked_mul(4).ok_or(Error::ArithmeticOverflow)?,
+                ),
+            )
+        }),
+        Err(Error::NoSpace)
+    );
     Ok(())
 }
 

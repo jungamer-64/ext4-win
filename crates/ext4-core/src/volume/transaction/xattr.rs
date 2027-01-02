@@ -176,22 +176,24 @@ impl MutationResolvePass<'_, '_, '_> {
     /// Sets an attribute whose exact value many inodes repeat. If it needs external storage and
     /// `donor` already holds the same external table, both inodes reference one block.
     ///
-    /// The donor is advice. A missing, retired, unequal or fully referenced donor leaves this
-    /// inode with its own block.
+    /// The donor is advice. A missing, retired, malformed, unequal or fully referenced donor
+    /// leaves this inode with its own block.
     /// # Errors
-    /// Fails like `set_xattr`, or when an existing donor's record or block is malformed.
+    /// Fails like `set_xattr`. Reading the donor can suspend or fail the storage request.
     pub fn set_repeated_xattr(
         &mut self,
         node: TransactionNode,
         name: XattrName,
         value: XattrValue,
         donor: Option<NodeId>,
+        space: AttributeSpace,
     ) -> Result<()> {
         if AclKind::of(&name).is_some() {
             return self.set_xattr(node, name, value);
         }
         self.edit(|pass| {
-            pass.mutation.update_xattrs(
+            pass.mutation.attribute_space = space;
+            let stored = pass.mutation.update_xattrs(
                 node,
                 pass.now,
                 false,
@@ -200,7 +202,9 @@ impl MutationResolvePass<'_, '_, '_> {
                     set.insert(name, value)?;
                     Ok(XattrEdit::Store)
                 },
-            )
+            );
+            pass.mutation.attribute_space = AttributeSpace::Available;
+            stored
         })
     }
 
@@ -308,6 +312,7 @@ impl MetadataMutation<'_, '_> {
             superblock
                 .has_internal_quotas()
                 .then_some(superblock.block_size()),
+            superblock.cluster_size(),
         ))
     }
 
@@ -721,14 +726,48 @@ impl MetadataMutation<'_, '_> {
     }
 
     /// Adds one reference to a live donor's external block if it holds exactly this table.
-    /// The donor's own pointer proves that the block still stores attributes.
     /// # Errors
-    /// Propagates inode, block, checksum and reference-count failures of an allocated donor.
+    /// Propagates storage failure while reading the donor and reference-count failures.
     fn reference_donor_block(
         &mut self,
         table: &xattr_storage::BoundXattrs<'_>,
         donor: InodeId,
     ) -> Result<Option<BlockAddress>> {
+        let (block, mut bytes, references) = match self.observe_donor_block(table, donor) {
+            Ok(Some(observed)) => observed,
+            // Damage of an unrelated inode must not reach this one.
+            Ok(None)
+            | Err(
+                Error::ChecksumMismatch
+                | Error::InvalidInode
+                | Error::InvalidXattr
+                | Error::TruncatedStructure
+                | Error::DeviceRange,
+            ) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let cluster = self.volume.superblock.cluster_of_block(block)?;
+        self.record_cluster_reference_delta(cluster, 1)?;
+        xattr_storage::set_external_xattr_refcount(
+            &mut bytes,
+            block,
+            &self.volume.superblock,
+            references.checked_add(1).ok_or(Error::ArithmeticOverflow)?,
+        )?;
+        self.xattr_updates.stage(block, bytes)?;
+        Ok(Some(block))
+    }
+
+    /// Reads a live donor's external block, without staging anything, if it holds exactly this
+    /// table and can take another reference. The donor's own pointer proves that the block still
+    /// stores attributes.
+    /// # Errors
+    /// Propagates inode, block and checksum failures of an allocated donor.
+    fn observe_donor_block(
+        &mut self,
+        table: &xattr_storage::BoundXattrs<'_>,
+        donor: InodeId,
+    ) -> Result<Option<(BlockAddress, Vec<u8>, u32)>> {
         let block = match self.inode_updates.find(donor) {
             Some(StagedInodeRecord::Live(record)) => record.xattr_block()?,
             Some(_) => None,
@@ -740,7 +779,7 @@ impl MetadataMutation<'_, '_> {
         let Some(block) = block else {
             return Ok(None);
         };
-        let mut bytes = self.xattr_block_bytes(block)?;
+        let bytes = self.xattr_block_bytes(block)?;
         // The parse authenticates the donor's image before its bytes are compared or rewritten.
         drop(xattr_storage::parse_external_xattr_block(
             &bytes,
@@ -753,16 +792,7 @@ impl MetadataMutation<'_, '_> {
         {
             return Ok(None);
         }
-        let cluster = self.volume.superblock.cluster_of_block(block)?;
-        self.record_cluster_reference_delta(cluster, 1)?;
-        xattr_storage::set_external_xattr_refcount(
-            &mut bytes,
-            block,
-            &self.volume.superblock,
-            references.checked_add(1).ok_or(Error::ArithmeticOverflow)?,
-        )?;
-        self.xattr_updates.stage(block, bytes)?;
-        Ok(Some(block))
+        Ok(Some((block, bytes, references)))
     }
 
     /// Prepares the destination block for a replacement external xattr image.
