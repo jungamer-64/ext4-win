@@ -27,6 +27,7 @@ __declspec(dllimport) __declspec(noreturn) void __stdcall ExitProcess(unsigned);
 #define OWNER_SECURITY_INFORMATION 1U
 #define GROUP_SECURITY_INFORMATION 2U
 #define DACL_SECURITY_INFORMATION 4U
+#define SACL_SECURITY_INFORMATION 8U
 #define SE_OWNER_DEFAULTED 0x0001
 #define SE_GROUP_DEFAULTED 0x0002
 #define SE_DACL_PRESENT 0x0004
