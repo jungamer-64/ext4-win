@@ -396,6 +396,35 @@ fn inline_file_updates_and_xattr_conversion_preserve_content() -> Result<()> {
         )
     })?;
     fixture.remount()?;
+    // The large value moves to a block on its own; the payload may stay in the inode.
+    assert_eq!(
+        fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut actual))?,
+        ReadBytes::from_usize(100)
+    );
+    assert_eq!(actual, expected);
+    assert_eq!(
+        fixture_u32(
+            &fixture.disk.filesystem,
+            offset.checked_add(32).ok_or(Error::ArithmeticOverflow)?
+        )? & 0x1008_0000,
+        0x1000_0000
+    );
+    // Neither region can hold another row until the payload leaves the inode.
+    fixture.mutate(|pass| {
+        let node = pass.node(NodeId::File(file))?;
+        for (name, value) in [
+            (b"opaque", [0x73; 3976].as_slice()),
+            (b"second", [0x74; 40].as_slice()),
+        ] {
+            pass.set_xattr(
+                node,
+                XattrName::new(XattrNamespace::User, name)?,
+                XattrValue::new(value)?,
+            )?;
+        }
+        Ok(())
+    })?;
+    fixture.remount()?;
     assert_eq!(
         fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut actual))?,
         ReadBytes::from_usize(100)

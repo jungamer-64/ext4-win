@@ -1526,6 +1526,147 @@ fn shared_xattr_copy_on_write_and_release_preserve_other_owners() -> Result<()> 
     Ok(())
 }
 
+/// Reads an inode's external attribute block address and that block's reference count.
+/// # Errors
+/// Returns malformed fixture geometry.
+fn external_block(fixture: &Fixture, file: FileNodeId) -> Result<(u32, u32)> {
+    let inode = fixture_inode_offset(&fixture.disk, NodeId::File(file))?;
+    let block = fixture_u32(
+        &fixture.disk.filesystem,
+        inode.checked_add(104).ok_or(Error::ArithmeticOverflow)?,
+    )?;
+    if block == 0 {
+        return Ok((0, 0));
+    }
+    let count = usize::try_from(block)
+        .ok()
+        .and_then(|block| block.checked_mul(4096))
+        .and_then(|base| base.checked_add(4))
+        .ok_or(Error::ArithmeticOverflow)?;
+    Ok((block, fixture_u32(&fixture.disk.filesystem, count)?))
+}
+
+#[test]
+fn repeated_values_share_a_block_until_an_owner_diverges() -> Result<()> {
+    const POLICY: [u8; 190] = [0x51; 190];
+    let mut fixture = Fixture::new()?;
+    let policy = XattrName::new(XattrNamespace::Security, b"policy")?;
+    let note = XattrName::new(XattrNamespace::User, b"note")?;
+    let free = fixture.epoch.geometry().free_cluster_count();
+    let files = fixture.mutate(|pass| {
+        let root = pass.directory(DirectoryNodeId::ROOT)?;
+        let mut files = alloc::vec::Vec::new();
+        for name in [b"first", b"again", b"third"] {
+            let metadata = NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?);
+            let file = pass
+                .create_file(root, &Ext4Name::new(name)?, metadata)?
+                .id();
+            let node = pass.node(NodeId::File(file))?;
+            // A small per-inode value must not prevent sharing the large one.
+            pass.set_xattr(node, note.clone(), XattrValue::new(name)?)?;
+            pass.set_repeated_xattr(
+                node,
+                policy.clone(),
+                XattrValue::new(&POLICY)?,
+                files.last().copied().map(NodeId::File),
+            )?;
+            files.push(file);
+        }
+        Ok(files)
+    })?;
+    let [first, again, third] = files.as_slice() else {
+        return Err(Error::InvalidInode);
+    };
+    let (block, references) = external_block(&fixture, *first)?;
+    assert_eq!(references, 3);
+    for file in &files {
+        assert_eq!(external_block(&fixture, *file)?, (block, 3));
+    }
+    assert_eq!(
+        free.as_u64()
+            .checked_sub(fixture.epoch.geometry().free_cluster_count().as_u64()),
+        Some(1)
+    );
+    // Mounting counts every owner independently and rejects a wrong reference count.
+    fixture.remount()?;
+    for (file, name) in files.iter().zip([b"first", b"again", b"third"]) {
+        let node = NodeId::File(*file);
+        let (value, text, charge) = fixture.read(|pass| {
+            Ok((
+                pass.read_xattr(node, &policy)?,
+                pass.read_xattr(node, &note)?,
+                pass.load_node_metadata(node)?.allocation_size().bytes(),
+            ))
+        })?;
+        assert_eq!(value.ok_or(Error::InvalidXattr)?.bytes(), POLICY);
+        assert_eq!(text.ok_or(Error::InvalidXattr)?.bytes(), name);
+        assert_eq!(charge, 4096);
+    }
+
+    // Changing a row in the inode body leaves the shared block alone.
+    fixture.mutate(|pass| {
+        let node = pass.node(NodeId::File(*again))?;
+        pass.set_xattr(node, note.clone(), XattrValue::new(b"new")?)
+    })?;
+    assert_eq!(external_block(&fixture, *again)?, (block, 3));
+
+    // A different policy takes its own block; an unequal or absent donor changes nothing.
+    fixture.mutate(|pass| {
+        let node = pass.node(NodeId::File(*again))?;
+        pass.set_repeated_xattr(
+            node,
+            policy.clone(),
+            XattrValue::new(&[0x52; 190])?,
+            Some(NodeId::File(*first)),
+        )
+    })?;
+    let (own, references) = external_block(&fixture, *again)?;
+    assert_ne!(own, block);
+    assert_eq!(references, 1);
+    assert_eq!(external_block(&fixture, *first)?, (block, 2));
+
+    // Returning to the common policy releases the private block again.
+    fixture.mutate(|pass| {
+        let node = pass.node(NodeId::File(*again))?;
+        pass.set_repeated_xattr(
+            node,
+            policy.clone(),
+            XattrValue::new(&POLICY)?,
+            Some(NodeId::File(*third)),
+        )
+    })?;
+    assert_eq!(external_block(&fixture, *again)?, (block, 3));
+
+    for name in [b"first", b"again", b"third"] {
+        fixture.mutate(|pass| {
+            let root = pass.directory(DirectoryNodeId::ROOT)?;
+            pass.unlink_file(root, &Ext4Name::new(name)?)
+        })?;
+    }
+    fixture.remount()?;
+    assert_eq!(fixture.epoch.geometry().free_cluster_count(), free);
+
+    // A retired donor is ignored, even while its inode record still names the old block.
+    let last = fixture.mutate(|pass| {
+        let root = pass.directory(DirectoryNodeId::ROOT)?;
+        let metadata = NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?);
+        let file = pass
+            .create_file(root, &Ext4Name::new(b"last")?, metadata)?
+            .id();
+        let node = pass.node(NodeId::File(file))?;
+        let donor = if file == *third { *again } else { *third };
+        pass.set_repeated_xattr(
+            node,
+            policy.clone(),
+            XattrValue::new(&POLICY)?,
+            Some(NodeId::File(donor)),
+        )?;
+        Ok(file)
+    })?;
+    assert_eq!(external_block(&fixture, last)?.1, 1);
+    Ok(())
+}
+
 #[test]
 fn user_xattr_values_remain_opaque_through_metadata_and_content_mutation() -> Result<()> {
     let mut fixture = Fixture::new()?;

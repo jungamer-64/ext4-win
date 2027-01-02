@@ -124,7 +124,7 @@ impl MutationResolvePass<'_, '_, '_> {
             set.public_mut().insert(name, value)?;
             let width = usize::try_from(pass.mutation.volume.superblock.block_size().bytes())
                 .map_err(|_| Error::ArithmeticOverflow)?;
-            match xattr_storage::XattrStoragePlan::for_inode(
+            match xattr_storage::XattrLayout::for_inode(
                 &set,
                 raw.inline_xattr_region()?.len(),
                 width,
@@ -154,7 +154,7 @@ impl MutationResolvePass<'_, '_, '_> {
         self.edit(|pass| {
             let user_store = name.namespace() == XattrNamespace::User;
             pass.mutation
-                .update_xattrs(node, pass.now, user_store, |set| {
+                .update_xattrs(node, pass.now, user_store, None, |set| {
                     let kind = AclKind::of(&name);
                     if kind.is_some() && AclKind::is_absent_value(&value) {
                         set.remove(&name)?;
@@ -173,6 +173,37 @@ impl MutationResolvePass<'_, '_, '_> {
         })
     }
 
+    /// Sets an attribute whose exact value many inodes repeat. If it needs external storage and
+    /// `donor` already holds the same external table, both inodes reference one block.
+    ///
+    /// The donor is advice. A missing, retired, unequal or fully referenced donor leaves this
+    /// inode with its own block.
+    /// # Errors
+    /// Fails like `set_xattr`, or when an existing donor's record or block is malformed.
+    pub fn set_repeated_xattr(
+        &mut self,
+        node: TransactionNode,
+        name: XattrName,
+        value: XattrValue,
+        donor: Option<NodeId>,
+    ) -> Result<()> {
+        if AclKind::of(&name).is_some() {
+            return self.set_xattr(node, name, value);
+        }
+        self.edit(|pass| {
+            pass.mutation.update_xattrs(
+                node,
+                pass.now,
+                false,
+                donor.map(|donor| donor.inode()),
+                |set| {
+                    set.insert(name, value)?;
+                    Ok(XattrEdit::Store)
+                },
+            )
+        })
+    }
+
     /// Removes one ext4 extended attribute and returns its previous value if present.
     /// An absent name still goes through metadata validation and change-time staging.
     ///
@@ -186,14 +217,15 @@ impl MutationResolvePass<'_, '_, '_> {
     ) -> Result<Option<XattrValue>> {
         self.edit(|pass| {
             let mut removed = None;
-            pass.mutation.update_xattrs(node, pass.now, false, |set| {
-                removed = set.remove(name)?;
-                Ok(if removed.is_some() {
-                    XattrEdit::Store
-                } else {
-                    XattrEdit::Missing
-                })
-            })?;
+            pass.mutation
+                .update_xattrs(node, pass.now, false, None, |set| {
+                    removed = set.remove(name)?;
+                    Ok(if removed.is_some() {
+                        XattrEdit::Store
+                    } else {
+                        XattrEdit::Missing
+                    })
+                })?;
             Ok(removed)
         })
     }
@@ -375,6 +407,7 @@ impl MetadataMutation<'_, '_> {
         node: TransactionNode,
         now: Ext4Timestamp,
         user_store: bool,
+        donor: Option<InodeId>,
         update: impl FnOnce(&mut XattrSet) -> Result<XattrEdit>,
     ) -> Result<()> {
         self.require_xattr_mutation()?;
@@ -441,7 +474,7 @@ impl MetadataMutation<'_, '_> {
             } else {
                 XattrBodyWrite::Buffered
             };
-            self.store_xattr_set_with_body(&mut raw_inode, set, write)?;
+            self.store_xattr_set_with_body(&mut raw_inode, set, write, donor)?;
         }
         raw_inode.touch_metadata(now)?;
         self.inode_updates.finish_edit(edit, raw_inode.into())?;
@@ -482,7 +515,7 @@ impl MetadataMutation<'_, '_> {
         }
         // Neither local placement can hold any of these values. The unchanged entry
         // headers already fit this body, so the first admissible plan must retain it.
-        let _plan = xattr_storage::XattrStoragePlan::for_inode(set, body.len(), width, values)?;
+        let _plan = xattr_storage::XattrLayout::for_inode(set, body.len(), width, values)?;
         Ok(true)
     }
 
@@ -499,7 +532,7 @@ impl MetadataMutation<'_, '_> {
         inline: Option<InlinePayloadUpdate>,
     ) -> Result<()> {
         let write = inline.map_or(XattrBodyWrite::Buffered, XattrBodyWrite::Payload);
-        self.store_xattr_set_with_body(raw_inode, set, write)
+        self.store_xattr_set_with_body(raw_inode, set, write, None)
     }
 
     /// Plans and binds the attribute set for the chosen private destination.
@@ -510,6 +543,7 @@ impl MetadataMutation<'_, '_> {
         raw_inode: &mut LiveInodeRecord,
         mut set: InodeXattrSet,
         write: XattrBodyWrite,
+        donor: Option<InodeId>,
     ) -> Result<()> {
         let previous = if matches!(
             write,
@@ -543,16 +577,15 @@ impl MetadataMutation<'_, '_> {
         let width = usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?;
         let values = self.volume.superblock.attribute_value_storage();
         let body_capacity = raw_inode.writable_inline_xattr_region()?.len();
-        let plan =
-            match xattr_storage::XattrStoragePlan::for_inode(&set, body_capacity, width, values) {
-                Ok(plan) => plan,
-                Err(Error::NoSpace) if !matches!(write, XattrBodyWrite::Payload(_)) => {
-                    self.convert_inline_for_xattr_growth(raw_inode, &mut set)?;
-                    xattr_storage::XattrStoragePlan::for_inode(&set, body_capacity, width, values)?
-                }
-                Err(error) => return Err(error),
-            };
-        self.apply_xattr_storage_plan(raw_inode, previous, plan, write)?;
+        let plan = match xattr_storage::XattrLayout::for_inode(&set, body_capacity, width, values) {
+            Ok(plan) => plan,
+            Err(Error::NoSpace) if !matches!(write, XattrBodyWrite::Payload(_)) => {
+                self.convert_inline_for_xattr_growth(raw_inode, &mut set)?;
+                xattr_storage::XattrLayout::for_inode(&set, body_capacity, width, values)?
+            }
+            Err(error) => return Err(error),
+        };
+        self.apply_xattr_layout(raw_inode, previous, plan, write, donor)?;
         drop(set);
         self.refresh_xattr_allocation_size(raw_inode)
     }
@@ -564,11 +597,17 @@ impl MetadataMutation<'_, '_> {
     pub(super) fn apply_planned_inline_file_xattrs(
         &mut self,
         raw_inode: &mut LiveInodeRecord,
-        plan: xattr_storage::XattrStoragePlan<'_>,
+        layout: xattr_storage::XattrLayout<'_>,
         inline: InlinePayloadUpdate,
     ) -> Result<()> {
         let previous = Self::previous_xattr_storage(raw_inode)?;
-        self.apply_xattr_storage_plan(raw_inode, previous, plan, XattrBodyWrite::Payload(inline))
+        self.apply_xattr_layout(
+            raw_inode,
+            previous,
+            layout,
+            XattrBodyWrite::Payload(inline),
+            None,
+        )
     }
 
     /// Validates and collects the references released after an xattr layout is bound.
@@ -591,56 +630,139 @@ impl MetadataMutation<'_, '_> {
     /// Binds a layout and replaces its storage without refreshing the allocation charge.
     /// # Errors
     /// Returns allocation, reference, encoding, or inode storage failures.
-    fn apply_xattr_storage_plan(
+    fn apply_xattr_layout(
         &mut self,
         raw_inode: &mut LiveInodeRecord,
         previous: PreviousXattrStorage,
-        plan: xattr_storage::XattrStoragePlan<'_>,
+        layout: xattr_storage::XattrLayout<'_>,
         write: XattrBodyWrite,
+        donor: Option<InodeId>,
     ) -> Result<()> {
         let PreviousXattrStorage {
             block: old_block,
             inline: old_inline,
         } = previous;
-        let bound = plan.bind(|value| self.create_attribute_value(value))?;
+        let body = layout
+            .body
+            .bind(|value| self.create_attribute_value(value))?;
+        let external = layout
+            .block
+            .map(|plan| plan.bind(|value| self.create_attribute_value(value)))
+            .transpose()?;
         let no_old_backing = old_block.is_none() && old_inline.is_empty();
         for reference in old_inline {
             self.release_attribute_value(reference)?;
         }
-        match bound.placement() {
-            xattr_storage::XattrValuePlacement::InInode => {
-                if matches!(write, XattrBodyWrite::StagedUser { .. }) && no_old_backing {
-                    // Only the working copy is writable; the slot still owns its predecessor.
-                    let record = &mut *raw_inode;
-                    if bound.try_write_user_inline(move || record.writable_inline_xattr_region())? {
-                        return raw_inode.set_xattr_block(None);
-                    }
-                }
-                let bytes = bound.inline_bytes()?;
-                match write {
-                    XattrBodyWrite::Payload(update) => {
-                        raw_inode.replace_inline_payload(update, &bytes)?
-                    }
-                    _ => memory::copy_exact(raw_inode.writable_inline_xattr_region()?, &bytes)?,
-                }
-                if let Some(block) = old_block {
-                    self.release_xattr_block_ref(block)?;
-                }
-                raw_inode.set_xattr_block(None)?;
-            }
-            xattr_storage::XattrValuePlacement::ExternalBlock => {
-                let block = if let Some(block) = old_block {
-                    self.xattr_block_for_replacement(block)?
-                } else {
-                    self.allocate_cluster()?
-                };
-                let bytes = bound.external_bytes(block, &self.volume.superblock)?;
-                self.xattr_updates.stage(block, bytes)?;
-                raw_inode.clear_inline_xattr_region()?;
-                raw_inode.set_xattr_block(Some(block))?;
+        if external.is_none()
+            && matches!(write, XattrBodyWrite::StagedUser { .. })
+            && no_old_backing
+        {
+            // Only the working copy is writable; the slot still owns its predecessor.
+            let record = &mut *raw_inode;
+            if body.try_write_user_inline(move || record.writable_inline_xattr_region())? {
+                return raw_inode.set_xattr_block(None);
             }
         }
-        Ok(())
+        let bytes = body.inline_bytes()?;
+        match write {
+            XattrBodyWrite::Payload(update) => raw_inode.replace_inline_payload(update, &bytes)?,
+            XattrBodyWrite::Buffered | XattrBodyWrite::StagedUser { .. } => {
+                memory::copy_exact(raw_inode.writable_inline_xattr_region()?, &bytes)?
+            }
+        }
+        let block = match (external, old_block) {
+            (Some(table), old) => {
+                let donor = donor.filter(|donor| *donor != raw_inode.id());
+                Some(self.place_external_table(&table, old, donor)?)
+            }
+            (None, Some(block)) => {
+                self.release_xattr_block_ref(block)?;
+                None
+            }
+            (None, None) => None,
+        };
+        raw_inode.set_xattr_block(block)
+    }
+
+    /// Selects the block that holds an external table and transfers this inode's reference to it.
+    /// An unchanged table keeps its block, including a block that other inodes reference.
+    /// # Errors
+    /// Propagates block reads, validation, allocation, encoding and reference failures.
+    fn place_external_table(
+        &mut self,
+        table: &xattr_storage::BoundXattrs<'_>,
+        old: Option<BlockAddress>,
+        donor: Option<InodeId>,
+    ) -> Result<BlockAddress> {
+        // A value inode belongs to one table, so only local tables can be equal.
+        if table.is_local() {
+            if let Some(block) = old {
+                let bytes = self.xattr_block_bytes(block)?;
+                if table.matches_external(&bytes, block, &self.volume.superblock)? {
+                    return Ok(block);
+                }
+            }
+            if let Some(donor) = donor
+                && let Some(block) = self.reference_donor_block(table, donor)?
+            {
+                if let Some(old) = old {
+                    self.release_xattr_block_ref(old)?;
+                }
+                return Ok(block);
+            }
+        }
+        let block = match old {
+            Some(block) => self.xattr_block_for_replacement(block)?,
+            None => self.allocate_cluster()?,
+        };
+        let bytes = table.external_bytes(block, &self.volume.superblock)?;
+        self.xattr_updates.stage(block, bytes)?;
+        Ok(block)
+    }
+
+    /// Adds one reference to a live donor's external block if it holds exactly this table.
+    /// The donor's own pointer proves that the block still stores attributes.
+    /// # Errors
+    /// Propagates inode, block, checksum and reference-count failures of an allocated donor.
+    fn reference_donor_block(
+        &mut self,
+        table: &xattr_storage::BoundXattrs<'_>,
+        donor: InodeId,
+    ) -> Result<Option<BlockAddress>> {
+        let block = match self.inode_updates.find(donor) {
+            Some(StagedInodeRecord::Live(record)) => record.xattr_block()?,
+            Some(_) => None,
+            None => match self.volume.read_allocated_inode_record(donor)? {
+                Some(raw) if !raw.flags()?.is_attribute_value() => raw.xattr_block()?,
+                _ => None,
+            },
+        };
+        let Some(block) = block else {
+            return Ok(None);
+        };
+        let mut bytes = self.xattr_block_bytes(block)?;
+        // The parse authenticates the donor's image before its bytes are compared or rewritten.
+        drop(xattr_storage::parse_external_xattr_block(
+            &bytes,
+            block,
+            &self.volume.superblock,
+        )?);
+        let references = xattr_storage::external_xattr_refcount(&bytes)?;
+        if references >= xattr_storage::MAXIMUM_BLOCK_REFERENCES
+            || !table.matches_external(&bytes, block, &self.volume.superblock)?
+        {
+            return Ok(None);
+        }
+        let cluster = self.volume.superblock.cluster_of_block(block)?;
+        self.record_cluster_reference_delta(cluster, 1)?;
+        xattr_storage::set_external_xattr_refcount(
+            &mut bytes,
+            block,
+            &self.volume.superblock,
+            references.checked_add(1).ok_or(Error::ArithmeticOverflow)?,
+        )?;
+        self.xattr_updates.stage(block, bytes)?;
+        Ok(Some(block))
     }
 
     /// Prepares the destination block for a replacement external xattr image.

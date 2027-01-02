@@ -314,7 +314,7 @@ impl MetadataMutation<'_, '_> {
         }
         let tail = payload.get(60..).unwrap_or_default();
         set.replace_inline_data_bytes(tail)?;
-        let plan = match xattr_storage::XattrStoragePlan::for_inode(
+        let plan = match xattr_storage::XattrLayout::for_inode(
             &set,
             capacity,
             usize::try_from(self.volume.superblock.block_size().bytes())
