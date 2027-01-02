@@ -475,15 +475,16 @@ impl CreatePathName {
         }
     }
 
-    /// Splits the syntactic root prefix from the component payload.
-    fn split_rooting(mut units: &[u16]) -> (CreateNameRooting, &[u16]) {
-        if !units.starts_with(&[UTF16_BACKSLASH]) {
-            return (CreateNameRooting::Relative, units);
+    /// Splits the syntactic root prefix from the component payload. Windows forgives one repeated
+    /// separator there; a further one stays and makes the first component empty.
+    fn split_rooting(units: &[u16]) -> (CreateNameRooting, &[u16]) {
+        match units.strip_prefix(&[UTF16_BACKSLASH]) {
+            Some(rest) => (
+                CreateNameRooting::Absolute,
+                rest.strip_prefix(&[UTF16_BACKSLASH]).unwrap_or(rest),
+            ),
+            None => (CreateNameRooting::Relative, units),
         }
-        while let Some(rest) = units.strip_prefix(&[UTF16_BACKSLASH]) {
-            units = rest;
-        }
-        (CreateNameRooting::Absolute, units)
     }
 }
 
@@ -1383,6 +1384,27 @@ mod tests {
             assert_eq!(root.rooting(), CreateNameRooting::Absolute);
             assert!(root.components().is_empty());
             assert!(!root.is_direct_volume_open());
+        }
+    }
+
+    #[test]
+    fn create_path_name_forgives_one_repeated_root_separator() {
+        let file = CreatePathName::decode(&[UTF16_BACKSLASH, u16::from(b'f')]);
+        assert!(file.is_ok());
+        assert_eq!(
+            CreatePathName::decode(&[UTF16_BACKSLASH, UTF16_BACKSLASH, u16::from(b'f')]),
+            file
+        );
+        for units in [
+            &[UTF16_BACKSLASH, UTF16_BACKSLASH, UTF16_BACKSLASH][..],
+            &[
+                UTF16_BACKSLASH,
+                UTF16_BACKSLASH,
+                UTF16_BACKSLASH,
+                u16::from(b'f'),
+            ],
+        ] {
+            assert_eq!(CreatePathName::decode(units), Err(DriverError::InvalidName));
         }
     }
 
