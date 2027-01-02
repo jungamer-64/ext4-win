@@ -172,7 +172,11 @@ const COMPAT_HAS_JOURNAL: u32 = 0x0004;
 const COMPAT_EXT_ATTR: u32 = 0x0008;
 const COMPAT_RESIZE_INODE: u32 = 0x0010;
 const COMPAT_DIR_INDEX: u32 = 0x0020;
+/// The superblock names the groups that carry backup metadata.
+const COMPAT_SPARSE_SUPER2: u32 = 0x0200;
 const COMPAT_FAST_COMMIT: u32 = 0x0400;
+/// Forbids changing the UUID or inode numbers, which no operation of this crate does.
+const COMPAT_STABLE_INODES: u32 = 0x0800;
 const COMPAT_ORPHAN_FILE: u32 = 0x1000;
 
 // Incompatible feature bits affect core interpretation and must be accepted or
@@ -1289,11 +1293,35 @@ impl ClusterGeometry {
 
 /// Superblock copy placement selected by sparse-super feature bits.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum SparseSuperblockLayout {
+pub(crate) enum BackupPlacement {
     /// Every block group carries backup metadata.
-    FullCopies,
+    EveryGroup,
     /// Only group zero, one, and powers of three, five, or seven carry backups.
-    SparseCopies,
+    SparseGroups,
+    /// Besides the primary in group zero, only these groups carry backups. An unused entry is
+    /// zero.
+    ChosenGroups([BlockGroupId; 2]),
+}
+
+impl BackupPlacement {
+    /// Decodes the placement. The chosen groups take precedence over the computed ones.
+    /// # Errors
+    /// Returns an error for a truncated backup group list.
+    fn parse(raw: &[u8], features: FeatureSet) -> Result<Self> {
+        if features.declared.compatible.bits() & COMPAT_SPARSE_SUPER2 != 0 {
+            return Ok(Self::ChosenGroups([
+                BlockGroupId::from_u32(le_u32(raw, disk_offset(0x24C))?),
+                BlockGroupId::from_u32(le_u32(raw, disk_offset(0x250))?),
+            ]));
+        }
+        Ok(
+            if features.declared.read_only_compatible.bits() & RO_COMPAT_SPARSE_SUPER != 0 {
+                Self::SparseGroups
+            } else {
+                Self::EveryGroup
+            },
+        )
+    }
 }
 
 /// Directory indexing capability selected by compatible feature bits.
@@ -1529,6 +1557,8 @@ impl FeatureSet {
                     | COMPAT_EXT_ATTR
                     | COMPAT_RESIZE_INODE
                     | COMPAT_DIR_INDEX
+                    | COMPAT_SPARSE_SUPER2
+                    | COMPAT_STABLE_INODES
                     | COMPAT_ORPHAN_FILE)
                 != 0
         {
@@ -1622,15 +1652,6 @@ impl FeatureSet {
             BlockGroupDescriptorLayout::SixtyFourBit
         } else {
             BlockGroupDescriptorLayout::Standard32
-        }
-    }
-
-    /// Returns the sparse-superblock layout.
-    pub(crate) const fn sparse_superblock_layout(self) -> SparseSuperblockLayout {
-        if self.declared.read_only_compatible.bits() & RO_COMPAT_SPARSE_SUPER != 0 {
-            SparseSuperblockLayout::SparseCopies
-        } else {
-            SparseSuperblockLayout::FullCopies
         }
     }
 
@@ -1808,6 +1829,8 @@ pub struct Superblock {
     blocks_per_group: BlocksPerGroup,
     /// Expansion blocks reserved after each primary or backup descriptor table.
     reserved_gdt_blocks: ReservedGdtBlockCount,
+    /// Groups that carry a superblock and descriptor-table copy.
+    backup_placement: BackupPlacement,
     /// Allocation clusters assigned to each block group.
     clusters_per_group: ClustersPerGroup,
     /// Inodes assigned to each block group.
@@ -2097,6 +2120,7 @@ impl Superblock {
             && self.first_data_block == other.first_data_block
             && self.blocks_per_group == other.blocks_per_group
             && self.reserved_gdt_blocks == other.reserved_gdt_blocks
+            && self.backup_placement == other.backup_placement
             && self.clusters_per_group == other.clusters_per_group
             && self.inodes_per_group == other.inodes_per_group
             && self.inode_size == other.inode_size
@@ -2461,6 +2485,7 @@ impl Superblock {
             first_data_block,
             blocks_per_group,
             reserved_gdt_blocks,
+            backup_placement: BackupPlacement::parse(raw, features)?,
             clusters_per_group: geometry.clusters_per_group,
             inodes_per_group,
             inode_size,
@@ -2823,9 +2848,9 @@ impl Superblock {
         self.features.descriptor_checksum()
     }
 
-    /// Returns the sparse-superblock layout.
-    pub(crate) const fn sparse_superblock_layout(self) -> SparseSuperblockLayout {
-        self.features.sparse_superblock_layout()
+    /// Returns which groups carry a superblock and descriptor-table copy.
+    pub(crate) const fn backup_placement(self) -> BackupPlacement {
+        self.backup_placement
     }
 
     /// Returns the journal recovery state.

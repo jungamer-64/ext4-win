@@ -6,7 +6,7 @@ use crate::disk::storage::{OperationDevice, StorageTranscript};
 use crate::disk_format::group::BlockGroupDescriptor;
 use crate::disk_format::inode::InodeId;
 use crate::disk_format::superblock::{
-    BlockGroupId, ClusterAddress, FreeSpace, SparseSuperblockLayout, Superblock,
+    BackupPlacement, BlockGroupId, ClusterAddress, FreeSpace, Superblock,
 };
 use crate::error::{Error, Result};
 use crate::memory;
@@ -790,15 +790,15 @@ pub(super) fn group_start_block(
 /// Returns whether a group carries a superblock and descriptor-table copy.
 pub(super) fn group_has_superblock(superblock: &Superblock, group: BlockGroupId) -> bool {
     let value = group.as_u32();
-    match superblock.sparse_superblock_layout() {
-        SparseSuperblockLayout::FullCopies => true,
-        SparseSuperblockLayout::SparseCopies => {
-            value == 0
-                || value == 1
-                || is_power_of(value, 3)
-                || is_power_of(value, 5)
-                || is_power_of(value, 7)
+    if value == 0 {
+        return true;
+    }
+    match superblock.backup_placement() {
+        BackupPlacement::EveryGroup => true,
+        BackupPlacement::SparseGroups => {
+            value == 1 || is_power_of(value, 3) || is_power_of(value, 5) || is_power_of(value, 7)
         }
+        BackupPlacement::ChosenGroups(groups) => groups.contains(&group),
     }
 }
 
@@ -876,13 +876,62 @@ pub(super) fn round_up_div(value: u64, divisor: u64) -> Result<u64> {
 )]
 mod tests {
     use alloc::vec;
+    use alloc::vec::Vec;
 
     use super::{
-        free_bitmap_bits, free_bitmap_runs, parse_resize_pointer_block, reserve_bitmap_padding,
+        free_bitmap_bits, free_bitmap_runs, group_has_superblock, parse_resize_pointer_block,
+        reserve_bitmap_padding,
     };
     use crate::disk::block::BlockAddress;
-    use crate::disk::endian::{DiskOffset, put_le_u32};
-    use crate::error::Error;
+    use crate::disk::endian::{DiskOffset, put_le_u16, put_le_u32};
+    use crate::disk_format::superblock::{BlockGroupId, Superblock};
+    use crate::error::{Error, Result};
+
+    /// Lists the groups with metadata copies in an independently encoded ten-group filesystem.
+    /// # Errors
+    /// Returns field encoding or superblock admission failures.
+    fn backup_groups(compat: u32, ro_compat: u32, chosen: [u32; 2]) -> Result<Vec<u32>> {
+        let mut primary = [0_u8; 1024];
+        for (offset, value) in [
+            (0, 1280),
+            (4, 81_921),
+            (20, 1),
+            (32, 8192),
+            (36, 8192),
+            (40, 128),
+            (76, 1),
+            (84, 11),
+            (92, 4 | compat),
+            (96, 0x42),
+            (100, ro_compat),
+            (224, 8),
+            (0x24c, chosen[0]),
+            (0x250, chosen[1]),
+        ] {
+            put_le_u32(&mut primary, DiskOffset::new(offset), value)?;
+        }
+        for (offset, value) in [(56, 0xef53), (58, 1), (88, 256)] {
+            put_le_u16(&mut primary, DiskOffset::new(offset), value)?;
+        }
+        let superblock = Superblock::parse_read_write(&primary)?;
+        Ok((0..superblock.block_group_count().as_u32())
+            .filter(|&group| group_has_superblock(&superblock, BlockGroupId::from_u32(group)))
+            .collect())
+    }
+
+    #[test]
+    fn backup_placement_follows_the_declared_sparse_profile() {
+        for (compat, ro_compat, chosen, expected) in [
+            (0, 0, [2, 8], (0..10).collect()),
+            (0, 1, [2, 8], vec![0, 1, 3, 5, 7, 9]),
+            (0x200, 1, [2, 8], vec![0, 2, 8]),
+            (0x200, 0, [1, 0], vec![0, 1]),
+            (0x200, 1, [0, 0], vec![0]),
+            (0x800, 1, [0, 0], vec![0, 1, 3, 5, 7, 9]),
+        ] {
+            assert_eq!(backup_groups(compat, ro_compat, chosen), Ok(expected));
+        }
+    }
 
     #[test]
     fn free_bits_skip_occupied_words_and_ignore_group_padding() {
