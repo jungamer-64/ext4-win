@@ -1378,7 +1378,7 @@ impl<'value> XattrLayout<'value> {
                     )
                 })
                 .ok_or(Error::NoSpace)?;
-            moved.try_push(kept.remove(index))?;
+            moved.try_push(kept.try_remove_at(index)?)?;
         }
         crate::order::heap_sort_by(&mut moved, |left, right| left.key.cmp_disk(&right.key))?;
         if XattrStoragePlan::local_charge(&moved, ExternalBlock)? > align_down(block) {

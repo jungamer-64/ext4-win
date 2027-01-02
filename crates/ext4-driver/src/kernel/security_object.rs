@@ -167,6 +167,14 @@ mod native {
         Ok(NtDescriptor::parse(bytes)?)
     }
 
+    /// Rights that the generic bits of a file's entries stand for.
+    fn file_mapping() -> wdk_sys::PGENERIC_MAPPING {
+        unsafe {
+            // SAFETY: The routine only returns the address of immutable kernel storage.
+            ffi::IoGetFileObjectGenericMapping()
+        }
+    }
+
     /// Assigns a descriptor and releases the native allocation.
     /// # Errors
     /// Preserves the native status and reports copy failure.
@@ -189,7 +197,7 @@ mod native {
                 u8::from(directory),
                 flags,
                 subject,
-                ffi::IoGetFileObjectGenericMapping(),
+                file_mapping(),
                 wdk_sys::_POOL_TYPE::PagedPool,
             )
         })?;
@@ -223,7 +231,7 @@ mod native {
                 &raw mut object,
                 flags,
                 wdk_sys::_POOL_TYPE::PagedPool,
-                ffi::IoGetFileObjectGenericMapping(),
+                file_mapping(),
             )
         })?;
         let result = adopt(object);
@@ -336,12 +344,15 @@ mod native {
     /// # Errors
     /// Reports allocation failure or a rejected image.
     fn adopt(mut object: *mut c_void) -> DriverResult<NtDescriptor> {
+        let length = unsafe {
+            // SAFETY: The security runtime returned a complete descriptor.
+            RtlLengthSecurityDescriptor(object)
+        };
         let bytes = unsafe {
-            // SAFETY: The security runtime returned a complete descriptor of this length.
+            // SAFETY: The reported length covers the initialized allocation.
             core::slice::from_raw_parts(
                 object.cast::<u8>(),
-                usize::try_from(RtlLengthSecurityDescriptor(object))
-                    .map_err(|_| DriverError::InvalidBufferSize)?,
+                usize::try_from(length).map_err(|_| DriverError::InvalidBufferSize)?,
             )
         };
         let result = NtDescriptor::parse(bytes);
@@ -548,15 +559,18 @@ mod tests {
     fn parse(sddl: &str) -> io::Result<(*mut c_void, Vec<u8>)> {
         let text: Vec<u16> = sddl.encode_utf16().chain([0]).collect();
         let (mut image, mut size) = (core::ptr::null_mut(), 0);
-        let bytes = unsafe {
-            // SAFETY: The text is terminated and the successful conversion initializes `size`
-            // bytes of an allocation that the test never frees.
-            succeeded(ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        succeeded(unsafe {
+            // SAFETY: The text is terminated and both outputs are locals.
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 text.as_ptr(),
                 1,
                 &raw mut image,
                 &raw mut size,
-            ))?;
+            )
+        })?;
+        let bytes = unsafe {
+            // SAFETY: The successful conversion initialized `size` bytes of an allocation that
+            // the test never frees.
             core::slice::from_raw_parts(
                 image.cast::<u8>(),
                 usize::try_from(size).map_err(io::Error::other)?,
@@ -570,16 +584,19 @@ mod tests {
     /// Returns the printer failure.
     fn print(descriptor: &NtDescriptor, information: u32) -> io::Result<String> {
         let (mut text, mut length) = (core::ptr::null_mut(), 0);
-        let units = unsafe {
-            // SAFETY: The descriptor owns an aligned validated image. The successful conversion
-            // initializes `length` units of an allocation that the test never frees.
-            succeeded(ConvertSecurityDescriptorToStringSecurityDescriptorW(
+        succeeded(unsafe {
+            // SAFETY: The descriptor owns an aligned validated image and both outputs are locals.
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
                 descriptor.bytes().as_ptr().cast(),
                 1,
                 information,
                 &raw mut text,
                 &raw mut length,
-            ))?;
+            )
+        })?;
+        let units = unsafe {
+            // SAFETY: The successful conversion initialized `length` units of an allocation that
+            // the test never frees.
             core::slice::from_raw_parts(text, usize::try_from(length).map_err(io::Error::other)?)
         };
         Ok(String::from(
@@ -618,29 +635,35 @@ mod tests {
             descriptor: explicit,
             inherit: 0,
         };
-        unsafe {
-            // SAFETY: The path is terminated; the attributes and descriptor outlive the calls and
-            // a successful file creation transfers one handle, closed here.
-            if directory {
-                succeeded(CreateDirectoryW(path.as_ptr(), &raw const attributes))
-            } else {
-                let handle = CreateFileW(
-                    path.as_ptr(),
-                    0x8000_0000,
-                    7,
-                    &raw const attributes,
-                    1,
-                    0x80,
-                    core::ptr::null_mut(),
-                );
-                if handle.addr() == usize::MAX {
-                    return Err(io::Error::last_os_error());
-                }
-                succeeded(CloseHandle(handle))
-            }
+        if directory {
+            return succeeded(unsafe {
+                // SAFETY: The path is terminated; the attributes and descriptor outlive the call.
+                CreateDirectoryW(path.as_ptr(), &raw const attributes)
+            });
         }
+        let handle = unsafe {
+            // SAFETY: The path is terminated; the attributes and descriptor outlive the call.
+            CreateFileW(
+                path.as_ptr(),
+                0x8000_0000,
+                7,
+                &raw const attributes,
+                1,
+                0x80,
+                core::ptr::null_mut(),
+            )
+        };
+        if handle.addr() == usize::MAX {
+            return Err(io::Error::last_os_error());
+        }
+        succeeded(unsafe {
+            // SAFETY: The successful creation transferred this handle exactly once.
+            CloseHandle(handle)
+        })
     }
 
+    /// # Errors
+    /// Returns fixture and native reference failures.
     #[test]
     fn inheritance_and_modification_match_ntfs() -> io::Result<()> {
         // A refusal is compared like any other result.

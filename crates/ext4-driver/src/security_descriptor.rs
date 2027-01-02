@@ -201,11 +201,16 @@ impl SecurityDescriptorRef<'_> {
         let (access, map) = match self.policy {
             DescriptorPolicy::Posix { access, map } => (access, map),
             DescriptorPolicy::Nt => {
-                return Ok(unsafe {
-                    // SAFETY: The caller's subject contract covers both single checks.
+                let own = unsafe {
+                    // SAFETY: The caller's subject contract covers this single check.
                     child.permits(subject, wdk_sys::DELETE)?
-                        || self.permits(subject, wdk_sys::FILE_DELETE_CHILD)?
-                });
+                };
+                return Ok(own
+                    || unsafe {
+                        // SAFETY: The first check released its lock and the caller still owns
+                        // the captured subject.
+                        self.permits(subject, wdk_sys::FILE_DELETE_CHILD)?
+                    });
             }
         };
         if !unsafe {

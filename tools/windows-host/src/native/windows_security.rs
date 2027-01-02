@@ -2,13 +2,13 @@
 //! descriptors. Every expectation holds on NTFS, which serves as the reference.
 
 use super::{identity, wide};
+use core::ptr;
 use std::{
     fs::{self, OpenOptions},
     io::{self, Read as _, Write as _},
     os::windows::{fs::OpenOptionsExt as _, io::FromRawHandle as _},
     path::{Path, PathBuf},
     process::Command,
-    ptr,
 };
 use windows_sys::Win32::{
     Foundation::{
@@ -373,12 +373,15 @@ fn propagate_dacl(path: &Path, sddl: &str) -> io::Result<()> {
     let descriptor = Descriptor::parse(sddl)?;
     let path = wide(path.as_os_str())?;
     let (mut present, mut list, mut defaulted) = (0, ptr::null_mut(), 0);
+    let found = unsafe {
+        // SAFETY: The owned descriptor is valid and every output is a writable local.
+        GetSecurityDescriptorDacl(descriptor.0, &mut present, &mut list, &mut defaulted)
+    };
+    if found == 0 {
+        return Err(io::Error::last_os_error());
+    }
     let status = unsafe {
-        // SAFETY: The owned descriptor retains the returned list through the update, and every
-        // output is a writable local.
-        if GetSecurityDescriptorDacl(descriptor.0, &mut present, &mut list, &mut defaulted) == 0 {
-            return Err(io::Error::last_os_error());
-        }
+        // SAFETY: The path is terminated and the owned descriptor retains the list.
         SetNamedSecurityInfoW(
             path.as_ptr(),
             SE_FILE_OBJECT,
@@ -434,14 +437,11 @@ fn create_with_descriptor(path: &Path, sddl: &str) -> io::Result<()> {
 /// Returns native query or conversion failure.
 fn dacl(path: &Path) -> io::Result<String> {
     let bytes = identity::file_security(path)?;
-    let mut words = vec![0_u32; bytes.len().div_ceil(4)];
-    for (word, chunk) in words.iter_mut().zip(bytes.chunks(4)) {
-        let mut value = [0; 4];
-        for (target, byte) in value.iter_mut().zip(chunk) {
-            *target = *byte;
-        }
-        *word = u32::from_le_bytes(value);
+    let (words, rest) = bytes.as_chunks::<4>();
+    if !rest.is_empty() {
+        return Err(io::Error::other("a descriptor ends inside a DWORD"));
     }
+    let words: Vec<u32> = words.iter().map(|word| u32::from_le_bytes(*word)).collect();
     let (mut text, mut length) = (ptr::null_mut(), 0);
     let converted = unsafe {
         // SAFETY: The aligned copy holds the complete descriptor and both outputs are locals.
@@ -484,6 +484,8 @@ fn require_dacl(path: &Path, expected: &str) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// # Errors
+    /// Returns fixture failure or the first decision in which NTFS differs.
     #[test]
     fn ntfs_satisfies_the_windows_security_contract() -> std::io::Result<()> {
         let directory = std::env::temp_dir().join(format!("ext4win-nt-{}", std::process::id()));

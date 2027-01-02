@@ -40,19 +40,19 @@ unsafe extern "system" {
 fn sddl(descriptor: &NtDescriptor) -> DriverResult<String> {
     let mut text = core::ptr::null_mut();
     let mut length = 0;
+    let converted = unsafe {
+        // SAFETY: The descriptor owns a complete aligned image and both outputs are locals.
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor.bytes().as_ptr().cast(),
+            1,
+            7,
+            &raw mut text,
+            &raw mut length,
+        )
+    };
+    assert_ne!(converted, 0);
     let units = unsafe {
-        // SAFETY: The descriptor owns a complete aligned image; both outputs are locals and the
-        // successful conversion initializes `length` units.
-        assert_ne!(
-            ConvertSecurityDescriptorToStringSecurityDescriptorW(
-                descriptor.bytes().as_ptr().cast(),
-                1,
-                7,
-                &raw mut text,
-                &raw mut length,
-            ),
-            0
-        );
+        // SAFETY: The successful conversion initialized `length` units.
         core::slice::from_raw_parts(
             text,
             usize::try_from(length).map_err(|_| DriverError::InvalidBufferSize)?,
@@ -72,18 +72,18 @@ fn descriptor(sddl: &str) -> DriverResult<NtDescriptor> {
     let text: alloc::vec::Vec<u16> = sddl.encode_utf16().chain([0]).collect();
     let mut image = core::ptr::null_mut();
     let mut size = 0;
+    let converted = unsafe {
+        // SAFETY: The text is terminated and both outputs are locals.
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            text.as_ptr(),
+            1,
+            &raw mut image,
+            &raw mut size,
+        )
+    };
+    assert_ne!(converted, 0);
     let bytes = unsafe {
-        // SAFETY: The text is terminated, both outputs are locals and the successful conversion
-        // initializes `size` bytes.
-        assert_ne!(
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                text.as_ptr(),
-                1,
-                &raw mut image,
-                &raw mut size,
-            ),
-            0
-        );
+        // SAFETY: The successful conversion initialized `size` bytes.
         core::slice::from_raw_parts(
             image.cast::<u8>(),
             usize::try_from(size).map_err(|_| DriverError::InvalidBufferSize)?,

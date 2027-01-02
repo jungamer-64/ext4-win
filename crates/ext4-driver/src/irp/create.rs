@@ -841,15 +841,22 @@ impl CreateAccessState<'_> {
         kind: ext4_security::ChildKind,
     ) -> DriverResult<ext4_security::NtDescriptor> {
         #[cfg(not(test))]
-        unsafe {
-            // SAFETY: The I/O Manager captured any explicit descriptor into ACCESS_STATE, which
-            // this create IRP retains together with its unlocked subject.
-            crate::kernel::security_object::create(
-                directory,
-                self.access_state.as_ref().SecurityDescriptor,
-                kind == ext4_security::ChildKind::Directory,
-                self.subject_context(),
-            )
+        {
+            let explicit = unsafe {
+                // SAFETY: The active create IRP retains the non-null ACCESS_STATE for this view.
+                self.access_state.as_ref()
+            }
+            .SecurityDescriptor;
+            unsafe {
+                // SAFETY: The I/O Manager captured any explicit descriptor into ACCESS_STATE,
+                // which this create IRP retains together with its unlocked subject.
+                crate::kernel::security_object::create(
+                    directory,
+                    explicit,
+                    kind == ext4_security::ChildKind::Directory,
+                    self.subject_context(),
+                )
+            }
         }
         #[cfg(test)]
         {
