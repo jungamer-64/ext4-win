@@ -1,11 +1,12 @@
 //! Live observations of per-link DOS aliases through the Windows I/O boundary.
 
 use super::{
-    DirectoryQuery, FileHandle, NamespaceAccess, completed, directory_query, field,
-    file_information_query, identity, remove_namespace_link, single_name,
+    DirectoryQuery, FileHandle, NamespaceAccess, completed, directory_query, field, file_controls,
+    file_information_query, identity, open_namespace, remove_namespace_link, single_name,
 };
 use std::{ffi::OsStr, io, path::Path};
-use windows_sys::Wdk::Storage::FileSystem::FileNamesInformation;
+use windows_sys::Wdk::Storage::FileSystem::{FileNamesInformation, FileRenameInformationEx};
+use windows_sys::Win32::Foundation::{STATUS_OBJECT_NAME_COLLISION, STATUS_SUCCESS};
 use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES};
 
 /// Exercises alias opens, collision selection, wildcard matching, hard links and name tunneling.
@@ -25,7 +26,7 @@ pub fn verify_short_name_lifecycle(directory: &Path, access: NamespaceAccess) ->
 /// # Errors
 /// Returns native query, framing, encoding or handle release failure.
 fn alternate_name(path: &Path) -> io::Result<String> {
-    let file = FileHandle::open(path, FILE_READ_ATTRIBUTES, 0)?;
+    let file = FileHandle::open(path, FILE_READ_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS)?;
     let observed = (|| {
         let record = file_information_query(&file, 21, 64, 0)?;
         let length =
@@ -44,6 +45,102 @@ fn alternate_name(path: &Path) -> io::Result<String> {
         String::from_utf16(&units).map_err(io::Error::other)
     })();
     completed(observed, file.close())
+}
+
+/// Requires the last two components of an open handle's path in both name classes.
+/// # Errors
+/// Returns native query, framing or encoding failures, or a different spelling.
+fn require_opened_name(
+    file: &FileHandle,
+    opened: [&str; 2],
+    normalized: [&str; 2],
+) -> io::Result<()> {
+    for (class, expected) in [(9, opened), (48, normalized)] {
+        let record = file_information_query(file, class, 2_048, 0)?;
+        let (pairs, _) = record
+            .get(4..)
+            .ok_or_else(|| io::Error::other("path name payload missing"))?
+            .as_chunks::<2>();
+        let units: Vec<_> = pairs.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
+        let path = String::from_utf16(&units).map_err(io::Error::other)?;
+        let suffix = format!("\\{}\\{}", expected[0], expected[1]);
+        if !path.ends_with(&suffix) {
+            return Err(io::Error::other(format!(
+                "name class {class} returned {path}, expected a path ending in {suffix}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Requires a handle's path to spell each component as the open did, and the normalized path to
+/// use long names. Renaming the file through such a handle replaces its spelling by the new long
+/// name.
+///
+/// The caller supplies a writable directory on a filesystem that generates short names.
+/// # Errors
+/// Returns native I/O, a missing short name, a different spelling, or cleanup failure.
+pub fn verify_opened_names(directory: &Path, access: NamespaceAccess) -> io::Result<()> {
+    match access {
+        NamespaceAccess::Descriptor => opened_names(directory),
+        NamespaceAccess::RestorePrivilege => {
+            identity::with_restore_privilege(|| opened_names(directory))
+        }
+    }
+}
+
+/// Runs the opened-name cases in one disposable directory.
+/// # Errors
+/// Returns the first failed case and any cleanup failure.
+fn opened_names(directory: &Path) -> io::Result<()> {
+    const PARENT: &str = "opened name parent";
+    const LEAF: &str = "opened leaf document.text";
+    const RENAMED: &str = "renamed leaf document.text";
+    let parent = directory.join(PARENT);
+    let (leaf, renamed) = (parent.join(LEAF), parent.join(RENAMED));
+    std::fs::create_dir(&parent)?;
+    let result = (|| {
+        std::fs::write(&leaf, b"opened")?;
+        let parent_alias = alternate_name(&parent)?;
+        let leaf_alias = alternate_name(&leaf)?;
+        for spelling in [
+            [PARENT, LEAF],
+            [&*parent_alias, LEAF],
+            [PARENT, &*leaf_alias],
+            [&*parent_alias, &*leaf_alias],
+        ] {
+            // The stored case is reported, whatever case the caller used.
+            let path = directory
+                .join(spelling[0].to_ascii_lowercase())
+                .join(spelling[1].to_ascii_lowercase());
+            let file = FileHandle::open(&path, FILE_READ_ATTRIBUTES, 0)?;
+            completed(
+                require_opened_name(&file, spelling, [PARENT, LEAF]),
+                file.close(),
+            )?;
+        }
+        let file =
+            FileHandle::open_namespace_link(&directory.join(&parent_alias).join(&leaf_alias))?;
+        let observed = (|| {
+            let record = open_namespace::target_record(0, RENAMED.as_ref())?;
+            file_controls::set_information(
+                &file,
+                FileRenameInformationEx,
+                &record,
+                STATUS_SUCCESS,
+            )?;
+            require_opened_name(&file, [&*parent_alias, RENAMED], [PARENT, RENAMED])
+        })();
+        completed(observed, file.close())
+    })();
+    let cleanup = [&leaf, &renamed]
+        .into_iter()
+        .try_for_each(|path| match remove_namespace_link(path) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        })
+        .and_then(|()| std::fs::remove_dir(&parent));
+    completed(result, cleanup)
 }
 
 /// Captures Windows creation time independently from the alias record.
@@ -105,7 +202,6 @@ fn lifecycle(directory: &Path) -> io::Result<()> {
             eprintln!("short names: open hard link for alias assignment: {error}");
         })?;
         let assignment = (|| {
-            use windows_sys::Win32::Foundation::{STATUS_OBJECT_NAME_COLLISION, STATUS_SUCCESS};
             for (value, expected) in [
                 (&*second_alias, STATUS_OBJECT_NAME_COLLISION),
                 ("MYLINK.TXT", STATUS_SUCCESS),
@@ -120,7 +216,7 @@ fn lifecycle(directory: &Path) -> io::Result<()> {
                     .to_vec();
                 input.extend_from_slice(&bytes);
                 input.resize(input.len().max(8), 0);
-                super::file_controls::set_information(&link, 40, &input, expected)?;
+                file_controls::set_information(&link, 40, &input, expected)?;
                 if value.is_empty() {
                     file_information_query(&link, 21, 64, 0xc000_0034)?;
                 } else if expected == STATUS_SUCCESS && alternate_name(hardlink)? != value {

@@ -1,6 +1,9 @@
 //! Names whose last component Windows refuses, or accepts only for a directory.
 
-use super::{FileHandle, NamespaceAccess, completed, file_controls, identity, open_namespace};
+use super::{
+    FileHandle, NamespaceAccess, completed, file_controls, identity, open_namespace,
+    volume_at_mount,
+};
 use std::{
     ffi::OsString,
     fs::{self, OpenOptions},
@@ -17,7 +20,7 @@ use windows_sys::{
 const INVALID_LEAVES: [&str; 7] = ["a*b", "a?b", "a<b", "a|b", "a\"b", ".", ".."];
 
 /// Checks opens, creations, renames and links whose last component is malformed or is followed by
-/// a separator. The caller supplies a writable directory on the filesystem under test.
+/// a separator, and opens with repeated separators at the volume root. The caller supplies a writable directory on the filesystem under test.
 /// # Errors
 /// Returns native I/O, an unexpected outcome, or cleanup failure.
 pub fn verify_component_names(directory: &Path, access: NamespaceAccess) -> io::Result<()> {
@@ -73,10 +76,41 @@ fn scenario(directory: &Path) -> io::Result<()> {
     verbatim.push(directory);
     let root = PathBuf::from(verbatim).join("component-names");
     fs::create_dir(&root)?;
-    let result = trailing_separators(&root)
+    let result = root_separators(directory)
+        .and_then(|()| trailing_separators(&root))
         .and_then(|()| invalid_leaves(&root))
         .and_then(|()| relative_targets(&root));
     completed(result, fs::remove_dir_all(&root))
+}
+
+/// Windows forgives one repeated separator at the volume root and refuses further ones. The
+/// volume's own name keeps other filesystems on the mount path from parsing these separators.
+/// # Errors
+/// Returns a directory outside any mounted volume, native I/O or an unexpected outcome.
+fn root_separators(directory: &Path) -> io::Result<()> {
+    let (volume, relative) = directory
+        .ancestors()
+        .find_map(|mount| {
+            let volume = volume_at_mount(&extended(mount, r"\")).ok()?;
+            Some((volume, directory.strip_prefix(mount).ok()?))
+        })
+        .ok_or_else(|| io::Error::other("directory has no volume mount point"))?;
+    let named = |separators: &str| {
+        let mut path = OsString::from(volume.trim_end_matches('\\'));
+        path.push(separators);
+        path.push(relative);
+        fs::metadata(PathBuf::from(path))
+    };
+    for separators in [r"\", r"\\"] {
+        if !accepted("open below the volume root", named(separators))?.is_dir() {
+            return Err(io::Error::other("volume path is not a directory"));
+        }
+    }
+    refused(
+        "open below three root separators",
+        named(r"\\\"),
+        &[ERROR_INVALID_NAME],
+    )
 }
 
 /// A separator after the last component admits only a directory.

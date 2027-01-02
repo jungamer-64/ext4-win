@@ -2953,7 +2953,8 @@ mod tests {
             ));
             std::fs::create_dir(&root)?;
             let result = verify_open_namespace_denial(&root, NamespaceAccess::Descriptor)
-                .and_then(|()| verify_component_names(&root, NamespaceAccess::Descriptor));
+                .and_then(|()| verify_component_names(&root, NamespaceAccess::Descriptor))
+                .and_then(|()| verify_opened_names(&root, NamespaceAccess::Descriptor));
             completed(result, std::fs::remove_dir(&root))
         })();
         assert!(result.is_ok(), "{result:?}");
@@ -3017,7 +3018,7 @@ pub use directory::{
 mod file_controls;
 pub use file_controls::{dense_file_runs, verify_handle_reopen, verify_mutable_file_controls};
 mod short_names;
-pub use short_names::verify_short_name_lifecycle;
+pub use short_names::{verify_opened_names, verify_short_name_lifecycle};
 
 mod component_names;
 pub use component_names::verify_component_names;

@@ -1364,6 +1364,8 @@ fn exercise_io(
     )?;
     println!("live filesystem I/O: verify invalid names and trailing separators");
     windows_host::verify_component_names(&root, windows_host::NamespaceAccess::RestorePrivilege)?;
+    println!("live filesystem I/O: verify the reported spelling of opened short names");
+    windows_host::verify_opened_names(&root, windows_host::NamespaceAccess::RestorePrivilege)?;
     println!("live filesystem I/O: verify short-name opens, collisions, hard links and tunneling");
     windows_host::verify_short_name_lifecycle(
         &root,
