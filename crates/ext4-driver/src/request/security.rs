@@ -328,15 +328,17 @@ impl<'a> QuerySecurityRequest<'a> {
     /// Pairs the live opened node with the captured selection and requestor output.
     /// # Errors
     ///
-    /// Returns a stack, file-object or open-context error. A queued request without the captured
-    /// query-security payload is an invariant violation.
+    /// Returns a stack, file-object, open-context or access-denied error. A queued request without
+    /// the captured query-security payload is an invariant violation.
     fn decode(
         mut request: PendingIrpLease<'a>,
         volume: &'a crate::state::MountedVolumeAccess<'_>,
     ) -> Result<Self, DriverError> {
         let (node, parent) = request.with_active(|active| {
-            let file_object = active.current_stack()?.file_object()?;
-            let opened_file = OpenedObject::decode(file_object)?;
+            let stack = active.current_stack()?;
+            let selection = stack.query_security()?.selection();
+            let opened_file = OpenedObject::decode(stack.file_object()?)?;
+            opened_file.require_descriptor_access(selection.query_access())?;
             Ok::<_, DriverError>((
                 super::OpenedInode::select(&opened_file, volume)?,
                 opened_parent(&opened_file),
@@ -366,12 +368,14 @@ impl<'a> SetSecurityRequest<'a> {
     /// Pairs the live opened node with the captured selection and descriptor bytes.
     /// # Errors
     ///
-    /// Returns a stack, file-object or open-context error. A queued request without the captured
-    /// set-security payload is an invariant violation.
+    /// Returns a stack, file-object, open-context or access-denied error. A queued request without
+    /// the captured set-security payload is an invariant violation.
     fn decode(mut request: PendingIrpLease<'a>) -> Result<Self, DriverError> {
         let (node, parent) = request.with_active(|active| {
-            let file_object = active.current_stack()?.file_object()?;
-            let opened_file = OpenedObject::decode(file_object)?;
+            let stack = active.current_stack()?;
+            let selection = stack.set_security()?.selection();
+            let opened_file = OpenedObject::decode(stack.file_object()?)?;
+            opened_file.require_descriptor_access(selection.set_access())?;
             opened_file.require_linked()?;
             Ok::<_, DriverError>((opened_file.node(), opened_parent(&opened_file)))
         })?;
