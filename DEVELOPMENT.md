@@ -99,8 +99,8 @@ The self-build input is pinned independently of the signed driver. By default bo
 NTFS controls follow driver unload and Linux readback. Setting
 `EXT4_BENCHMARK_BUILD_ORDER=controls-first` measures them before installation. The WSL runs come last, so
 the virtual machine does not compete with the others for memory. Windows runs
-keep build scripts and procedural macros on NTFS because Windows-created ext4
-files lack execute permission. Downloaded dependencies stay in Cargo's home
+keep build scripts and procedural macros on NTFS, so each filesystem under test
+receives the same kind of work. Downloaded dependencies stay in Cargo's home
 directory. SCons reaches the WSL share through a drive letter because it starts
 compilers with `cmd.exe`, which cannot work in a network directory.
 
@@ -228,6 +228,34 @@ to reconcile the outcome before retrying.
 Resolve `Unknown` before replacing the value or mounting with that policy.
 The CLI never retries a mutation automatically.
 
+### Access model
+
+`policy set --security` selects who decides access from the next mount on.
+Switching converts and deletes nothing.
+
+With `nt`, the default, [Windows descriptors](crates/ext4-security/src/nt.rs)
+alone decide. Owner, mode, POSIX ACLs and the sticky bit neither grant nor
+withhold access, and editing a descriptor does not change them. The read-only
+attribute is separate from the mode. Linux does not evaluate these descriptors
+and keeps applying its own permissions.
+
+Every object created or given a descriptor through Windows stores it in the
+private attribute `security.ext4win.descriptor`. Other objects follow the
+directory that leads to them, and store that policy when they move or are linked
+to another directory. A root without a descriptor
+admits administrators and the system fully, lets authenticated users change
+files and lets other users read and execute. An open by file ID that finds no
+directory admits only administrators and the system.
+
+A root with `/etc/passwd` holds a Linux installation. Ordinary users may then add
+directories to the root, but receive at most read and execute access to existing
+content, and none where Linux does not let every user read it.
+
+With `linux`, owner, mode and POSIX ACLs decide as described below. Stored
+descriptors are kept but ignored.
+
+Inode flags, quotas, read-only mounts, encryption and fs-verity bind both models.
+
 ### Identity mapping
 
 `identity replace` replaces the entire table. Repeat `--user` and `--group` for
@@ -235,8 +263,11 @@ additional mappings. `identity clear` saves an empty table. Within each domain,
 SIDs and numeric IDs must be unique. Synthetic UNIX SIDs for unmapped inode
 owners cannot alias a different configured ID. UID 0 has no bypass.
 
-Creation requires mappings for both effective principals. New files use mode
-0644 and directories 0755. Existing handles retain their granted rights.
+New files use mode 0644 and directories 0755. Under the `nt` model, a creator
+without both mappings leaves the inode to the owner of its directory. Existing
+handles retain their granted rights.
+
+Under the `linux` model, creation requires mappings for both effective principals.
 [Windows access checks](crates/ext4-security/src/rights.rs) project POSIX
 ownership, mode and ACLs. A named open can obtain `DELETE` from write and search
 permission on its parent. A sticky directory also requires ownership of the
@@ -289,7 +320,7 @@ does not select the mode. After a [mount failure](crates/ext4-core/src/volume/mo
 check for partial or uncertain writes before retrying.
 
 For read-only access to named objects, use `FILE_OPEN` with explicit read or
-execute rights. The open fails if `MAXIMUM_ALLOWED` would grant modifying rights.
+execute rights. `MAXIMUM_ALLOWED` grants no modifying rights.
 Paging setup, delete-on-close, writable-exclusive opens and parent-directory
 requests are unavailable.
 
