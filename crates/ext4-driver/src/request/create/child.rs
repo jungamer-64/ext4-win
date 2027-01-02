@@ -98,10 +98,11 @@ impl<'a> AuthorizedChildCreation<'a> {
                 (granted, None)
             }
             (AccessAuthority::Nt(_), Some(directory)) => {
+                let requested = owner.parameters().desired_access();
                 let (granted, descriptor) = owner.access.with_access_state(|state| {
                     state.authorize_operation(parent_descriptor.as_native(), required)?;
                     Ok((
-                        state.authorize_new_object(parent_descriptor.as_native())?,
+                        state.authorize_new_object(parent_descriptor.as_native(), requested)?,
                         state.assign_descriptor(directory, kind)?,
                     ))
                 })?;
@@ -223,7 +224,12 @@ impl<'a> AuthorizedChildCreation<'a> {
             operations.attribute_source(),
         )?;
         if let Some(descriptor) = &descriptor {
-            operations.security().store(descriptor, mutation, node)?;
+            operations.security().store(
+                descriptor,
+                mutation,
+                node,
+                ext4_core::AttributeSpace::Available,
+            )?;
         }
         let stored = crate::short_name::store(mutation, parent, &name, node, alias)?;
         let link = LinkChange::added(parent, &name, stored);

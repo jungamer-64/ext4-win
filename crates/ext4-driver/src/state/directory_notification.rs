@@ -955,31 +955,59 @@ enum TraversalDescriptor {
 }
 
 impl TraversalDescriptor {
-    /// Resolves the current policy of a directory before publication.
-    /// # Errors
-    /// Propagates metadata, projection and allocation failures.
-    fn resolve(
-        read: &mut impl ext4_core::CommittedReadPass,
-        directory: DirectoryNodeId,
-        authority: AccessAuthority<'_>,
-    ) -> DriverResult<Self> {
-        let observed = read.observe_node(NodeId::Directory(directory))?;
-        match authority {
-            AccessAuthority::Posix(map) => Ok(Self::Posix(ext4_security::Descriptor::for_request(
-                &observed.access()?,
-                map,
-                wdk_sys::FILE_TRAVERSE,
-            )?)),
-            AccessAuthority::Nt(volume) => volume.resolve(read, &observed, None).map(Self::Nt),
-        }
-    }
-
     /// Complete aligned self-relative image.
     #[cfg(not(test))]
     fn bytes(&self) -> &[u8] {
         match self {
             Self::Posix(descriptor) => descriptor.bytes(),
             Self::Nt(descriptor) => descriptor.bytes(),
+        }
+    }
+}
+
+/// Policies of every directory crossed by one path, the deepest directory last.
+enum CrossedPolicies {
+    /// Projections prepared for the traverse right alone.
+    Posix(DriverVec<ext4_security::Descriptor>),
+    /// Stored or inherited Windows descriptors.
+    Nt(DriverVec<ext4_security::NtDescriptor>),
+}
+
+impl CrossedPolicies {
+    /// Resolves the current policies before publication. `crossed` starts at the deepest
+    /// directory.
+    /// # Errors
+    /// Propagates metadata, projection and allocation failures.
+    fn resolve(
+        read: &mut impl ext4_core::CommittedReadPass,
+        crossed: &[DirectoryNodeId],
+        authority: AccessAuthority<'_>,
+    ) -> DriverResult<Self> {
+        let map = match authority {
+            AccessAuthority::Posix(map) => map,
+            AccessAuthority::Nt(volume) => {
+                return volume.resolve_ancestors(read, crossed).map(Self::Nt);
+            }
+        };
+        let mut projected = DriverVec::try_with_capacity(crossed.len())?;
+        for directory in crossed.iter().rev() {
+            let access = read.load_access(NodeId::Directory(*directory))?;
+            projected
+                .push_reserved_owned(ext4_security::Descriptor::for_request(
+                    &access,
+                    map,
+                    wdk_sys::FILE_TRAVERSE,
+                )?)
+                .map_err(|error| error.into_parts().0)?;
+        }
+        Ok(Self::Posix(projected))
+    }
+
+    /// Takes the policy of the deepest remaining directory.
+    fn pop(&mut self) -> Option<TraversalDescriptor> {
+        match self {
+            Self::Posix(projected) => projected.pop().map(TraversalDescriptor::Posix),
+            Self::Nt(resolved) => resolved.pop().map(TraversalDescriptor::Nt),
         }
     }
 }
@@ -1021,7 +1049,8 @@ impl DirectoryNotificationPath {
         components
             .try_push_owned(name)
             .map_err(|error| error.into_parts().0)?;
-        let mut visited = DriverVec::new();
+        let mut crossed = DriverVec::new();
+        let mut targets = DriverVec::new();
         let mut steps = DriverVec::new();
         steps
             .try_push_owned(DirectoryNotificationStep::Direct {
@@ -1033,23 +1062,31 @@ impl DirectoryNotificationPath {
             })
             .map_err(|error| error.into_parts().0)?;
         while parent != DirectoryNodeId::ROOT {
-            if visited.as_slice().contains(&parent) {
+            if crossed.as_slice().contains(&parent) {
                 return Err(ext4_core::Error::InvalidDirectoryEntry.into());
             }
-            visited.try_push(parent)?;
-            let descriptor = TraversalDescriptor::resolve(read, parent, authority)?;
+            crossed.try_push(parent)?;
             let link = crate::namespace::directory_parent(read, parent)?;
             components
                 .try_push_owned(link.name)
                 .map_err(|error| error.into_parts().0)?;
             parent = link.directory;
+            targets
+                .try_push_owned(DirectoryNotificationTarget::from_components(
+                    parent,
+                    components.as_slice(),
+                )?)
+                .map_err(|error| error.into_parts().0)?;
+        }
+        let mut policies = CrossedPolicies::resolve(read, crossed.as_slice(), authority)?;
+        // Both start at the deepest crossed directory.
+        for target in targets {
             steps
                 .try_push_owned(DirectoryNotificationStep::Crossed {
-                    target: DirectoryNotificationTarget::from_components(
-                        parent,
-                        components.as_slice(),
-                    )?,
-                    descriptor,
+                    target,
+                    descriptor: policies
+                        .pop()
+                        .ok_or(DriverError::InternalInvariantViolation)?,
                 })
                 .map_err(|error| error.into_parts().0)?;
         }

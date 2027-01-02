@@ -32,12 +32,17 @@ unsafe extern "system" {
     ) -> i32;
 }
 
-/// Prints the owner, group and access list. The process-lifetime text is a test allocation.
+/// Prints the owner, group and access list.
+fn sddl(descriptor: &NtDescriptor) -> DriverResult<String> {
+    print(descriptor, 7)
+}
+
+/// Prints the selected components. The process-lifetime text is a test allocation.
 #[expect(
     unsafe_code,
     reason = "the converter reads an aligned descriptor and returns terminated text"
 )]
-fn sddl(descriptor: &NtDescriptor) -> DriverResult<String> {
+fn print(descriptor: &NtDescriptor, information: u32) -> DriverResult<String> {
     let mut text = core::ptr::null_mut();
     let mut length = 0;
     let converted = unsafe {
@@ -45,7 +50,7 @@ fn sddl(descriptor: &NtDescriptor) -> DriverResult<String> {
         ConvertSecurityDescriptorToStringSecurityDescriptorW(
             descriptor.bytes().as_ptr().cast(),
             1,
-            7,
+            information,
             &raw mut text,
             &raw mut length,
         )
@@ -64,11 +69,16 @@ fn sddl(descriptor: &NtDescriptor) -> DriverResult<String> {
 }
 
 /// Parses SDDL into the production owner.
+fn descriptor(sddl: &str) -> DriverResult<NtDescriptor> {
+    Ok(NtDescriptor::parse(descriptor_image(sddl)?)?)
+}
+
+/// Parses SDDL into an aligned process-lifetime test allocation.
 #[expect(
     unsafe_code,
     reason = "the converter returns an initialized allocation of the reported size"
 )]
-fn descriptor(sddl: &str) -> DriverResult<NtDescriptor> {
+fn descriptor_image(sddl: &str) -> DriverResult<&'static [u8]> {
     let text: alloc::vec::Vec<u16> = sddl.encode_utf16().chain([0]).collect();
     let mut image = core::ptr::null_mut();
     let mut size = 0;
@@ -82,14 +92,13 @@ fn descriptor(sddl: &str) -> DriverResult<NtDescriptor> {
         )
     };
     assert_ne!(converted, 0);
-    let bytes = unsafe {
-        // SAFETY: The successful conversion initialized `size` bytes.
+    Ok(unsafe {
+        // SAFETY: The successful conversion initialized `size` bytes, which are never freed.
         core::slice::from_raw_parts(
             image.cast::<u8>(),
             usize::try_from(size).map_err(|_| DriverError::InvalidBufferSize)?,
         )
-    };
-    Ok(NtDescriptor::parse(bytes)?)
+    })
 }
 
 /// Creates a file or directory with an exact mode below `parent`.
@@ -157,7 +166,7 @@ fn assign(
     ordinary(access, disk, |pass, actor| {
         actor
             .security()
-            .store(policy, pass, node)
+            .store(policy, pass, node, ext4_core::AttributeSpace::Available)
             .map_err(core_from_driver)
     })
 }
@@ -397,6 +406,264 @@ fn equal_policies_share_one_attribute_block() -> DriverResult<()> {
             // Each policy keeps its own donor.
             assert_eq!(blocks(access, disk, "c", &common)?, Some(0));
             assert_eq!(blocks(access, disk, "d", &other)?, Some(0));
+            Ok(())
+        })
+    })
+}
+
+/// Creates a file with the attribute, policy and alias steps of a Windows creation.
+fn create_like_windows(
+    access: &mut MountedVolumeAccess<'_>,
+    disk: &mut Device,
+    name: &str,
+    policy: &NtDescriptor,
+) -> DriverResult<Option<crate::short_name::ShortName>> {
+    use crate::request::file_info::{CreationAttributeOrigin, set_creation_attributes};
+    let name = Ext4Name::new(name.as_bytes())?;
+    ordinary(access, disk, |pass, actor| {
+        let parent = DirectoryNodeId::ROOT;
+        let alias = crate::short_name::prepare(pass, parent, &name, None, actor.names())
+            .map_err(core_from_driver)?;
+        let directory = pass.directory(parent)?;
+        let metadata = NewFileMetadata::new(
+            Ext4Owner::new(Ext4Uid::from_u32(0), Ext4Gid::from_u32(0)),
+            Ext4Permissions::new(0o644)?,
+        );
+        let node = NodeId::File(pass.create_file(directory, &name, metadata)?.id());
+        set_creation_attributes(
+            pass,
+            node,
+            wdk_sys::FILE_ATTRIBUTE_ARCHIVE,
+            CreationAttributeOrigin::ExistingReset,
+            AttributeSource::Overlay,
+        )
+        .map_err(core_from_driver)?;
+        actor
+            .security()
+            .store(policy, pass, node, ext4_core::AttributeSpace::Available)
+            .map_err(core_from_driver)?;
+        crate::short_name::store(pass, parent, &name, node, alias).map_err(core_from_driver)
+    })
+}
+
+#[test]
+fn files_with_their_own_short_names_share_the_policy_block() -> DriverResult<()> {
+    with_fixture(|actor, disk| {
+        actor.with_access(|access| {
+            let policy = descriptor(
+                "O:BAG:BAD:AI(A;ID;FA;;;BA)(A;ID;FA;;;SY)(A;ID;0x1301bf;;;AU)(A;ID;0x1200a9;;;BU)",
+            )?;
+            for (index, name) in [
+                "a.c",
+                "main.rs",
+                "README.md",
+                "module_name.cpp",
+                "A considerably longer component name with spaces.configuration",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let free = |access: &mut MountedVolumeAccess<'_>| {
+                    DriverResult::Ok(
+                        access
+                            .acquire_epoch()?
+                            .epoch()
+                            .geometry()
+                            .free_cluster_count()
+                            .as_u64(),
+                    )
+                };
+                let before = free(access)?;
+                let alias = create_like_windows(access, disk, name, &policy)?;
+                assert!(alias.is_some(), "{name}");
+                assert_eq!(
+                    before.checked_sub(free(access)?),
+                    Some(u64::from(index == 0)),
+                    "{name}"
+                );
+            }
+            Ok(())
+        })
+    })
+}
+
+/// Applies one security request whose token decision is `requestor`.
+fn modify(
+    access: &mut MountedVolumeAccess<'_>,
+    disk: &mut Device,
+    node: NodeId,
+    parent: Option<DirectoryNodeId>,
+    (information, sddl, requestor): (u32, &str, wdk_sys::NTSTATUS),
+) -> DriverResult<()> {
+    use crate::security_descriptor::{SecuritySelection, SetSecurityInput};
+    let modification = descriptor_image(sddl)?;
+    let input = SetSecurityInput {
+        selection: SecuritySelection::from_raw(information)?,
+        descriptor: modification,
+        requestor,
+    };
+    let mut refused = None;
+    let outcome = ordinary(access, disk, |pass, actor| {
+        refused = None;
+        actor
+            .security()
+            .modify(pass, node, parent, input)
+            .map(drop)
+            .map_err(|error| {
+                // The core error domain cannot carry the native status.
+                refused = Some(error);
+                core_from_driver(error)
+            })
+    });
+    refused.map_or(outcome, Err)
+}
+
+#[test]
+fn a_partial_change_never_makes_a_provisional_policy_permanent() -> DriverResult<()> {
+    const OWNER: u32 = wdk_sys::OWNER_SECURITY_INFORMATION;
+    const DACL: u32 = wdk_sys::DACL_SECURITY_INFORMATION;
+    with_fixture(|actor, disk| {
+        actor.with_access(|access| {
+            let security = VolumeSecurity::new(SecurityModel::Nt);
+            let root = DirectoryNodeId::ROOT;
+            let file = add(access, disk, root, "file", 0o644, false)?;
+            let directory = add_directory(access, disk, root, "directory", 0o755)?;
+            assert_eq!(
+                modify(access, disk, file, None, (OWNER, "O:SY", 0)),
+                Err(DriverError::NotSupported)
+            );
+            // The issuing token's refusal takes precedence over every composition.
+            assert_eq!(
+                modify(
+                    access,
+                    disk,
+                    file,
+                    Some(root),
+                    (OWNER, "O:SY", wdk_sys::STATUS_INVALID_OWNER)
+                ),
+                Err(DriverError::SecurityCheckFailed(
+                    wdk_sys::STATUS_INVALID_OWNER
+                ))
+            );
+            assert_eq!(
+                policy(access, disk, &security, file, Some(root))?,
+                alloc::format!("O:BAG:BAD:AI{DATA_CHILD}")
+            );
+            // The containing directory, or a directory's own parent, supplies the other fields.
+            modify(access, disk, file, Some(root), (OWNER, "O:SY", 0))?;
+            assert_eq!(
+                policy(access, disk, &security, file, None)?,
+                alloc::format!("O:SYG:BAD:AI{DATA_CHILD}")
+            );
+            modify(
+                access,
+                disk,
+                NodeId::Directory(directory),
+                None,
+                (OWNER, "O:SY", 0),
+            )?;
+            // A complete access list needs no directory, and a stored policy no list.
+            let detached = add(access, disk, root, "detached", 0o644, false)?;
+            modify(access, disk, detached, None, (DACL, "D:P(A;;FR;;;WD)", 0))?;
+            modify(access, disk, detached, None, (OWNER, "O:SY", 0))?;
+            assert_eq!(
+                policy(access, disk, &security, detached, None)?,
+                "O:SYG:BAD:P(A;;FR;;;WD)"
+            );
+            Ok(())
+        })
+    })
+}
+
+#[test]
+fn an_integrity_label_joins_the_stored_policy() -> DriverResult<()> {
+    const LABEL: u32 = 0x10;
+    with_fixture(|actor, disk| {
+        actor.with_access(|access| {
+            let security = VolumeSecurity::new(SecurityModel::Nt);
+            let root = DirectoryNodeId::ROOT;
+            let file = add(access, disk, root, "file", 0o644, false)?;
+            modify(
+                access,
+                disk,
+                file,
+                Some(root),
+                (LABEL, "S:(ML;;NW;;;LW)", 0),
+            )?;
+            let resolved = read(access, disk, |pass, _actor| {
+                let observed = pass.observe_node(file)?;
+                security
+                    .resolve(pass, &observed, Some(root))
+                    .map_err(core_from_driver)
+            })?;
+            assert_eq!(
+                print(&resolved, 7 | LABEL)?,
+                alloc::format!("O:BAG:BAD:AI{DATA_CHILD}S:(ML;;NW;;;LW)")
+            );
+            Ok(())
+        })
+    })
+}
+
+#[test]
+fn crossed_directories_have_the_policies_that_opening_them_consults() -> DriverResult<()> {
+    for linux in [false, true] {
+        with_fixture(|actor, disk| {
+            actor.with_access(|access| {
+                let root = DirectoryNodeId::ROOT;
+                if linux {
+                    let etc = add_directory(access, disk, root, "etc", 0o755)?;
+                    add(access, disk, etc, "passwd", 0o644, false)?;
+                }
+                let first = add_directory(access, disk, root, "first", 0o755)?;
+                let second = add_directory(access, disk, first, "second", 0o700)?;
+                let third = add_directory(access, disk, second, "third", 0o755)?;
+                let fourth = add_directory(access, disk, third, "fourth", 0o755)?;
+                let chain = [fourth, third, second, first];
+                let check = |access: &mut MountedVolumeAccess<'_>, disk: &mut Device| {
+                    let security = VolumeSecurity::new(SecurityModel::Nt);
+                    let resolved = read(access, disk, |pass, _actor| {
+                        security
+                            .resolve_ancestors(pass, &chain)
+                            .map_err(core_from_driver)
+                    })?;
+                    assert_eq!(resolved.len(), chain.len());
+                    for (directory, resolved) in chain.iter().rev().zip(resolved.iter()) {
+                        assert_eq!(
+                            sddl(resolved)?,
+                            policy(access, disk, &security, NodeId::Directory(*directory), None)?
+                        );
+                    }
+                    Ok::<_, DriverError>(())
+                };
+                check(access, disk)?;
+                assign(
+                    access,
+                    disk,
+                    NodeId::Directory(third),
+                    &descriptor("O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;CI;FR;;;BU)")?,
+                )?;
+                check(access, disk)
+            })
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn allocation_leaves_out_the_policy_block() -> DriverResult<()> {
+    with_fixture(|actor, disk| {
+        actor.with_access(|access| {
+            let file = add(access, disk, DirectoryNodeId::ROOT, "file", 0o644, false)?;
+            let policy =
+                descriptor("O:BAG:BAD:AI(A;ID;FA;;;BA)(A;ID;FA;;;SY)(A;ID;0x1301bf;;;AU)")?;
+            assign(access, disk, file, &policy)?;
+            let metadata = read(access, disk, |pass, _actor| {
+                crate::metadata::load_node_metadata(pass, file, AttributeSource::Overlay)
+                    .map_err(core_from_driver)
+            })?;
+            assert_eq!(metadata.allocation_size().bytes(), 0);
+            assert_ne!(metadata.attribute_allocation().bytes(), 0);
             Ok(())
         })
     })

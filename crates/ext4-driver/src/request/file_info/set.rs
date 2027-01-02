@@ -2106,9 +2106,7 @@ impl PreparedHardLinkMutation {
             names.try_push(replaced)?;
         }
         if let Some(policy) = &self.policy {
-            operations
-                .security()
-                .store(policy, mutation, self.source_node)?;
+            store_detached_policy(operations, mutation, self.source_node, policy)?;
         }
         let source = mutation.hard_link_source(self.source)?;
         let target_parent = mutation.directory(self.target_parent)?;
@@ -2139,6 +2137,21 @@ impl PreparedHardLinkMutation {
             displaced,
         })
     }
+}
+
+/// Stores the policy that an inode keeps when its name leads to another directory. A full volume
+/// must still let files be moved, for example to a recycle bin, so this may use reserved space.
+/// # Errors
+/// Returns value, allocation or ext4 attribute staging failure.
+fn store_detached_policy(
+    operations: &MountedVolumeAccess<'_>,
+    mutation: &mut DriverMutationPass<'_, '_, '_>,
+    node: NodeId,
+    policy: &ext4_security::NtDescriptor,
+) -> DriverResult<()> {
+    operations
+        .security()
+        .store(policy, mutation, node, ext4_core::AttributeSpace::Reserved)
 }
 
 /// Checks the installed link, then returns its exact spelling for the replacement plan.
@@ -2805,7 +2818,7 @@ impl PreparedRenameMutation {
             ..
         } = self;
         if let Some(policy) = &policy {
-            operations.security().store(policy, mutation, source_node)?;
+            store_detached_policy(operations, mutation, source_node, policy)?;
         }
         let target_parent_id = target_parent;
         let alias = crate::short_name::prepare(
