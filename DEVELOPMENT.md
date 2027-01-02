@@ -242,14 +242,19 @@ and keeps applying its own permissions.
 Every object created or given a descriptor through Windows stores it in the
 private attribute `security.ext4win.descriptor`. Other objects follow the
 directory that leads to them, and store that policy when they move or are linked
-to another directory. A root without a descriptor
+to another directory. A directory that passes no entries on leaves them to
+administrators and the system. A root without a descriptor
 admits administrators and the system fully, lets authenticated users change
 files and lets other users read and execute. An open by file ID that finds no
-directory admits only administrators and the system.
+directory admits only administrators and the system. Through such an open, an
+object without a descriptor accepts an owner, group or label only together with
+an access list.
 
 A root with `/etc/passwd` holds a Linux installation. Ordinary users may then add
 directories to the root, but receive at most read and execute access to existing
-content, and none where Linux does not let every user read it.
+content, and none where Linux does not let every user read it. Entries naming an
+account or an administrator-created group still apply there, because their SIDs
+do not tell the two apart.
 
 With `linux`, owner, mode and POSIX ACLs decide as described below. Stored
 descriptors are kept but ignored.
@@ -606,7 +611,9 @@ with `.dump /m` into the session's host directory. These files remain on the
 host even if the guest runner stops communicating.
 
 Use `chown.exe OWNER[:GROUP] FILE...` or `chgrp.exe GROUP FILE...` with
-`WRITE_OWNER`. A numeric ID is local to ext4. Windows names resolve to SIDs
+`WRITE_OWNER`. Under the `nt` model, which grants that right to every creator,
+they also require `SeManageVolumePrivilege` and enable it if the account holds
+it. A numeric ID is local to ext4. Windows names resolve to SIDs
 that the mounted driver interprets using the target volume's active mapping.
 Use `--passwd FILE` and `--group FILE` to select Linux name databases for
 each component. An unknown name in a selected file fails without falling
