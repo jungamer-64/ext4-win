@@ -5,7 +5,7 @@ use crate::{BASE_RIGHTS, CONTROLLED_RIGHTS, IdentityMap, Sid, mode_rights};
 #[cfg(windows)]
 use crate::{rights_mode, u32_at};
 #[cfg(windows)]
-mod native;
+pub(crate) mod native;
 #[cfg(windows)]
 use ext4_core::{Ext4Owner, Ext4Permissions, Ext4Security};
 #[cfg(windows)]
@@ -190,7 +190,7 @@ impl ProjectedMode {
             })?;
             let mut acl = NativeAcl::new(length)?;
             project_aces(self, extended, required, |kind, mask, sid| {
-                acl.push(kind, mask, sid)
+                acl.push(kind, 0, mask, sid)
             })?;
             Some(acl)
         } else {
@@ -435,7 +435,7 @@ fn project_aces(
 /// Policy decision consumed by the Windows ACE construction boundary.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[cfg(any(windows, test))]
-enum AceKind {
+pub(crate) enum AceKind {
     /// Grant the selected rights.
     Allow,
     /// Stop fallback for a more-specific matching principal.

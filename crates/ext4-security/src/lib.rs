@@ -13,6 +13,8 @@ mod creation;
 mod descriptor;
 mod edit;
 mod identity;
+#[cfg(windows)]
+mod nt;
 pub use edit::{
     Ownership, Principal, PrincipalQuery, QuotaPrincipal, RESOLVE_PRINCIPAL_FSCTL,
     SET_POSIX_SECURITY_FSCTL, SecurityEdit,
@@ -28,6 +30,8 @@ pub use descriptor::{Components, MAX_DESCRIPTOR_BYTES, required_permissions};
 pub use identity::{
     GroupMapping, IdentityMap, MappingSnapshot, Sid, UserMapping, parse_uuid, uuid_text,
 };
+#[cfg(windows)]
+pub use nt::{NtDescriptor, VolumeTemplate};
 pub use rights::{
     AccessDecision, BASE_RIGHTS, CONTROLLED_RIGHTS, EXECUTE_RIGHTS, MAXIMUM_ALLOWED,
     MAXIMUM_CANDIDATES, READ_RIGHTS, WRITE_RIGHTS, evaluate_access, mode_rights, rights_mode,

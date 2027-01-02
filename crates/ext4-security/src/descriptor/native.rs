@@ -8,7 +8,7 @@ use core::{ffi::c_void, ptr};
 
 /// DWORD-aligned, initialized storage for a native ACL or self-relative descriptor.
 #[derive(Debug)]
-pub(super) struct NativeImage {
+pub(crate) struct NativeImage {
     /// Allocation alignment is independent of the global allocator's minimum alignment.
     words: Vec<u32>,
     /// Exact initialized native byte length, excluding allocation padding.
@@ -33,10 +33,53 @@ impl NativeImage {
         unsafe_code,
         reason = "the bounded byte view borrows initialized DWORD storage"
     )]
-    pub(super) fn bytes(&self) -> &[u8] {
+    pub(crate) fn bytes(&self) -> &[u8] {
         unsafe {
             // SAFETY: length never exceeds initialized word storage; the borrow retains it.
             core::slice::from_raw_parts(self.words.as_ptr().cast(), self.length)
+        }
+    }
+
+    /// Copies an image into aligned storage without interpreting it.
+    /// # Errors
+    /// Returns allocation or length failure.
+    pub(crate) fn copy(bytes: &[u8]) -> Result<Self, Error> {
+        let mut image = Self::zeroed(bytes.len())?;
+        let (words, tail) = bytes.as_chunks::<4>();
+        let mut last = [0; 4];
+        for (target, byte) in last.iter_mut().zip(tail) {
+            *target = *byte;
+        }
+        // Storage rounds up, so the tail is consumed only when it holds bytes.
+        for (word, source) in image.words.iter_mut().zip(words.iter().chain([&last])) {
+            *word = u32::from_ne_bytes(*source);
+        }
+        Ok(image)
+    }
+
+    /// Whether RTL accepts the complete image with an owner and a group.
+    #[expect(
+        unsafe_code,
+        reason = "RTL bounds-checks the live aligned image against its exact initialized length"
+    )]
+    pub(crate) fn is_valid_descriptor(&self) -> bool {
+        const OWNER_AND_GROUP: u32 = 3;
+        u32::try_from(self.length).is_ok_and(|length| unsafe {
+            // SAFETY: the borrowed DWORD-aligned storage holds `length` initialized bytes, and the
+            // validator neither writes nor retains them.
+            valid_relative(
+                self.words.as_ptr().cast_mut().cast(),
+                length,
+                OWNER_AND_GROUP,
+            ) != 0
+        })
+    }
+
+    /// Sets descriptor control bits that do not change the layout.
+    pub(crate) fn add_control(&mut self, bits: u16) {
+        // The control word occupies bytes two and three of the little-endian header.
+        if let Some(header) = self.words.first_mut() {
+            *header |= u32::from(bits) << 16;
         }
     }
 
@@ -54,7 +97,7 @@ impl NativeImage {
         unsafe_code,
         reason = "RTL borrows live component buffers and writes into a private, measured descriptor image"
     )]
-    pub(super) fn build(
+    pub(crate) fn build(
         owner: Sid,
         group: Sid,
         acl: Option<&NativeAcl>,
@@ -115,7 +158,7 @@ impl NativeImage {
 }
 
 /// The native ACL owns entry placement, entry count and revision/length fields.
-pub(super) struct NativeAcl {
+pub(crate) struct NativeAcl {
     /// Immutable after the projection has finished adding entries.
     image: NativeImage,
 }
@@ -128,7 +171,7 @@ impl NativeAcl {
         unsafe_code,
         reason = "RTL receives the exact initialized aligned ACL allocation"
     )]
-    pub(super) fn new(length: usize) -> Result<Self, Error> {
+    pub(crate) fn new(length: usize) -> Result<Self, Error> {
         let mut image = NativeImage::zeroed(length)?;
         native(unsafe {
             // SAFETY: the allocation is aligned and writable for the checked byte length.
@@ -148,7 +191,13 @@ impl NativeAcl {
         unsafe_code,
         reason = "RTL copies one bounded typed ACE into an exclusively owned ACL"
     )]
-    pub(super) fn push(&mut self, kind: AceKind, mask: u32, sid: Sid) -> Result<(), Error> {
+    pub(crate) fn push(
+        &mut self,
+        kind: AceKind,
+        flags: u8,
+        mask: u32,
+        sid: Sid,
+    ) -> Result<(), Error> {
         let length = u16::try_from(
             8_usize
                 .checked_add(sid.bytes().len())
@@ -160,7 +209,7 @@ impl NativeAcl {
                 AceKind::Allow => 0,
                 AceKind::Deny => 1,
             },
-            flags: 0,
+            flags,
             length,
             mask,
             sid: [0; 68],
@@ -206,7 +255,7 @@ struct AbsoluteDescriptor {
 struct PlainAce {
     /// Native allow/deny tag.
     kind: u8,
-    /// Explicit ACE with no inheritance flags.
+    /// Inheritance flags.
     flags: u8,
     /// Exact bytes including the variable SID prefix.
     length: u16,
@@ -269,6 +318,9 @@ unsafe extern "system" {
     /// Measures or copies into caller-owned aligned descriptor storage.
     #[link_name = "RtlAbsoluteToSelfRelativeSD"]
     fn make_relative(absolute: *mut c_void, relative: *mut c_void, length: *mut u32) -> i32;
+    /// Validates a bounded self-relative descriptor without modifying it.
+    #[link_name = "RtlValidRelativeSecurityDescriptor"]
+    fn valid_relative(descriptor: *mut c_void, length: u32, required: u32) -> u8;
     /// Initializes the exact writable ACL allocation.
     #[link_name = "RtlCreateAcl"]
     fn create_acl(acl: *mut c_void, length: u32, revision: u32) -> i32;
