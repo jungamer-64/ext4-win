@@ -39,6 +39,30 @@ const AUTHENTICATED: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 11, 0, 0, 0];
 /// Inheritance flags, access mask and SID bytes of one allow entry.
 type Grant = (u8, u32, &'static [u8]);
 
+/// Constant image with the DWORD alignment that the native runtime requires.
+#[repr(C, align(4))]
+struct AlignedImage([u8; 72]);
+
+/// Self-relative descriptor with an access list alone. `SE_DACL_DEFAULTED` lets entries
+/// inherited from a parent take its place.
+static UNINHERITED_ACCESS: AlignedImage = AlignedImage([
+    // Header: revision, SE_SELF_RELATIVE | SE_DACL_DEFAULTED | SE_DACL_PRESENT, list offset.
+    1, 0, 0x0C, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 20, 0, 0, 0,
+    // List: revision, size, two entries.
+    2, 0, 52, 0, 2, 0, 0, 0, // Administrators receive full control, and so do children.
+    0, INHERIT, 24, 0, 0xFF, 0x01, 0x1F, 0, 1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 2, 0, 0,
+    // The system receives the same.
+    0, INHERIT, 20, 0, 0xFF, 0x01, 0x1F, 0, 1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0,
+]);
+
+/// Access of an inode whose directory passes no entries on: administrators and the system
+/// alone. The security runtime would otherwise consult the calling token's default list, which
+/// has no relation to this volume. The aligned descriptor names no owner.
+#[must_use]
+pub fn uninherited_access() -> &'static [u8] {
+    &UNINHERITED_ACCESS.0
+}
+
 /// Initial policy of a volume whose root carries no stored descriptor.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VolumeTemplate {
@@ -157,8 +181,8 @@ impl NtDescriptor {
         Ok(descriptor)
     }
 
-    /// Removes every grant that is not limited to administrators, the system, a service or a
-    /// single account, and stops inheritance. Denials remain.
+    /// Removes every grant that is not limited to administrators, the system, a service, one
+    /// account or a group that administrators created, and stops inheritance. Denials remain.
     /// # Errors
     /// Reports a malformed access list or allocation failure.
     pub fn withhold_general_access(self) -> Result<Self, Error> {
@@ -284,8 +308,13 @@ fn retain_entries(
     crate::append_reserved(target, rest)
 }
 
-/// Whether the entry's SID identifies administrators, the system, one service or one account.
-/// An unrecognized principal counts as general, so the decision can only withhold access.
+/// Whether the entry's SID identifies administrators, the system, one service, or a principal
+/// that an administrator created. An unrecognized principal counts as general, so the decision
+/// can only withhold access.
+///
+/// Accounts and groups created on a machine or domain have the same SID form, and a volume
+/// outlives the machine that could tell them apart. Both therefore keep an explicit grant; only
+/// the predefined groups that hold every user lose theirs.
 fn names_individual(entry: &[u8]) -> bool {
     /// Relative IDs of the groups holding every user or guest of a machine or domain.
     const DOMAIN_WIDE: [u32; 3] = [513, 514, 515];
@@ -310,7 +339,7 @@ fn names_individual(entry: &[u8]) -> bool {
         // Per-service and per-virtual-machine accounts.
         (5, 80 | 83) => parts > 2,
         (5, 21) => parts == 5 && last.is_some_and(|id| !DOMAIN_WIDE.contains(&id)),
-        // Directory-service accounts and groups.
+        // Accounts and groups of a directory service, indistinguishable in the same way.
         (12, 1) => parts == 5,
         // Unix users; a Unix group can hold every user.
         (22, 1) => parts == 2,

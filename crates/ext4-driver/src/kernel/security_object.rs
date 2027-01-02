@@ -33,14 +33,19 @@ fn automatic_inheritance(parent: &NtDescriptor, supplied: u32) -> u32 {
 }
 
 /// Computes the descriptor that an existing child without a stored one receives from its
-/// containing directory. Owner and group follow the directory, so no caller token takes part.
+/// containing directory. Owner and group follow the directory, and a directory without
+/// inheritable entries leaves a fixed default, so no token takes part.
 /// # Errors
 /// Preserves the native failure and reports allocation failure.
 pub(crate) fn inherit(parent: &NtDescriptor, directory: bool) -> DriverResult<NtDescriptor> {
     native::with_own_subject(|subject| {
         native::assign(
             parent,
-            core::ptr::null_mut(),
+            // The runtime only reads a creator's descriptor.
+            ext4_security::uninherited_access()
+                .as_ptr()
+                .cast_mut()
+                .cast(),
             directory,
             automatic_inheritance(parent, 0)
                 | TRUSTED
@@ -321,6 +326,14 @@ mod native {
         fn RtlLengthSecurityDescriptor(descriptor: *const c_void) -> u32;
     }
 
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        /// Returns the heap that owns native security objects.
+        safe fn GetProcessHeap() -> *mut c_void;
+        /// Allocates from a heap.
+        fn HeapAlloc(heap: *mut c_void, flags: u32, bytes: usize) -> *mut c_void;
+    }
+
     /// File object mapping fixed by the Windows file access rights.
     static MAPPING: wdk_sys::GENERIC_MAPPING = wdk_sys::GENERIC_MAPPING {
         GenericRead: wdk_sys::FILE_GENERIC_READ,
@@ -400,20 +413,18 @@ mod native {
         flags: u32,
     ) -> DriverResult<NtDescriptor> {
         with_own_subject(|subject| {
-            let mut object = core::ptr::null_mut();
-            succeed(unsafe {
-                // SAFETY: The current descriptor is validated; assignment copies it verbatim.
-                RtlNewSecurityObjectEx(
-                    core::ptr::null(),
-                    current.bytes().as_ptr().cast(),
-                    &raw mut object,
-                    core::ptr::null(),
-                    1,
-                    flags,
-                    subject,
-                    &raw const MAPPING,
-                )
-            })?;
+            let image = current.bytes();
+            let mut object = unsafe {
+                // SAFETY: The process heap accepts any size and its handle never closes.
+                HeapAlloc(GetProcessHeap(), 0, image.len())
+            };
+            if object.is_null() {
+                return Err(DriverError::InsufficientResources);
+            }
+            unsafe {
+                // SAFETY: The new allocation is writable for the complete image.
+                core::ptr::copy_nonoverlapping(image.as_ptr(), object.cast(), image.len());
+            }
             let composed = succeed(unsafe {
                 // SAFETY: The heap object is owned here and the modification outlives the call.
                 RtlSetSecurityObjectEx(
@@ -744,7 +755,8 @@ mod tests {
                             text(assigned, COMPLETE)?,
                             print(&reference, COMPLETE)?,
                         );
-                        if explicit.is_none() && !list.contains("CO)") {
+                        // Without an inherited entry NTFS applies the creating token's list.
+                        if explicit.is_none() && !list.contains("CO)") && !list.contains("(A;;") {
                             compare(
                                 format!("inherit {case}"),
                                 text(inherit(&directory, container), DACL)?,
@@ -753,6 +765,16 @@ mod tests {
                         }
                     }
                 }
+            }
+            for container in [false, true] {
+                let (_, parent) = parse("O:BAG:BAD:ARAI(A;;FA;;;WD)")?;
+                let parent = NtDescriptor::parse(&parent)
+                    .map_err(|error| io::Error::other(format!("{error:?}")))?;
+                compare(
+                    format!("uninherited container={container}"),
+                    text(inherit(&parent, container), COMPLETE)?,
+                    String::from("O:BAG:BAD:AI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)"),
+                );
             }
             assert!(differences.is_empty(), "{}", differences.join("\n"));
             Ok(())

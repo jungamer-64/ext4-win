@@ -14,7 +14,7 @@
 )]
 
 use core::ffi::c_void;
-use ext4_security::{Error, NtDescriptor, VolumeTemplate};
+use ext4_security::{Error, NtDescriptor, VolumeTemplate, uninherited_access};
 
 /// Owner, group and access list, excluding the system list.
 const INFORMATION: u32 = 7;
@@ -131,6 +131,12 @@ fn default_policies_match_their_windows_text() -> Result<(), Error> {
         sddl(&NtDescriptor::administrators_only()?)?,
         "O:BAG:BAD:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)"
     );
+    let mut uninherited = image("D:(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)")?;
+    // SE_DACL_DEFAULTED has no text form.
+    if let Some(control) = uninherited.get_mut(2) {
+        *control |= 8;
+    }
+    assert_eq!(uninherited_access(), uninherited);
     Ok(())
 }
 
