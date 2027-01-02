@@ -13,7 +13,8 @@
 #define STATUS_INVALID_OWNER (-6)
 #define SEF_AVOID_PRIVILEGE_CHECK 8
 #define PagedPool 1
-#define FALSE 0
+#define SE_SELF_RELATIVE 0x8000
+#define SECURITY_DESCRIPTOR_REVISION 1
 #define KernelMode 0
 #define UserMode 1
 #define SE_MANAGE_VOLUME_PRIVILEGE 28
@@ -34,6 +35,13 @@ typedef unsigned ULONG;
 typedef void *PVOID;
 typedef PVOID PSECURITY_DESCRIPTOR;
 typedef struct { unsigned identity; } GENERIC_MAPPING, *PGENERIC_MAPPING;
+typedef unsigned char UCHAR;
+typedef ULONG SECURITY_INFORMATION, *PSECURITY_INFORMATION;
+typedef struct {
+    UCHAR Revision, Sbz1;
+    unsigned short Control;
+    ULONG Owner, Group, Sacl, Dacl;
+} SECURITY_DESCRIPTOR_RELATIVE;
 typedef struct { unsigned token; } SECURITY_SUBJECT_CONTEXT;
 typedef SECURITY_SUBJECT_CONTEXT *PSECURITY_SUBJECT_CONTEXT;
 typedef struct { unsigned identity; } DEVICE_OBJECT, *PDEVICE_OBJECT;
@@ -79,17 +87,21 @@ static GENERIC_MAPPING file_mapping;
 static unsigned assignable_owner;
 static int assigned_descriptors;
 static PGENERIC_MAPPING IoGetFileObjectGenericMapping(void) { return &file_mapping; }
-/* The explicit owner is valid only for the captured token's own principal. */
-static NTSTATUS SeAssignSecurityEx(PSECURITY_DESCRIPTOR parent, PSECURITY_DESCRIPTOR explicit_owner,
-    PSECURITY_DESCRIPTOR *assigned, PVOID object_type, BOOLEAN directory, ULONG flags,
-    PSECURITY_SUBJECT_CONTEXT subject, PGENERIC_MAPPING mapping, int pool_type)
+/* The owner is valid only for the thread's effective token. */
+static NTSTATUS SeSetSecurityDescriptorInfoEx(PVOID target, PSECURITY_INFORMATION information,
+    PSECURITY_DESCRIPTOR modification, PSECURITY_DESCRIPTOR *object, ULONG flags, int pool_type,
+    PGENERIC_MAPPING mapping)
 {
-    assert(irql == PASSIVE_LEVEL && subject->token == 77 && parent == NULL && object_type == NULL);
-    assert(!directory && flags == SEF_AVOID_PRIVILEGE_CHECK && mapping == &file_mapping);
-    assert(pool_type == PagedPool && *assigned == NULL);
-    if (*(unsigned *)explicit_owner != assignable_owner) { return STATUS_INVALID_OWNER; }
+    const SECURITY_DESCRIPTOR_RELATIVE *header = *object;
+    const UCHAR *sid = (const UCHAR *)header + header->Owner;
+    assert(irql == PASSIVE_LEVEL && target == NULL && *information == 1 && mapping == &file_mapping);
+    assert(flags == SEF_AVOID_PRIVILEGE_CHECK && pool_type == PagedPool);
+    assert(header->Revision == 1 && header->Control == SE_SELF_RELATIVE && header->Group == 20);
+    assert(header->Owner == sizeof(*header) && header->Sacl == 0 && header->Dacl == 0);
+    assert(sid[0] == 1 && sid[1] == 1 && sid[7] == 5 && sid[8] == 18);
+    if (*(unsigned *)modification != assignable_owner) { return STATUS_INVALID_OWNER; }
     assigned_descriptors++;
-    *assigned = explicit_owner;
+    *object = modification;
     return STATUS_SUCCESS;
 }
 static NTSTATUS SeDeassignSecurity(PSECURITY_DESCRIPTOR *assigned)
@@ -185,11 +197,13 @@ int main(void)
     {
         unsigned own = 5, other = 6;
         assignable_owner = own;
-        assert(ext4win_require_assignable_owner(&request, &own) == STATUS_SUCCESS);
-        assert(ext4win_require_assignable_owner(&request, &other) == STATUS_INVALID_OWNER);
-        assert(subjects == 0 && assigned_descriptors == 0);
+        assert(ext4win_require_permitted_modification(&request, 1, &own) == STATUS_SUCCESS);
+        assert(ext4win_require_permitted_modification(&request, 1, &other) == STATUS_INVALID_OWNER);
+        /* A server that acts for a client is held to the client's rights. */
         request.RequestorMode = KernelMode;
-        assert(ext4win_require_assignable_owner(&request, &other) == STATUS_SUCCESS);
+        assert(ext4win_require_permitted_modification(&request, 1, &own) == STATUS_SUCCESS);
+        assert(ext4win_require_permitted_modification(&request, 1, &other) == STATUS_INVALID_OWNER);
+        assert(subjects == 0 && assigned_descriptors == 0);
         request.RequestorMode = UserMode;
     }
 

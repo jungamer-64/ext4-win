@@ -276,13 +276,14 @@ unsafe extern "system" {
         irp: wdk_sys::PIRP,
         privilege: wdk_sys::ULONG,
     ) -> wdk_sys::NTSTATUS;
-    /// Checks whether the issuing requestor may make the descriptor's owner own a file.
+    /// Checks whether the issuing requestor may make the selected security change to a file.
     ///
     /// # Safety
     /// The active IRP must retain its issuing thread, and the descriptor must stay valid.
-    pub(crate) fn ext4win_require_assignable_owner(
+    pub(crate) fn ext4win_require_permitted_modification(
         irp: wdk_sys::PIRP,
-        descriptor: wdk_sys::PSECURITY_DESCRIPTOR,
+        information: wdk_sys::SECURITY_INFORMATION,
+        modification: wdk_sys::PSECURITY_DESCRIPTOR,
     ) -> wdk_sys::NTSTATUS;
     /// Captures the effective requestor and retains a device-bound cleanup work item.
     pub(crate) fn ext4win_subject_capture(

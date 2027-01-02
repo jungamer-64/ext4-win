@@ -12,7 +12,7 @@ pub(crate) use capture::{
     PreparedClusterControl, PreparedDirectoryControl, PreparedDirectoryPattern,
     PreparedEaSelection, PreparedFsControl, PreparedKeyControl, PreparedOplockControl,
     PreparedQueryDirectory, PreparedQueryEa, PreparedRead, PreparedRequest, PreparedSetInformation,
-    PreparedWrite,
+    PreparedWrite, VolumeManagement,
 };
 pub(crate) use capture::{
     PreparedQueryQuota, QuotaQueryAuthority, QuotaQueryStack, QuotaSelection,

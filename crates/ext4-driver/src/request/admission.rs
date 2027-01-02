@@ -438,8 +438,10 @@ fn classify(request: &PreparedRequest) -> DriverResult<MountedRequest> {
             PreparedFsControl::QueryPosixStat => {
                 MountedRequest::Read(ReadRequestKind::QueryPosixStat)
             }
-            PreparedFsControl::SetPosixSecurity => MountedRequest::Mutation(
-                MutationRequestKind::SetSecurity(crate::request::security::SecuritySource::Posix),
+            PreparedFsControl::SetPosixSecurity { management } => MountedRequest::Mutation(
+                MutationRequestKind::SetSecurity(crate::request::security::SecuritySource::Posix {
+                    management: *management,
+                }),
             ),
             PreparedFsControl::SetDirectoryCasefold => {
                 MountedRequest::Mutation(MutationRequestKind::SetDirectoryCasefold)

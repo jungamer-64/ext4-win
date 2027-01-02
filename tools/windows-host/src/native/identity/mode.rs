@@ -1,6 +1,6 @@
 //! Inode-relative security changes preserve ACLs and do not round-trip Windows ACEs.
 use super::super::{
-    attributes::{ChangeError, Edit, change, managed},
+    attributes::{ChangeError, Edit, change, managed, managed_if_held},
     stat,
 };
 use super::invalid;
@@ -65,6 +65,9 @@ pub fn change_permissions(
 }
 
 /// Changes only the named components. SID resolution happens in the mounted operation.
+///
+/// A volume with stored Windows access lists requires the volume-management privilege, because
+/// its `WRITE_OWNER` right covers the Windows owner alone.
 /// # Errors
 /// Propagates open, identity, authorization, journal or release failures.
 pub fn change_ownership(
@@ -72,12 +75,14 @@ pub fn change_ownership(
     links: LinkMode,
     ownership: Ownership,
 ) -> Result<(), ChangeError> {
-    change(path, links, Edit::Ownership, |_, _| {
-        Ok((
-            SecurityEdit::Ownership(ownership)
-                .encode()
-                .map_err(invalid)?,
-            (),
-        ))
+    managed_if_held(|| {
+        change(path, links, Edit::Ownership, |_, _| {
+            Ok((
+                SecurityEdit::Ownership(ownership)
+                    .encode()
+                    .map_err(invalid)?,
+                (),
+            ))
+        })
     })
 }

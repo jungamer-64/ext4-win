@@ -16,7 +16,7 @@ use crate::{
     kernel::status::{DriverError, DriverResult},
     memory,
     memory::DriverVec,
-    security_descriptor::{OwnerAssignment, SecuritySelection, SetSecurityInput},
+    security_descriptor::{SecuritySelection, SetSecurityInput},
     state::{KernelDevice, KernelFileObject, KernelVpb},
 };
 
@@ -1060,14 +1060,37 @@ impl QueueContext {
             PreparedRequest::SetSecurity {
                 selection,
                 descriptor,
-                owner,
+                requestor,
             } => Ok(SetSecurityInput {
                 selection: *selection,
                 descriptor: descriptor.as_slice(),
-                owner: *owner,
+                requestor: *requestor,
             }),
             _ => Err(DriverError::InternalInvariantViolation),
         }
+    }
+}
+
+/// Whether the issuing token holds the volume-management privilege.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum VolumeManagement {
+    /// The privilege is enabled, or the requestor is the kernel.
+    Held,
+    /// The token lacks the privilege or has not enabled it.
+    Absent,
+}
+
+impl VolumeManagement {
+    /// Observes the issuing token without refusing the request.
+    /// # Errors
+    /// Returns a failed token capture.
+    fn observe(target: &ActiveIrp<'_>) -> Result<Self, IrpCompletion> {
+        let status = requestor_privilege_status(target, wdk_sys::SE_MANAGE_VOLUME_PRIVILEGE);
+        if status == wdk_sys::STATUS_PRIVILEGE_NOT_HELD {
+            return Ok(Self::Absent);
+        }
+        ensure_native_success(status)?;
+        Ok(Self::Held)
     }
 }
 
@@ -1075,11 +1098,10 @@ impl QueueContext {
 /// # Errors
 /// Returns the capture failure or access denied for a missing volume-management privilege.
 fn authorize_volume_management(target: &ActiveIrp<'_>) -> Result<(), IrpCompletion> {
-    let status = requestor_privilege_status(target, wdk_sys::SE_MANAGE_VOLUME_PRIVILEGE);
-    if status == wdk_sys::STATUS_PRIVILEGE_NOT_HELD {
-        return Err(IrpCompletion::from_error(DriverError::AccessDenied));
+    match VolumeManagement::observe(target)? {
+        VolumeManagement::Held => Ok(()),
+        VolumeManagement::Absent => Err(IrpCompletion::from_error(DriverError::AccessDenied)),
     }
-    ensure_native_success(status)
 }
 
 /// Checks symbolic-link authority from the active IRP before queue publication.
@@ -1092,9 +1114,8 @@ fn authorize_symbolic_link(target: &ActiveIrp<'_>) -> Result<(), IrpCompletion> 
     ))
 }
 
-/// Decides whether the issuing token may assign the captured descriptor's owner.
-/// # Errors
-/// Returns capture or token failures. A refused owner is a completed decision.
+/// Takes the issuing token's decision about a captured security change. Only the Windows access
+/// model consults it.
 #[cfg_attr(
     not(test),
     expect(
@@ -1102,23 +1123,22 @@ fn authorize_symbolic_link(target: &ActiveIrp<'_>) -> Result<(), IrpCompletion> 
         reason = "dispatch retains the IRP and the owned descriptor while native code checks the issuing token"
     )
 )]
-fn requestor_owner_assignment(
+fn requestor_modification_status(
     _target: &ActiveIrp<'_>,
+    _selection: SecuritySelection,
     _descriptor: &CapturedSetSecurityDescriptor,
-) -> Result<OwnerAssignment, IrpCompletion> {
+) -> NTSTATUS {
     #[cfg(not(test))]
-    {
-        let status = unsafe {
-            // SAFETY: The active dispatch retains the IRP, and capture validated the descriptor.
-            ffi::ext4win_require_assignable_owner(
-                _target.irp.as_ptr(),
-                _descriptor.address.as_ptr().cast(),
-            )
-        };
-        OwnerAssignment::from_status(status).map_err(IrpCompletion::from_error)
+    unsafe {
+        // SAFETY: The active dispatch retains the IRP, and capture validated the descriptor.
+        ffi::ext4win_require_permitted_modification(
+            _target.irp.as_ptr(),
+            _selection.information(),
+            _descriptor.address.as_ptr().cast(),
+        )
     }
     #[cfg(test)]
-    Err(IrpCompletion::from_error(DriverError::NotSupported))
+    wdk_sys::STATUS_NOT_SUPPORTED
 }
 
 /// Performs the native privilege check on the active issuing context.
@@ -1211,7 +1231,11 @@ pub(crate) enum PreparedFsControl {
     SetProject,
     QueryPosixAcl,
     SetPosixAcl,
-    SetPosixSecurity,
+    /// Inode mode or numeric ownership.
+    SetPosixSecurity {
+        /// Whether the issuing token manages volumes.
+        management: VolumeManagement,
+    },
     /// Buffered logical data usage.
     QueryFileRegions,
     SetDirectoryCasefold,
@@ -1365,8 +1389,8 @@ pub(crate) enum PreparedRequest {
         selection: SecuritySelection,
         /// Owned descriptor snapshot.
         descriptor: CapturedSetSecurityDescriptor,
-        /// Decision of the issuing token about a new owner.
-        owner: OwnerAssignment,
+        /// Decision of the issuing token about this change.
+        requestor: NTSTATUS,
     },
     /// Volume shadow-copy consistency barrier; no requestor buffer is deferred.
     Snapshot,
@@ -1517,10 +1541,13 @@ impl PreparedRequest {
                     .map_err(IrpCompletion::from_error)?;
                 let edit = ext4_security::SecurityEdit::decode(bytes)
                     .map_err(|error| IrpCompletion::from_error(error.into()))?;
-                if edit.requires_management() {
+                let management = if edit.requires_management() {
                     authorize_volume_management(target)?;
-                }
-                PreparedFsControl::SetPosixSecurity
+                    VolumeManagement::Held
+                } else {
+                    VolumeManagement::observe(target)?
+                };
+                PreparedFsControl::SetPosixSecurity { management }
             }
             FsControlCode::QueryInodeAttributes => PreparedFsControl::QueryInodeAttributes,
             FsControlCode::QueryPosixStat => PreparedFsControl::QueryPosixStat,
@@ -1781,16 +1808,12 @@ impl PreparedRequest {
                     set.security_descriptor_source(),
                     set.selection(),
                 )?;
-                let owner = if set.selection().selects_owner() {
-                    requestor_owner_assignment(target, &descriptor)?
-                } else {
-                    OwnerAssignment::Unchanged
-                };
+                let requestor = requestor_modification_status(target, set.selection(), &descriptor);
                 Ok((
                     Self::SetSecurity {
                         selection: set.selection(),
                         descriptor,
-                        owner,
+                        requestor,
                     },
                     QueueCancellationKey::File(
                         stack

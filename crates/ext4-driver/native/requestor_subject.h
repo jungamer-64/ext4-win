@@ -44,22 +44,31 @@ NTSTATUS NTAPI ext4win_require_requestor_privilege(PIRP irp, ULONG privilege)
     return allowed ? STATUS_SUCCESS : STATUS_PRIVILEGE_NOT_HELD;
 }
 
-/* A requestor may name itself, a group it can own objects as, or any owner while it holds the
- * restore privilege. Descriptor assignment applies exactly this rule to an explicit owner, so
- * its result is discarded. STATUS_INVALID_OWNER alone reports a completed check that failed. */
-NTSTATUS NTAPI ext4win_require_assignable_owner(PIRP irp, PSECURITY_DESCRIPTOR descriptor)
+/* The security runtime judges a new owner or integrity label by the current token, which only the
+ * issuing thread has. Applying the modification to a placeholder takes that decision before the
+ * request is deferred. It covers every requestor mode, because a server acts for its client in
+ * kernel mode. The handle already proves access to the system list. */
+NTSTATUS NTAPI ext4win_require_permitted_modification(
+    PIRP irp,
+    SECURITY_INFORMATION information,
+    PSECURITY_DESCRIPTOR modification)
 {
-    SECURITY_SUBJECT_CONTEXT subject;
-    PSECURITY_DESCRIPTOR assigned = NULL;
+    /* Self-relative, owned by the system, without access lists. */
+    static const struct {
+        SECURITY_DESCRIPTOR_RELATIVE Header;
+        UCHAR System[12];
+    } placeholder = {
+        { SECURITY_DESCRIPTOR_REVISION, 0, SE_SELF_RELATIVE, 20, 20, 0, 0 },
+        { 1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0 }
+    };
+    PSECURITY_DESCRIPTOR object = (PSECURITY_DESCRIPTOR)&placeholder;
     NTSTATUS status;
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) { return STATUS_INVALID_DEVICE_STATE; }
-    if (irp->RequestorMode == KernelMode) { return STATUS_SUCCESS; }
-    status = ext4win_capture_irp_subject(irp, &subject);
+    status = ext4win_require_requestor_process(irp);
     if (!NT_SUCCESS(status)) { return status; }
-    status = SeAssignSecurityEx(NULL, descriptor, &assigned, NULL, FALSE,
-        SEF_AVOID_PRIVILEGE_CHECK, &subject, IoGetFileObjectGenericMapping(), PagedPool);
-    if (NT_SUCCESS(status)) { (VOID)SeDeassignSecurity(&assigned); }
-    SeReleaseSubjectContext(&subject);
+    status = SeSetSecurityDescriptorInfoEx(NULL, &information, modification, &object,
+        SEF_AVOID_PRIVILEGE_CHECK, PagedPool, IoGetFileObjectGenericMapping());
+    if (object != (PSECURITY_DESCRIPTOR)&placeholder) { (VOID)SeDeassignSecurity(&object); }
     return status;
 }
 

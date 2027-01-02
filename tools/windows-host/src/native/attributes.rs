@@ -111,7 +111,30 @@ pub(super) fn change<T>(
 pub(super) fn managed<T: Send>(
     work: impl FnOnce() -> Result<T, ChangeError> + Send,
 ) -> Result<T, ChangeError> {
-    let (result, reversion) = with_volume_management(work).map_err(|failure| match failure {
+    managed_outcome(with_volume_management(work))
+}
+
+/// Runs one change with the volume-management privilege when the caller holds it, and with the
+/// caller's ordinary rights otherwise. The volume's access model decides whether those suffice.
+/// # Errors
+/// A lost thread leaves the outcome unknown. Otherwise returns the change's own failure.
+pub(super) fn managed_if_held<T: Send>(
+    work: impl Fn() -> Result<T, ChangeError> + Sync,
+) -> Result<T, ChangeError> {
+    match with_volume_management(&work) {
+        // The privilege is enabled before the change starts, so nothing ran.
+        Err(ManagementFailure::Preparation(_)) => work(),
+        outcome => managed_outcome(outcome),
+    }
+}
+
+/// Combines the change's own result with the end of its impersonation.
+/// # Errors
+/// Returns the failed stage in order: privilege, lost thread, change, reversion.
+fn managed_outcome<T>(
+    outcome: Result<(Result<T, ChangeError>, io::Result<()>), ManagementFailure>,
+) -> Result<T, ChangeError> {
+    let (result, reversion) = outcome.map_err(|failure| match failure {
         ManagementFailure::Preparation(error) => ChangeError::Preparation(error),
         ManagementFailure::Unacknowledged(source) => ChangeError::Unacknowledged {
             source,

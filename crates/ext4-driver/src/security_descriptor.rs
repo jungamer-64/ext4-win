@@ -488,56 +488,28 @@ impl SecuritySelection {
         ext4_security::Components::new(self.0).map_err(|_| DriverError::NotSupported)
     }
 
-    /// Returns the complete selection for native component selection.
-    pub(crate) const fn queried(self) -> wdk_sys::SECURITY_INFORMATION {
+    /// Returns the complete selection for the native security runtime.
+    pub(crate) const fn information(self) -> wdk_sys::SECURITY_INFORMATION {
         self.0
     }
 
-    /// Returns the selection for native composition with a stored descriptor.
-    /// # Errors
-    ///
-    /// Rejects separate updates of labels, attributes and policies inside the system list.
-    pub(crate) fn modified(self) -> DriverResult<wdk_sys::SECURITY_INFORMATION> {
-        if self.0 & (Self::SYSTEM_PARTS | Self::BACKUP) != 0 {
-            return Err(DriverError::NotSupported);
-        }
-        Ok(self.0)
-    }
-
-    /// Returns the components that the captured modification must contain.
+    /// Returns the components that the captured modification must contain. Labels, attributes
+    /// and policies are entries of the system list.
     pub(crate) const fn required_information(self) -> wdk_sys::SECURITY_INFORMATION {
-        self.0 & Self::DESCRIPTOR
-    }
-
-    /// Whether the request names a new owner.
-    pub(crate) const fn selects_owner(self) -> bool {
-        self.0 & wdk_sys::OWNER_SECURITY_INFORMATION != 0
-    }
-}
-
-/// Requestor's authority over the owner named by a captured modification.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum OwnerAssignment {
-    /// The modification names no owner.
-    Unchanged,
-    /// The requestor's token may assign this owner.
-    Permitted,
-    /// The completed token check refused this owner.
-    Refused,
-}
-
-impl OwnerAssignment {
-    /// Separates a completed refusal from a failed token check.
-    /// # Errors
-    /// Preserves every other failing status.
-    pub(crate) fn from_status(status: wdk_sys::NTSTATUS) -> DriverResult<Self> {
-        if status == wdk_sys::STATUS_INVALID_OWNER {
-            Ok(Self::Refused)
-        } else if status < 0 {
-            Err(DriverError::SecurityCheckFailed(status))
-        } else {
-            Ok(Self::Permitted)
+        if self.0 & Self::BACKUP != 0 {
+            return Self::DESCRIPTOR;
         }
+        let system = if self.0 & Self::SYSTEM_PARTS == 0 {
+            0
+        } else {
+            wdk_sys::SACL_SECURITY_INFORMATION
+        };
+        self.0 & Self::DESCRIPTOR | system
+    }
+
+    /// Whether the modification replaces the access list.
+    pub(crate) const fn replaces_access_list(self) -> bool {
+        self.required_information() & wdk_sys::DACL_SECURITY_INFORMATION != 0
     }
 }
 
@@ -548,8 +520,8 @@ pub(crate) struct SetSecurityInput<'a> {
     pub(crate) selection: SecuritySelection,
     /// Validated self-relative modification.
     pub(crate) descriptor: &'a [u8],
-    /// Token decision made while the issuing thread was current.
-    pub(crate) owner: OwnerAssignment,
+    /// Status of the security runtime's decision, taken while the issuing thread was current.
+    pub(crate) requestor: wdk_sys::NTSTATUS,
 }
 
 #[cfg(test)]
@@ -600,22 +572,20 @@ mod tests {
         };
         const PROTECTED_DACL: u32 = 0x8000_0000;
         const LABEL: u32 = 0x10;
-        for (raw, posix, modified) in [
+        const BACKUP: u32 = 0x0001_0000;
+        for (raw, posix, required) in [
             (
                 OWNER | GROUP | DACL,
                 Ok(OWNER | GROUP | DACL),
-                Ok(OWNER | GROUP | DACL),
+                OWNER | GROUP | DACL,
             ),
-            (DACL | SACL, Err(DriverError::AccessDenied), Ok(DACL | SACL)),
+            (DACL | SACL, Err(DriverError::AccessDenied), DACL | SACL),
+            (DACL | PROTECTED_DACL, Err(DriverError::NotSupported), DACL),
+            (LABEL, Err(DriverError::NotSupported), SACL),
             (
-                DACL | PROTECTED_DACL,
+                BACKUP,
                 Err(DriverError::NotSupported),
-                Ok(DACL | PROTECTED_DACL),
-            ),
-            (
-                LABEL,
-                Err(DriverError::NotSupported),
-                Err(DriverError::NotSupported),
+                OWNER | GROUP | DACL | SACL,
             ),
         ] {
             let selection = SecuritySelection::from_raw(raw);
@@ -623,30 +593,15 @@ mod tests {
                 selection.and_then(|selection| Ok(selection.posix_components()?.bits())),
                 posix
             );
-            assert_eq!(selection.and_then(SecuritySelection::modified), modified);
-            assert_eq!(selection.map(SecuritySelection::queried), Ok(raw));
-        }
-        assert_eq!(
-            SecuritySelection::from_raw(DACL | PROTECTED_DACL)
-                .map(SecuritySelection::required_information),
-            Ok(DACL)
-        );
-    }
-
-    #[test]
-    fn only_a_completed_check_decides_owner_assignment() {
-        use super::OwnerAssignment;
-        for (status, decision) in [
-            (wdk_sys::STATUS_SUCCESS, Ok(OwnerAssignment::Permitted)),
-            (wdk_sys::STATUS_INVALID_OWNER, Ok(OwnerAssignment::Refused)),
-            (
-                wdk_sys::STATUS_INSUFFICIENT_RESOURCES,
-                Err(DriverError::SecurityCheckFailed(
-                    wdk_sys::STATUS_INSUFFICIENT_RESOURCES,
-                )),
-            ),
-        ] {
-            assert_eq!(OwnerAssignment::from_status(status), decision);
+            assert_eq!(selection.map(SecuritySelection::information), Ok(raw));
+            assert_eq!(
+                selection.map(SecuritySelection::required_information),
+                Ok(required)
+            );
+            assert_eq!(
+                selection.map(SecuritySelection::replaces_access_list),
+                Ok(required & DACL != 0)
+            );
         }
     }
 

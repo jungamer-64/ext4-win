@@ -1,11 +1,9 @@
 //! Windows descriptor boundary for authoritative ext4 ownership and POSIX access policy.
 use super::DriverMutationPass;
 use crate::access_authority::{AccessAuthority, AccessSnapshot};
-use crate::irp::{CapturedRequestorOutput, IrpCompletion, PendingIrpLease};
+use crate::irp::{CapturedRequestorOutput, IrpCompletion, PendingIrpLease, VolumeManagement};
 use crate::kernel::status::{DriverError, DriverResult};
-use crate::security_descriptor::{
-    OwnerAssignment, SecurityDescriptorRef, SecuritySelection, SetSecurityInput,
-};
+use crate::security_descriptor::{SecurityDescriptorRef, SecuritySelection, SetSecurityInput};
 use crate::state::OpenedObject;
 use ext4_core::{CommittedReadPass, DirectoryNodeId, Ext4Access, NodeId};
 use ext4_security::{Components, Descriptor, IdentityMap, NtDescriptor};
@@ -188,8 +186,10 @@ pub(crate) fn query(
         }
         AccessAuthority::Nt(volume) => {
             let descriptor = volume.resolve(read, &observed, request.parent)?;
-            let selected =
-                crate::kernel::security_object::select(&descriptor, request.selection.queried())?;
+            let selected = crate::kernel::security_object::select(
+                &descriptor,
+                request.selection.information(),
+            )?;
             copy_descriptor(selected.as_slice(), request.output)
         }
     }
@@ -234,7 +234,10 @@ pub(crate) enum SecuritySource {
     /// Windows security descriptor and selection.
     Descriptor,
     /// Buffered inode control with requestor privilege checked before dispatch.
-    Posix,
+    Posix {
+        /// Observation of the issuing token.
+        management: VolumeManagement,
+    },
     /// Conditional access or default ACL replacement.
     Acl,
 }
@@ -259,14 +262,16 @@ pub(crate) fn set(
             let request = SetSecurityRequest::decode(request)?;
             let map = match access.authority() {
                 AccessAuthority::Posix(map) => map,
-                AccessAuthority::Nt(volume) => return modify(&request, mutation, volume),
+                AccessAuthority::Nt(volume) => {
+                    return volume.modify(mutation, request.node, request.parent, request.input);
+                }
             };
             let components = request.input.selection.posix_components()?;
             let current = mutation.load_access(request.node)?;
             let security = Descriptor::decode(request.input.descriptor, map, components, &current)?;
             (request.node, current.security(), security)
         }
-        SecuritySource::Posix => {
+        SecuritySource::Posix { management } => {
             let mut request = request;
             super::file_system_control::authorize_path_handle(&mut request, volume)?;
             let (node, edit) = request.with_active(|active| {
@@ -279,6 +284,9 @@ pub(crate) fn set(
                 opened.require_security_write(&edit)?;
                 Ok::<_, DriverError>((opened.node(), edit))
             })?;
+            if matches!(edit, ext4_security::SecurityEdit::Ownership(_)) {
+                access.authority().require_numeric_ownership(management)?;
+            }
             let current = mutation.load_access(node)?.security();
             let security = edit
                 .resolve(current, access.map())?
@@ -301,34 +309,6 @@ pub(crate) fn set(
     }
     let node = mutation.node(node)?;
     mutation.set_posix_security(node, security)?;
-    Ok(SetSecurityOutcome::Staged)
-}
-
-/// Composes the captured modification with the effective descriptor and stores the result. The
-/// inode's own ownership and mode belong to Linux and keep their values.
-/// # Errors
-/// Rejects an owner that the requestor cannot assign and components outside owner, group and
-/// both lists. Propagates resolution, composition and attribute staging failures.
-fn modify(
-    request: &SetSecurityRequest<'_>,
-    mutation: &mut DriverMutationPass<'_, '_, '_>,
-    volume: &crate::access_authority::VolumeSecurity,
-) -> DriverResult<SetSecurityOutcome> {
-    let information = request.input.selection.modified()?;
-    if request.input.owner == OwnerAssignment::Refused {
-        return Err(DriverError::SecurityCheckFailed(
-            wdk_sys::STATUS_INVALID_OWNER,
-        ));
-    }
-    let observed = mutation.observe_node(request.node)?;
-    let current = volume.resolve(mutation, &observed, request.parent)?;
-    let modified =
-        crate::kernel::security_object::modify(&current, information, request.input.descriptor)?;
-    // An inherited policy that the request confirms must still become this inode's own.
-    if crate::access_authority::is_stored(&observed) && modified.bytes() == current.bytes() {
-        return Ok(SetSecurityOutcome::Unchanged);
-    }
-    volume.store(&modified, mutation, request.node)?;
     Ok(SetSecurityOutcome::Staged)
 }
 
