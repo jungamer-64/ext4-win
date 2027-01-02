@@ -3,8 +3,10 @@
 //! The ext4 directory remains namespace authority. Each inode's private xattr is a bounded
 //! projection keyed by parent allocation incarnation and exact name. External namespace edits
 //! leave harmless unused records; readers require the current directory relation before using
-//! one. Encrypted directories never publish or persist plaintext aliases. Layout exhaustion
-//! admits a link without an alias; failures after storage admission abort the whole mutation.
+//! one. The record of a single link fits in the inode beside the Windows attributes, because a
+//! per-link value in the external attribute block would make that block unshareable. Encrypted
+//! directories never publish or persist plaintext aliases. Layout exhaustion admits a link
+//! without an alias; failures after storage admission abort the whole mutation.
 
 use crate::kernel::name_expression::{NameCase, upcase};
 use crate::kernel::status::{DriverError, DriverResult};
@@ -21,12 +23,14 @@ use ext4_core::{
 
 /// Bounded projection budget per inode, independent from the ext4 hard-link limit.
 const LINKSET_BYTES: usize = 4096;
-/// On-disk linkset encoding version.
-const VERSION: [u8; 4] = 1_u32.to_le_bytes();
-/// Fixed record prefix: parent inode, parent generation, name length, alias length.
-const RECORD_PREFIX: usize = 11;
+/// Link key bytes at the start of a record.
+const KEY_BYTES: usize = 5;
+/// Space-padded base and extension of an alias, without the dot.
+const PADDED_BYTES: usize = 11;
+/// Complete record: link key, then padded alias.
+const RECORD_BYTES: usize = 16;
 /// Local name of the private per-inode link alias set.
-const SHORT_NAMES_LOCAL: &[u8] = b"ext4win.shortnames";
+const SHORT_NAMES_LOCAL: &[u8] = b"ext4win.dos";
 
 /// An admitted ASCII DOS component, with no allocation or platform encoding ambiguity.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -104,6 +108,42 @@ impl ShortName {
             bytes,
         )?;
         Ok(result)
+    }
+
+    /// Encodes the base and the extension as two space-padded fields.
+    fn padded(&self) -> [u8; PADDED_BYTES] {
+        let mut parts = self.bytes().split(|byte| *byte == b'.');
+        let mut field = |width| {
+            let part = parts.next().unwrap_or_default();
+            part.iter().chain(core::iter::repeat(&b' ')).take(width)
+        };
+        let (base, extension) = (field(8), field(3));
+        let mut padded = [b' '; PADDED_BYTES];
+        for (target, source) in padded.iter_mut().zip(base.chain(extension)) {
+            *target = *source;
+        }
+        padded
+    }
+
+    /// Decodes two space-padded fields.
+    /// # Errors
+    /// Rejects an empty base, inner padding and characters outside the DOS alphabet.
+    fn from_padded(fields: &[u8]) -> DriverResult<Self> {
+        let (base, extension) = fields
+            .split_at_checked(8)
+            .filter(|(_, extension)| extension.len() == 3)
+            .ok_or(DriverError::InvalidWindowsMetadata)?;
+        let (base, extension) = (base.trim_ascii_end(), extension.trim_ascii_end());
+        let mut text = [0_u8; 12];
+        let mut used = 0_usize;
+        let dot: &[u8] = if extension.is_empty() { b"" } else { b"." };
+        for byte in base.iter().chain(dot).chain(extension) {
+            append_candidate(&mut text, &mut used, *byte)?;
+        }
+        Self::parse(
+            text.get(..used)
+                .ok_or(DriverError::InvalidWindowsMetadata)?,
+        )
     }
 
     /// Borrows initialized ASCII bytes.
@@ -249,77 +289,52 @@ fn xattr_name() -> DriverResult<XattrName> {
     Ok(XattrName::new(XattrNamespace::User, SHORT_NAMES_LOCAL)?)
 }
 
-/// One borrowed, fully framed linkset record.
+/// Identifies one link of an inode: the parent's inode number and allocation generation, and the
+/// exact ext4 name. Two links of one inode collide with negligible probability, and a collision
+/// can only show one link's alias for the other.
+fn link_key(parent: DirectoryNodeId, generation: u32, name: &Ext4Name) -> [u8; KEY_BYTES] {
+    let parent = NodeId::Directory(parent).inode().as_u32().to_le_bytes();
+    let hash = parent
+        .iter()
+        .chain(&generation.to_le_bytes())
+        .chain(name.bytes())
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+    let [a, b, c, d, e, ..] = (hash ^ (hash >> 40)).to_le_bytes();
+    [a, b, c, d, e]
+}
+
+/// One borrowed linkset record.
 struct LinkRecord<'a> {
     /// Whole encoded record, for lossless retention of unrelated hard links.
-    encoded: &'a [u8],
-    /// Parent inode number.
-    parent: u32,
-    /// Parent allocation generation.
-    generation: u32,
-    /// Exact plaintext ext4 name; never present for encrypted parents.
-    name: &'a [u8],
+    encoded: &'a [u8; RECORD_BYTES],
+    /// Link that the alias belongs to. Links below encrypted parents never have a record.
+    key: [u8; KEY_BYTES],
     /// Validated alias.
     alias: ShortName,
 }
 
 /// Decodes complete records; no partially validated persisted value reaches lookup.
 /// # Errors
-/// Returns malformed framing, names, aliases or the visitor's failure.
+/// Returns malformed framing, aliases or the visitor's failure.
 fn records(
     bytes: &[u8],
     mut visit: impl FnMut(LinkRecord<'_>) -> DriverResult<()>,
 ) -> DriverResult<()> {
-    if bytes.len() > LINKSET_BYTES || bytes.get(..4) != Some(&VERSION) {
+    let (complete, partial) = bytes.as_chunks::<RECORD_BYTES>();
+    if bytes.len() > LINKSET_BYTES || !partial.is_empty() {
         return Err(DriverError::InvalidWindowsMetadata);
     }
-    let mut remaining = bytes.get(4..).ok_or(DriverError::InvalidWindowsMetadata)?;
-    while !remaining.is_empty() {
-        let prefix: &[u8; RECORD_PREFIX] = remaining
-            .get(..RECORD_PREFIX)
-            .ok_or(DriverError::InvalidWindowsMetadata)?
-            .try_into()
-            .map_err(|_| DriverError::InvalidWindowsMetadata)?;
-        let parent = u32::from_le_bytes(
-            prefix[..4]
-                .try_into()
-                .map_err(|_| DriverError::InvalidWindowsMetadata)?,
-        );
-        let generation = u32::from_le_bytes(
-            prefix[4..8]
-                .try_into()
-                .map_err(|_| DriverError::InvalidWindowsMetadata)?,
-        );
-        let length = usize::from(u16::from_le_bytes([prefix[8], prefix[9]]));
-        let alias_length = usize::from(prefix[10]);
-        let name_end = RECORD_PREFIX
-            .checked_add(length)
+    for encoded in complete {
+        let (key, alias) = encoded
+            .split_first_chunk::<KEY_BYTES>()
             .ok_or(DriverError::InvalidWindowsMetadata)?;
-        let end = name_end
-            .checked_add(alias_length)
-            .ok_or(DriverError::InvalidWindowsMetadata)?;
-        let encoded = remaining
-            .get(..end)
-            .ok_or(DriverError::InvalidWindowsMetadata)?;
-        let name = encoded
-            .get(RECORD_PREFIX..name_end)
-            .ok_or(DriverError::InvalidWindowsMetadata)?;
-        Ext4Name::validate_bytes(name).map_err(|_| DriverError::InvalidWindowsMetadata)?;
-        let alias = ShortName::parse(
-            encoded
-                .get(name_end..)
-                .ok_or(DriverError::InvalidWindowsMetadata)?,
-        )?;
         visit(LinkRecord {
             encoded,
-            parent,
-            generation,
-            name,
-            alias,
+            key: *key,
+            alias: ShortName::from_padded(alias)?,
         })?;
-        remaining = remaining
-            .get(end..)
-            .ok_or(DriverError::InvalidWindowsMetadata)?;
     }
     Ok(())
 }
@@ -382,30 +397,16 @@ fn alias_in_value(
     let Some(value) = value else {
         return Ok(None);
     };
-    stored_alias(
-        value.bytes(),
-        NodeId::Directory(parent).inode().as_u32(),
-        generation,
-        name.bytes(),
-    )
+    stored_alias(value.bytes(), link_key(parent, generation, name))
 }
 
 /// Requires an exact parent incarnation and spelling within a complete validated linkset.
 /// # Errors
 /// Returns malformed framing or more than one projection for the same link.
-fn stored_alias(
-    bytes: &[u8],
-    parent: u32,
-    generation: u32,
-    name: &[u8],
-) -> DriverResult<Option<ShortName>> {
+fn stored_alias(bytes: &[u8], key: [u8; KEY_BYTES]) -> DriverResult<Option<ShortName>> {
     let mut found = None;
     records(bytes, |record| {
-        if record.parent == parent
-            && record.generation == generation
-            && record.name == name
-            && found.replace(record.alias).is_some()
-        {
+        if record.key == key && found.replace(record.alias).is_some() {
             return Err(DriverError::InvalidWindowsMetadata);
         }
         Ok(())
@@ -936,43 +937,26 @@ pub(crate) fn store(
     };
     let xattrs = mutation.staged_xattrs(node)?;
     let key = xattr_name()?;
-    let mut bytes = DriverVec::try_copied_from_slice(&VERSION)?;
+    let link = link_key(parent, prepared.generation, name);
+    let mut bytes = DriverVec::new();
     if let Some(value) = xattrs.get(&key) {
         records(value.bytes(), |record| {
-            if record.parent != NodeId::Directory(parent).inode().as_u32()
-                || record.generation != prepared.generation
-                || record.name != name.bytes()
-            {
+            if record.key != link {
                 bytes.try_extend_from_copy_slice(record.encoded)?;
             }
             Ok(())
         })?;
     }
     drop(xattrs);
-    let record_length = RECORD_PREFIX
-        .checked_add(name.bytes().len())
-        .and_then(|length| length.checked_add(prepared.alias.bytes().len()))
-        .ok_or(DriverError::InvalidWindowsMetadata)?;
     if bytes
         .len()
-        .checked_add(record_length)
+        .checked_add(RECORD_BYTES)
         .is_none_or(|length| length > LINKSET_BYTES)
     {
         return prepared.storage.exhausted();
     }
-    // Reserve only the final record's bytes. If the hint fails, the original
-    // fieldwise appends still decide whether serialization succeeds.
-    bytes.try_reserve_exact(record_length).unwrap_or_default();
-    bytes.try_extend_from_copy_slice(&NodeId::Directory(parent).inode().as_u32().to_le_bytes())?;
-    bytes.try_extend_from_copy_slice(&prepared.generation.to_le_bytes())?;
-    bytes.try_extend_from_copy_slice(
-        &u16::try_from(name.bytes().len())
-            .map_err(|_| DriverError::InvalidName)?
-            .to_le_bytes(),
-    )?;
-    bytes.try_push(prepared.alias.length)?;
-    bytes.try_extend_from_copy_slice(name.bytes())?;
-    bytes.try_extend_from_copy_slice(prepared.alias.bytes())?;
+    bytes.try_extend_from_copy_slice(&link)?;
+    bytes.try_extend_from_copy_slice(&prepared.alias.padded())?;
     if mutation.xattr_fits(node, xattr_name()?, XattrValue::new(bytes.as_slice())?)? {
         let selected = mutation.node(node)?;
         mutation.set_xattr(selected, key, XattrValue::new(bytes.as_slice())?)?;
@@ -1003,34 +987,21 @@ enum LinksetRemoval {
 /// Validates a whole linkset before retaining any encoded records.
 /// # Errors
 /// Returns malformed linkset data or a failed allocation for a mixed set of survivors.
-fn linkset_without(bytes: &[u8], parent: u32, name: &[u8]) -> DriverResult<LinksetRemoval> {
-    // Forgetting a link retires its exact spelling even in a stale parent incarnation.
-    let removes = |record: &LinkRecord<'_>| record.parent == parent && record.name == name;
-    let mut removed = false;
-    let mut retained = false;
+fn linkset_without(bytes: &[u8], key: [u8; KEY_BYTES]) -> DriverResult<LinksetRemoval> {
+    let mut survivors = DriverVec::new();
     records(bytes, |record| {
-        if removes(&record) {
-            removed = true;
-        } else {
-            retained = true;
-        }
-        Ok(())
-    })?;
-    if !removed {
-        return Ok(LinksetRemoval::Unchanged);
-    }
-    if !retained {
-        return Ok(LinksetRemoval::RemoveAttribute);
-    }
-
-    let mut survivors = DriverVec::try_copied_from_slice(&VERSION)?;
-    records(bytes, |record| {
-        if !removes(&record) {
+        if record.key != key {
             survivors.try_extend_from_copy_slice(record.encoded)?;
         }
         Ok(())
     })?;
-    Ok(LinksetRemoval::Survivors(survivors))
+    Ok(if survivors.len() == bytes.len() {
+        LinksetRemoval::Unchanged
+    } else if survivors.is_empty() {
+        LinksetRemoval::RemoveAttribute
+    } else {
+        LinksetRemoval::Survivors(survivors)
+    })
 }
 
 /// Removes only this link's projection while the inode is still staged and live.
@@ -1047,11 +1018,11 @@ pub(crate) fn forget(
     let Some(value) = xattrs.get(&key) else {
         return Ok(());
     };
-    let change = linkset_without(
-        value.bytes(),
-        NodeId::Directory(parent).inode().as_u32(),
-        name.bytes(),
-    )?;
+    let generation = mutation
+        .load_node_metadata(NodeId::Directory(parent))?
+        .generation()
+        .as_u32();
+    let change = linkset_without(value.bytes(), link_key(parent, generation, name))?;
     drop(xattrs);
     match change {
         LinksetRemoval::Unchanged => {}
@@ -1075,48 +1046,63 @@ pub(crate) fn forget(
 mod tests {
     use super::*;
 
+    /// One complete record of a link below `parent`.
+    /// # Errors
+    /// Returns an invalid fixture name or alias.
+    fn record(
+        parent: DirectoryNodeId,
+        generation: u32,
+        name: &[u8],
+        alias: &[u8],
+    ) -> DriverResult<[u8; RECORD_BYTES]> {
+        let mut bytes = [0; RECORD_BYTES];
+        let key = link_key(parent, generation, &Ext4Name::new(name)?);
+        for (target, source) in bytes
+            .iter_mut()
+            .zip(key.into_iter().chain(ShortName::parse(alias)?.padded()))
+        {
+            *target = source;
+        }
+        Ok(bytes)
+    }
+
     #[test]
     fn forgetting_a_link_checks_the_full_set_and_preserves_only_exact_survivors() {
         let result = (|| -> DriverResult<()> {
-            let current = b"\x02\0\0\0\x07\0\0\0\x03\0\x05oneONE~1";
-            let stale = b"\x02\0\0\0\x06\0\0\0\x03\0\x05oneOLD~1";
-            let foreign = b"\x03\0\0\0\x09\0\0\0\x03\0\x05oneFAR~1";
-            let other = b"\x02\0\0\0\x07\0\0\0\x03\0\x05twoTWO~1";
+            let parent = DirectoryNodeId::ROOT;
+            let key = |name: &[u8]| DriverResult::Ok(link_key(parent, 7, &Ext4Name::new(name)?));
+            let current = record(parent, 7, b"one", b"ONE~1")?;
+            // Another incarnation of the directory number names a different link.
+            let stale = record(parent, 6, b"one", b"OLD~1")?;
+            let other = record(parent, 7, b"two", b"TWO~1.TXT")?;
 
             assert!(matches!(
-                linkset_without(&VERSION, 2, b"one")?,
-                LinksetRemoval::Unchanged
-            ));
-            let mut bytes = DriverVec::try_copied_from_slice(&VERSION)?;
-            bytes.try_extend_from_copy_slice(current)?;
-            bytes.try_extend_from_copy_slice(stale)?;
-            assert!(matches!(
-                linkset_without(bytes.as_slice(), 2, b"ONE")?,
+                linkset_without(&[], key(b"one")?)?,
                 LinksetRemoval::Unchanged
             ));
             assert!(matches!(
-                linkset_without(bytes.as_slice(), 2, b"one")?,
+                linkset_without(&current, key(b"ONE")?)?,
+                LinksetRemoval::Unchanged
+            ));
+            assert!(matches!(
+                linkset_without(&current, key(b"one")?)?,
                 LinksetRemoval::RemoveAttribute
             ));
-            bytes.try_extend_from_copy_slice(foreign)?;
-            bytes.try_extend_from_copy_slice(other)?;
+            let all = [stale, current, other];
             let LinksetRemoval::Survivors(survivors) =
-                linkset_without(bytes.as_slice(), 2, b"one")?
+                linkset_without(all.as_flattened(), key(b"one")?)?
             else {
                 return Err(DriverError::InternalInvariantViolation);
             };
-            let mut expected = DriverVec::try_copied_from_slice(&VERSION)?;
-            expected.try_extend_from_copy_slice(foreign)?;
-            expected.try_extend_from_copy_slice(other)?;
-            assert_eq!(survivors, expected);
+            assert_eq!(survivors.as_slice(), [stale, other].as_flattened());
 
-            let truncated = bytes
-                .as_slice()
+            let truncated = all
+                .as_flattened()
                 .split_last()
                 .ok_or(DriverError::InvalidWindowsMetadata)?
                 .1;
             assert!(matches!(
-                linkset_without(truncated, 2, b"absent"),
+                linkset_without(truncated, key(b"absent")?),
                 Err(DriverError::InvalidWindowsMetadata)
             ));
             Ok(())
@@ -1214,6 +1200,21 @@ mod tests {
         assert!(ShortName::parse(b"BAD NAME.TXT").is_err());
         assert!(ShortName::parse(b"123456789.X").is_err());
         assert!(records(&[1, 0, 0, 0, 5], |_| Ok(())).is_err());
+        for alias in [b"A".as_slice(), b"LONGDO~1.FIL", b"NOEXT~12", b"X.Y"] {
+            let parsed = ShortName::parse(alias);
+            assert_eq!(
+                parsed.and_then(|alias| ShortName::from_padded(&alias.padded())),
+                parsed
+            );
+        }
+        for malformed in [
+            b"        TXT".as_slice(),
+            b"A B     TXT",
+            b"short",
+            b"lower   TXT",
+        ] {
+            assert!(ShortName::from_padded(malformed).is_err());
+        }
     }
 
     #[test]
@@ -1226,15 +1227,15 @@ mod tests {
             assert!(!has_stored_linkset(&xattrs));
             assert_eq!(alias_in_xattrs(&xattrs, parent, &name, unavailable)?, None);
 
-            let bytes = b"\x01\0\0\0\x02\0\0\0\x07\0\0\0\x08\0\x05long-oneONE~1";
+            let bytes = record(parent, 7, b"long-one", b"ONE~1")?;
             xattrs.insert(
                 XattrName::new(XattrNamespace::Trusted, SHORT_NAMES_LOCAL)?,
-                XattrValue::new(bytes)?,
+                XattrValue::new(&bytes)?,
             )?;
             assert!(!has_stored_linkset(&xattrs));
             assert_eq!(alias_in_xattrs(&xattrs, parent, &name, unavailable)?, None);
 
-            xattrs.insert(xattr_name()?, XattrValue::new(bytes)?)?;
+            xattrs.insert(xattr_name()?, XattrValue::new(&bytes)?)?;
             assert!(has_stored_linkset(&xattrs));
             assert_eq!(
                 alias_in_xattrs(&xattrs, parent, &name, unavailable),
@@ -1270,15 +1271,14 @@ mod tests {
             let parent = DirectoryNodeId::ROOT;
             let name = Ext4Name::new(b"long-one")?;
             let different_spelling = Ext4Name::new(b"LONG-ONE")?;
+            let value = record(parent, 7, b"long-one", b"ONE~1")?;
             let mut key = None;
             let mut key_addresses = alloc::vec::Vec::new();
             let mut read_value = |key: &XattrName| {
                 assert_eq!(key.namespace(), XattrNamespace::User);
                 assert_eq!(key.local(), SHORT_NAMES_LOCAL);
                 key_addresses.push(key.local().as_ptr());
-                Ok(Some(XattrValue::new(
-                    b"\x01\0\0\0\x02\0\0\0\x07\0\0\0\x08\0\x05long-oneONE~1",
-                )?))
+                Ok(Some(XattrValue::new(&value)?))
             };
             assert_eq!(
                 prepared_sibling_alias(&mut key, parent, 7, &name, &mut read_value)?,
@@ -1311,65 +1311,30 @@ mod tests {
     }
 
     #[test]
-    fn stored_aliases_borrow_exact_short_and_long_components() {
-        let result = (|| -> DriverResult<()> {
-            let first = b"\x01\0\0\0\x02\0\0\0\x07\0\0\0\x01\0\x05xONE~1";
-            let longest = [b'y'; 255];
-            let mut bytes = DriverVec::try_copied_from_slice(first)?;
-            bytes.try_extend_from_copy_slice(b"\x03\0\0\0\x09\0\0\0\xff\0\x05")?;
-            bytes.try_extend_from_copy_slice(&longest)?;
-            bytes.try_extend_from_copy_slice(b"TWO~2")?;
-            let bytes = bytes.as_slice();
-            let mut remaining = bytes
-                .get(VERSION.len()..)
-                .ok_or(DriverError::InvalidParameter)?;
-            records(bytes, |record| {
-                assert_eq!(record.encoded.as_ptr(), remaining.as_ptr());
-                let payload = remaining
-                    .get(RECORD_PREFIX..)
-                    .ok_or(DriverError::InvalidParameter)?;
-                assert_eq!(record.name.as_ptr(), payload.as_ptr());
-                remaining = remaining
-                    .get(record.encoded.len()..)
-                    .ok_or(DriverError::InvalidParameter)?;
-                Ok(())
-            })?;
-            assert!(remaining.is_empty());
-            assert_eq!(
-                stored_alias(bytes, 2, 7, b"x")?,
-                Some(ShortName::parse(b"ONE~1")?)
-            );
-            assert_eq!(
-                stored_alias(bytes, 3, 9, &longest)?,
-                Some(ShortName::parse(b"TWO~2")?)
-            );
-            assert_eq!(stored_alias(bytes, 3, 7, &longest)?, None);
-            Ok(())
-        })();
-        assert_eq!(result, Ok(()));
-    }
-
-    #[test]
     fn persisted_aliases_are_scoped_to_exact_links_and_parent_incarnations() {
-        let bytes = b"\x01\0\0\0\x02\0\0\0\x07\0\0\0\x08\0\x05long-oneONE~1\x03\0\0\0\x09\0\0\0\x08\0\x05long-twoTWO~2";
         let result = (|| -> DriverResult<()> {
+            let parent = DirectoryNodeId::ROOT;
+            let longest = [b'y'; 255];
+            let records = [
+                record(parent, 7, b"long-one", b"ONE~1")?,
+                record(parent, 7, &longest, b"TWO~2.RS")?,
+            ];
+            let find = |generation, name: &[u8]| {
+                stored_alias(
+                    records.as_flattened(),
+                    link_key(parent, generation, &Ext4Name::new(name)?),
+                )
+            };
+            assert_eq!(find(7, b"long-one")?, Some(ShortName::parse(b"ONE~1")?));
+            assert_eq!(find(7, &longest)?, Some(ShortName::parse(b"TWO~2.RS")?));
+            assert_eq!(find(8, b"long-one")?, None);
+            assert_eq!(find(7, b"LONG-ONE")?, None);
+            let duplicate = [records[0], records[0]];
             assert_eq!(
-                stored_alias(bytes, 2, 7, b"long-one")?,
-                Some(ShortName::parse(b"ONE~1")?)
-            );
-            assert_eq!(
-                stored_alias(bytes, 3, 9, b"long-two")?,
-                Some(ShortName::parse(b"TWO~2")?)
-            );
-            assert_eq!(stored_alias(bytes, 2, 8, b"long-one")?, None);
-            assert_eq!(stored_alias(bytes, 2, 7, b"LONG-ONE")?, None);
-            assert_eq!(stored_alias(bytes, 3, 9, b"long-one")?, None);
-            let mut duplicate = DriverVec::try_copied_from_slice(bytes)?;
-            duplicate.try_extend_from_copy_slice(
-                bytes.get(4..28).ok_or(DriverError::InvalidParameter)?,
-            )?;
-            assert_eq!(
-                stored_alias(duplicate.as_slice(), 2, 7, b"long-one"),
+                stored_alias(
+                    duplicate.as_flattened(),
+                    link_key(parent, 7, &Ext4Name::new(b"long-one")?)
+                ),
                 Err(DriverError::InvalidWindowsMetadata)
             );
             Ok(())
