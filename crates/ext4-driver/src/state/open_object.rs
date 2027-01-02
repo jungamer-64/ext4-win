@@ -967,6 +967,8 @@ pub(super) struct OpenedHandleState {
     metadata_grants: MetadataGrants,
     /// Namespace interpretation selected when this handle was opened.
     node_mode: OpenedNodeMode,
+    /// Path components that the create spelled by their short names.
+    aliases: OpenedAliases,
     /// Shared current identity of the namespace link selected by this handle.
     location: OpenedLocationLease,
     /// One-way cleanup lifecycle shared with the synchronous control plane.
@@ -1074,6 +1076,7 @@ impl OpenedHandleState {
         Self {
             metadata_grants,
             node_mode,
+            aliases: OpenedAliases::new(),
             location,
             lifecycle: HandleLifecycle::active(),
             release: HandleReleaseMark::retained(),
@@ -1218,6 +1221,11 @@ impl OpenedHandle {
             self.state.retained_share = RetainedShareClass::Stream;
         }
         self
+    }
+
+    /// Keeps the short spellings of this create before the prepared CCB can become visible.
+    pub(crate) fn set_opened_aliases(&mut self, aliases: OpenedAliases) {
+        self.state.aliases = aliases;
     }
 
     /// Returns the original share participation without decoding mutable native flags.
@@ -1525,6 +1533,11 @@ impl<'owner> OpenedObject<'owner> {
     /// Returns the opened location identity.
     pub(crate) fn location(&self) -> Ref<'_, OpenedLocation> {
         self.handle().location()
+    }
+
+    /// Path components that this open spelled by their short names.
+    pub(crate) fn opened_aliases(&self) -> &OpenedAliases {
+        &self.handle().state.aliases
     }
 
     /// Returns the namespace interpretation selected for this handle.

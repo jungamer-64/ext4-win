@@ -18,7 +18,8 @@ use crate::{
     namespace::WindowsName,
     request::reparse::{NodeSymlinkReparsePoint, UnparsedPathLength},
     state::{
-        OpenedLocation, OpenedNodeMode, OpenedObject, UninitializedFileObject, VolumeControlBlock,
+        OpenedAliases, OpenedLocation, OpenedNodeMode, OpenedObject, UninitializedFileObject,
+        VolumeControlBlock,
     },
 };
 
@@ -78,6 +79,8 @@ enum NamespaceName {
         node: NodeId,
         /// Link or file reference through which that handle was opened.
         location: OpenedLocation,
+        /// Short spellings through which that handle was opened.
+        aliases: OpenedAliases,
     },
     /// Resolves an inode allocation without looking up a link.
     FileReference(CreateFileReference),
@@ -111,7 +114,7 @@ impl NamespaceName {
         Self::relative_to(
             opened.node(),
             opened.node_mode(),
-            &opened.location(),
+            (&opened.location(), opened.opened_aliases()),
             name,
             selection,
         )
@@ -123,7 +126,7 @@ impl NamespaceName {
     fn relative_to(
         node: NodeId,
         node_mode: OpenedNodeMode,
-        location: &OpenedLocation,
+        (location, aliases): (&OpenedLocation, &OpenedAliases),
         name: CreatePathName,
         selection: CreateTargetSelection,
     ) -> DriverResult<Self> {
@@ -132,6 +135,7 @@ impl NamespaceName {
                 CreateTargetSelection::NamedObject => Ok(Self::Reopened {
                     node,
                     location: location.try_to_owned_location()?,
+                    aliases: aliases.try_copy()?,
                 }),
                 CreateTargetSelection::ParentDirectory => Err(DriverError::InvalidParameter),
             };
@@ -145,7 +149,11 @@ impl NamespaceName {
         let location = name.capture_related_location(selection, location)?;
         Ok(Self::Path {
             name,
-            anchor: CreatePathAnchor::OpenedDirectory { id, location },
+            anchor: CreatePathAnchor::OpenedDirectory {
+                id,
+                location,
+                aliases: aliases.try_copy()?,
+            },
         })
     }
 }
@@ -205,14 +213,16 @@ impl CreateTarget {
 /// Resolution results consumed by the open/create dispatcher.
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum CreateTargetLookup {
-    /// Existing node selected for an open or reset.
-    Existing(ResolvedNode),
+    /// Existing node selected for an open or reset, and the short spellings that reached it.
+    Existing(ResolvedNode, OpenedAliases),
     /// Missing named leaf for which the disposition permits creation.
     Missing {
         /// Directory traversed before the missing-leaf result.
         parent: DirectoryNodeId,
         /// Requested spelling projected to the ext4 namespace.
         name: Ext4Name,
+        /// Short spellings of the directories above the leaf.
+        aliases: OpenedAliases,
     },
     /// Existing FIFO, socket or device leaf. It occupies its name but has no Windows file
     /// representation that a handle could open.
@@ -281,7 +291,11 @@ impl NamespaceTarget {
                 ensure_location_openable,
                 authorize_traverse,
             ),
-            NamespaceName::Reopened { node, location } => {
+            NamespaceName::Reopened {
+                node,
+                location,
+                aliases,
+            } => {
                 if let NodeId::Directory(directory) = node {
                     ensure_directory_openable(directory)?;
                 }
@@ -289,7 +303,7 @@ impl NamespaceTarget {
                 resolve_final_node(
                     read,
                     node,
-                    location,
+                    (location, aliases),
                     options.reparse_point_mode,
                     UnparsedPathLength::ZERO,
                 )
@@ -301,10 +315,13 @@ impl NamespaceTarget {
                     options.reparse_point_mode,
                     options.target_selection,
                 )?;
-                if let CreateTargetLookup::Existing(ResolvedNode {
-                    node: NodeId::Directory(directory),
-                    ..
-                }) = &target
+                if let CreateTargetLookup::Existing(
+                    ResolvedNode {
+                        node: NodeId::Directory(directory),
+                        ..
+                    },
+                    _,
+                ) = &target
                 {
                     ensure_directory_openable(*directory)?;
                 }
@@ -576,15 +593,26 @@ enum CreatePathAnchor {
         id: DirectoryNodeId,
         /// The related link is needed only if the anchor itself can be selected.
         location: Option<OpenedLocation>,
+        /// Short spellings that opens below this directory inherit.
+        aliases: OpenedAliases,
     },
 }
 
 impl CreatePathAnchor {
-    /// Consumes the anchor into its directory identity and any retained namespace location.
-    fn into_directory_location(self) -> (DirectoryNodeId, Option<OpenedLocation>) {
+    /// Consumes the anchor into its directory identity, any retained namespace location and the
+    /// short spellings above the first component.
+    fn into_start(self) -> (DirectoryNodeId, Option<OpenedLocation>, OpenedAliases) {
         match self {
-            Self::VolumeRoot => (DirectoryNodeId::ROOT, Some(OpenedLocation::Root)),
-            Self::OpenedDirectory { id, location } => (id, location),
+            Self::VolumeRoot => (
+                DirectoryNodeId::ROOT,
+                Some(OpenedLocation::Root),
+                OpenedAliases::new(),
+            ),
+            Self::OpenedDirectory {
+                id,
+                location,
+                aliases,
+            } => (id, location, aliases),
         }
     }
 }
@@ -630,7 +658,7 @@ fn resolve_file_reference(
     resolve_final_node(
         read,
         current.node(),
-        OpenedLocation::FileReference(file_id),
+        (OpenedLocation::FileReference(file_id), OpenedAliases::new()),
         reparse_point_mode,
         UnparsedPathLength::ZERO,
     )
@@ -666,7 +694,7 @@ fn resolve_path<R: CommittedReadPass>(
         name_case,
         target_selection,
     } = options;
-    let (mut parent_id, mut parent_location) = anchor.into_directory_location();
+    let (mut parent_id, mut parent_location, mut aliases) = anchor.into_start();
     let components = name.components();
     if components.is_empty() && matches!(target_selection, CreateTargetSelection::ParentDirectory) {
         return Err(DriverError::InvalidParameter);
@@ -704,6 +732,7 @@ fn resolve_path<R: CommittedReadPass>(
                 return Ok(CreateTargetLookup::Missing {
                     parent: parent_id,
                     name: lookup.into_requested(),
+                    aliases,
                 });
             }
             Ok(ChildLookup::Special(_))
@@ -728,6 +757,9 @@ fn resolve_path<R: CommittedReadPass>(
             Err(error) => return Err(error),
         };
         let (parent, stored_name, child_node) = child.into_parts();
+        if &stored_name != lookup.requested() {
+            aliases.record(parent, component.name(), &stored_name)?;
+        }
         let child_location = OpenedLocation::DirectoryEntry {
             parent,
             name: stored_name,
@@ -759,21 +791,27 @@ fn resolve_path<R: CommittedReadPass>(
                     if !matches!(child_node, NodeId::Symlink(_)) {
                         name.admit_leaf(ExistingLeafKind::of(child_node), requirement)?;
                     }
-                    return Ok(CreateTargetLookup::Existing(ResolvedNode {
-                        node: child_node,
-                        node_mode: OpenedNodeMode::ReparsePoint,
-                        location: child_location,
-                    }));
+                    return Ok(CreateTargetLookup::Existing(
+                        ResolvedNode {
+                            node: child_node,
+                            node_mode: OpenedNodeMode::ReparsePoint,
+                            location: child_location,
+                        },
+                        aliases,
+                    ));
                 }
             }
         }
         if position == PathComponentPosition::Final {
             name.admit_leaf(ExistingLeafKind::of(child_node), requirement)?;
-            return Ok(CreateTargetLookup::Existing(ResolvedNode {
-                node: child_node,
-                node_mode: OpenedNodeMode::Direct,
-                location: child_location,
-            }));
+            return Ok(CreateTargetLookup::Existing(
+                ResolvedNode {
+                    node: child_node,
+                    node_mode: OpenedNodeMode::Direct,
+                    location: child_location,
+                },
+                aliases,
+            ));
         }
         let NodeId::Directory(directory_id) = child_node else {
             return Err(DriverError::ObjectPathNotFound);
@@ -782,11 +820,14 @@ fn resolve_path<R: CommittedReadPass>(
         parent_id = directory_id;
     }
 
-    Ok(CreateTargetLookup::Existing(ResolvedNode {
-        node: NodeId::Directory(parent_id),
-        node_mode: OpenedNodeMode::Direct,
-        location: parent_location.ok_or(DriverError::InternalInvariantViolation)?,
-    }))
+    Ok(CreateTargetLookup::Existing(
+        ResolvedNode {
+            node: NodeId::Directory(parent_id),
+            node_mode: OpenedNodeMode::Direct,
+            location: parent_location.ok_or(DriverError::InternalInvariantViolation)?,
+        },
+        aliases,
+    ))
 }
 
 /// Position of one component in the original create name.
@@ -830,27 +871,33 @@ const fn reparse_point_encounter(
 fn resolve_final_node(
     read: &mut impl CommittedReadPass,
     node: NodeId,
-    location: OpenedLocation,
+    (location, aliases): (OpenedLocation, OpenedAliases),
     reparse_point_mode: CreateReparsePointMode,
     unparsed_path: UnparsedPathLength,
 ) -> DriverResult<CreateTargetLookup> {
     let Some(point) = NodeSymlinkReparsePoint::load(read, node)? else {
-        return Ok(CreateTargetLookup::Existing(ResolvedNode {
-            node,
-            node_mode: OpenedNodeMode::Direct,
-            location,
-        }));
+        return Ok(CreateTargetLookup::Existing(
+            ResolvedNode {
+                node,
+                node_mode: OpenedNodeMode::Direct,
+                location,
+            },
+            aliases,
+        ));
     };
     match reparse_point_encounter(PathComponentPosition::Final, reparse_point_mode) {
         ReparsePointEncounter::Redirect => Ok(CreateTargetLookup::ReparseSymlink {
             point,
             unparsed_path,
         }),
-        ReparsePointEncounter::OpenFinal => Ok(CreateTargetLookup::Existing(ResolvedNode {
-            node,
-            node_mode: OpenedNodeMode::ReparsePoint,
-            location,
-        })),
+        ReparsePointEncounter::OpenFinal => Ok(CreateTargetLookup::Existing(
+            ResolvedNode {
+                node,
+                node_mode: OpenedNodeMode::ReparsePoint,
+                location,
+            },
+            aliases,
+        )),
     }
 }
 
@@ -1074,6 +1121,7 @@ mod tests {
                 Ok(CreateTargetLookup::Missing {
                     parent: DirectoryNodeId::ROOT,
                     name: Ext4Name::new(leaf.as_bytes())?,
+                    aliases: OpenedAliases::new(),
                 })
             );
         }
@@ -1517,11 +1565,18 @@ mod tests {
     fn empty_relative_name_reopens_any_related_object() -> DriverResult<()> {
         use CreateTargetSelection::{NamedObject, ParentDirectory};
 
+        // A directory opened by its short name passes that spelling on to relative opens.
+        let mut opened = OpenedAliases::new();
+        opened.record(
+            DirectoryNodeId::ROOT,
+            &WindowsName::from_utf16(&"PARENT~1".encode_utf16().collect::<Vec<_>>())?,
+            &Ext4Name::new(b"parent directory")?,
+        )?;
         let relative = |mode, units: &[u16], selection| {
             NamespaceName::relative_to(
                 NodeId::Directory(DirectoryNodeId::ROOT),
                 mode,
-                &OpenedLocation::Root,
+                (&OpenedLocation::Root, &opened),
                 CreatePathName::decode(units)?,
                 selection,
             )
@@ -1529,6 +1584,7 @@ mod tests {
         let reopened = Ok(NamespaceName::Reopened {
             node: NodeId::Directory(DirectoryNodeId::ROOT),
             location: OpenedLocation::Root,
+            aliases: opened.try_copy()?,
         });
         let child = [u16::from(b'x')];
         assert_eq!(relative(OpenedNodeMode::Direct, &[], NamedObject), reopened);
@@ -1551,6 +1607,7 @@ mod tests {
                 anchor: CreatePathAnchor::OpenedDirectory {
                     id: DirectoryNodeId::ROOT,
                     location: None,
+                    aliases: opened.try_copy()?,
                 },
             }
         );

@@ -51,7 +51,7 @@ pub(crate) fn query_open(
         request,
         parameters,
     };
-    let CreateTargetLookup::Existing(target) =
+    let CreateTargetLookup::Existing(target, _) =
         resolve_target(target, &mut access, operations, read)?
     else {
         return Err(DriverError::NotSupported);

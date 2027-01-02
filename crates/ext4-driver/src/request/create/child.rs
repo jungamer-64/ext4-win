@@ -18,7 +18,7 @@ use crate::{
     request::{ea::CreateEa, paging_file, security::CreateSecurityDescriptor},
     state::{
         ChildCreationTarget, DirectoryChange, DirectoryChangeAction, FileControlBlock,
-        KernelFileObject, MountedVolumeAccess, OpenedLocation, OpenedNodeMode,
+        KernelFileObject, MountedVolumeAccess, OpenedAliases, OpenedLocation, OpenedNodeMode,
         PendingChildCreation, PendingFileDeletion, ShareClaim, StagedNodeStreamMetadata,
     },
 };
@@ -36,6 +36,8 @@ pub(super) struct AuthorizedChildCreation<'a> {
     parent: DirectoryNodeId,
     /// Exact ext4 leaf selected in the checked parent.
     name: Ext4Name,
+    /// Short spellings of the directories above the new leaf.
+    aliases: OpenedAliases,
     /// Kind and initial owner/mode used when staging the inode.
     target: ChildCreationTarget,
 }
@@ -50,6 +52,7 @@ impl<'a> AuthorizedChildCreation<'a> {
         mut owner: CreateCompletionOwner<'a>,
         parent: DirectoryNodeId,
         name: Ext4Name,
+        aliases: OpenedAliases,
         read: &mut impl CommittedReadPass,
     ) -> DriverResult<Self> {
         let requirement = owner.parameters().target_requirement();
@@ -88,6 +91,7 @@ impl<'a> AuthorizedChildCreation<'a> {
             granted_access,
             parent,
             name,
+            aliases,
             target: child_creation_target(kind, security),
         })
     }
@@ -115,6 +119,7 @@ impl<'a> AuthorizedChildCreation<'a> {
             granted_access,
             parent,
             name,
+            aliases,
             target,
         } = self;
         let parameters = owner.parameters();
@@ -229,6 +234,7 @@ impl<'a> AuthorizedChildCreation<'a> {
             file_object,
             policy,
             location: OpenedLocation::DirectoryEntry { parent, name },
+            aliases,
             pending_deletion,
             link,
             notification,
@@ -336,6 +342,8 @@ pub(crate) struct PendingCreatePublication {
     policy: CreateHandlePolicy,
     /// Selected namespace link interned when the staged FCB is admitted.
     location: OpenedLocation,
+    /// Short spellings of the directories above the new leaf.
+    aliases: OpenedAliases,
     /// Optional delete-on-close publication.
     pending_deletion: Option<PendingFileDeletion>,
     /// Names actually staged in this creation, pending publication.
@@ -365,6 +373,7 @@ impl PendingCreatePublication {
             file_object,
             policy,
             location,
+            aliases,
             pending_deletion,
             link,
             notification,
@@ -388,7 +397,8 @@ impl PendingCreatePublication {
             policy,
             pending_deletion,
             allocation_reserved,
-        )?;
+        )?
+        .with_opened_aliases(aliases);
         let paging = if let Some(target) = paging_target {
             let lease = operations.acquire_paging_file_setup(fcb, file_object, false)?;
             Some(paging_file::PagingInitialization::new(

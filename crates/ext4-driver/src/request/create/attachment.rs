@@ -221,6 +221,12 @@ impl PreparedNodeAttachment {
         self.pending_deletion.as_ref()
     }
 
+    /// Keeps the short spellings through which the create reached this node.
+    pub(super) fn with_opened_aliases(mut self, aliases: crate::state::OpenedAliases) -> Self {
+        self.handle.set_opened_aliases(aliases);
+        self
+    }
+
     /// Attaches an admitted open or accepted create without allocating.
     pub(super) fn publish(self, operations: &mut MountedVolumeAccess<'_>) {
         let Self {

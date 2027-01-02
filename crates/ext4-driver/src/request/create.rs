@@ -625,10 +625,10 @@ fn open_or_create<P: CreatePass>(
     }
     let lookup = resolve_target(target, &mut owner.access, operations, mutation)?;
     match lookup {
-        CreateTargetLookup::Existing(target) => existing::open_existing_node(
+        CreateTargetLookup::Existing(target, aliases) => existing::open_existing_node(
             owner,
             create_ea,
-            target,
+            (target, aliases),
             operations,
             mutation,
             pending_existing,
@@ -638,9 +638,13 @@ fn open_or_create<P: CreatePass>(
             parameters.disposition(),
             parameters.target_requirement(),
         )),
-        CreateTargetLookup::Missing { parent, name } => {
+        CreateTargetLookup::Missing {
+            parent,
+            name,
+            aliases,
+        } => {
             let creation =
-                child::AuthorizedChildCreation::authorize(owner, parent, name, mutation)?;
+                child::AuthorizedChildCreation::authorize(owner, parent, name, aliases, mutation)?;
             let oplocks = creation.oplock_plan();
             if namespace_oplocks != Some(oplocks) {
                 return Ok(CreateResolution::CheckNamespaceOplocks(oplocks));

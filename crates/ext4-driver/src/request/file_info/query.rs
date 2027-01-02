@@ -13,6 +13,8 @@ enum QueryFilePlan<'pass> {
         node: OpenedInode<'pass>,
         /// Selected namespace link.
         location: OpenedLocation,
+        /// Components to report by the short names that opened them.
+        aliases: OpenedAliases,
         /// Selected-link deletion and inode pending-link count captured before metadata I/O.
         deletion: LinkDeletionInformation,
         /// Native stream size authority.
@@ -28,6 +30,8 @@ enum QueryFilePlan<'pass> {
         node: OpenedInode<'pass>,
         /// Exact selected hard link, when create supplied one.
         location: OpenedLocation,
+        /// Components to report by the short names that opened them. A normalized name has none.
+        aliases: OpenedAliases,
         /// Selects the stored per-link alias rather than a volume-relative long name.
         alternate: bool,
     },
@@ -118,6 +122,7 @@ pub(super) fn query_file_information(
                     length,
                     node: OpenedInode::select(&opened_file, volume)?,
                     location: opened_file.location().try_to_owned_location()?,
+                    aliases: opened_file.opened_aliases().try_copy()?,
                     deletion: opened_file.link_deletion_information(),
                     stream_sizes: opened_file.file_control_block().stream_sizes()?,
                     position: information_position(file_object),
@@ -147,6 +152,11 @@ pub(super) fn query_file_information(
                     length,
                     node: OpenedInode::select(&opened_file, volume)?,
                     location: opened_file.location().try_to_owned_location()?,
+                    aliases: if information_class == QueryFileInformationClass::Name {
+                        opened_file.opened_aliases().try_copy()?
+                    } else {
+                        OpenedAliases::new()
+                    },
                     alternate: information_class == QueryFileInformationClass::AlternateName,
                 });
             }
@@ -226,6 +236,7 @@ pub(super) fn query_file_information(
             length,
             node,
             location,
+            aliases,
             alternate,
         } => {
             if alternate {
@@ -248,7 +259,7 @@ pub(super) fn query_file_information(
                     pack_alternate_name(active.buffered_output(length)?, units)
                 });
             }
-            let name = volume_relative_name(read, volume.names(), &node, &location)?;
+            let name = volume_relative_name(read, volume.names(), &node, &location, &aliases)?;
             return request.with_active(|active| {
                 let buffer = active.buffered_output(length)?;
                 pack_name_information(buffer, name.as_slice())?.completion()
@@ -258,6 +269,7 @@ pub(super) fn query_file_information(
             length,
             node,
             location,
+            aliases,
             deletion,
             stream_sizes,
             position,
@@ -268,7 +280,7 @@ pub(super) fn query_file_information(
                 let ea_size = crate::request::ea::information_size_from_xattrs(&xattrs)?;
                 (metadata, ea_size)
             };
-            let name = volume_relative_name(read, volume.names(), &node, &location)?;
+            let name = volume_relative_name(read, volume.names(), &node, &location, &aliases)?;
             let snapshot = AllFileInformation {
                 metadata,
                 deletion,
@@ -1477,6 +1489,7 @@ fn pack_attribute_tag_information(
 /// Resolves names against the current committed epoch; ancestor renames do not leave a stale
 /// path cache. A named open uses its selected link while that link still names the inode. If a
 /// different handle renamed it, or create used a file id, a reachable link supplies the name.
+/// Components in `aliases` keep the short spelling of the open while their entry still has it.
 /// # Errors
 /// Returns namespace corruption, storage, projection, or allocation errors. An inode without a
 /// reachable Windows name cannot supply a path.
@@ -1485,6 +1498,7 @@ fn volume_relative_name(
     names: &crate::namespace::NameIndex,
     source: &OpenedInode<'_>,
     location: &OpenedLocation,
+    aliases: &OpenedAliases,
 ) -> DriverResult<DriverVec<u16>> {
     let node = source.id();
     match location {
@@ -1497,7 +1511,7 @@ fn volume_relative_name(
                 components
                     .try_push_owned(WindowsName::from_ext4(name)?)
                     .map_err(|error| error.into_parts().0)?;
-                return directory_relative_name(read, names, *parent, components);
+                return directory_relative_name(read, names, aliases, *parent, components);
             }
             // Admit the parent before name projection without retaining its parsed storage.
             let parent_id = read.load_directory(*parent)?.id();
@@ -1505,7 +1519,7 @@ fn volume_relative_name(
             let child = match read.lookup_child(parent_id, name)? {
                 ChildLookup::Found(child) if *child.node() == node => child,
                 ChildLookup::Found(_) | ChildLookup::Special(_) | ChildLookup::NotFound => {
-                    return node_relative_name(read, names, node);
+                    return node_relative_name(read, names, aliases, node);
                 }
             };
             let child_name = if child.name() == name {
@@ -1513,6 +1527,7 @@ fn volume_relative_name(
             } else {
                 WindowsName::from_ext4(child.name())?
             };
+            let child_name = aliases.spell(read, names, *parent, node, child_name)?;
             if *parent == DirectoryNodeId::ROOT {
                 return assemble_relative_name(core::slice::from_ref(&child_name));
             }
@@ -1520,9 +1535,9 @@ fn volume_relative_name(
             components
                 .try_push_owned(child_name)
                 .map_err(|error| error.into_parts().0)?;
-            directory_relative_name(read, names, *parent, components)
+            directory_relative_name(read, names, aliases, *parent, components)
         }
-        OpenedLocation::FileReference(_) => node_relative_name(read, names, node),
+        OpenedLocation::FileReference(_) => node_relative_name(read, names, aliases, node),
     }
 }
 
@@ -1533,11 +1548,12 @@ fn volume_relative_name(
 fn node_relative_name(
     read: &mut ext4_core::EpochReadPass<'_, '_, '_>,
     names: &crate::namespace::NameIndex,
+    aliases: &OpenedAliases,
     node: NodeId,
 ) -> DriverResult<DriverVec<u16>> {
     match node {
         NodeId::Directory(directory) => {
-            directory_relative_name(read, names, directory, DriverVec::new())
+            directory_relative_name(read, names, aliases, directory, DriverVec::new())
         }
         NodeId::File(_) | NodeId::Symlink(_) => {
             let target = HardLinkNodeId::try_from(node)
@@ -1548,7 +1564,9 @@ fn node_relative_name(
                     .entries()
                     .iter()
                     .map(|link| (link.parent(), link.name())),
-                |parent, components| directory_relative_name(read, names, parent, components),
+                |parent, components| {
+                    directory_relative_name(read, names, aliases, parent, components)
+                },
             )
         }
     }
@@ -1588,6 +1606,7 @@ fn first_reachable_link<'a, Parent>(
 fn directory_relative_name(
     read: &mut ext4_core::EpochReadPass<'_, '_, '_>,
     names: &crate::namespace::NameIndex,
+    aliases: &OpenedAliases,
     mut directory: DirectoryNodeId,
     mut components: DriverVec<WindowsName>,
 ) -> DriverResult<DriverVec<u16>> {
@@ -1598,8 +1617,15 @@ fn directory_relative_name(
         }
         visited.try_push(directory)?;
         let parent = names.query_parent(read, directory)?;
+        let name = aliases.spell(
+            read,
+            names,
+            parent.directory,
+            NodeId::Directory(directory),
+            parent.name,
+        )?;
         components
-            .try_push_owned(parent.name)
+            .try_push_owned(name)
             .map_err(|error| error.into_parts().0)?;
         directory = parent.directory;
     }

@@ -3105,13 +3105,11 @@ fn decode_short_name(bytes: &[u8]) -> DriverResult<Option<crate::short_name::Sho
         .ok_or(DriverError::InfoLengthMismatch)?;
     let mut units = [0_u16; 12];
     for (unit, pair) in units.iter_mut().zip(encoded.as_chunks::<2>().0) {
-        let value =
-            u8::try_from(u16::from_le_bytes(*pair)).map_err(|_| DriverError::InvalidParameter)?;
-        *unit = u16::from(value.to_ascii_uppercase());
+        *unit = u16::from_le_bytes(*pair);
     }
     units
         .get(..size / 2)
-        .and_then(|name| crate::short_name::ShortName::from_utf16(name).ok())
+        .and_then(crate::short_name::ShortName::from_any_case)
         .map(Some)
         .ok_or(DriverError::InvalidParameter)
 }

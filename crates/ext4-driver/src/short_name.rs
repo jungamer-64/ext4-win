@@ -56,6 +56,17 @@ impl ShortName {
         )
     }
 
+    /// Folds ASCII case as Windows does when it compares an alias, or returns `None` for a name
+    /// that cannot be one.
+    pub(crate) fn from_any_case(units: &[u16]) -> Option<Self> {
+        let mut folded = [0_u16; 12];
+        let target = folded.get_mut(..units.len())?;
+        for (target, unit) in target.iter_mut().zip(units) {
+            *target = u16::from(u8::try_from(*unit).ok()?.to_ascii_uppercase());
+        }
+        Self::from_utf16(target).ok()
+    }
+
     /// Copies into a complete native short-name output and returns its byte length.
     pub(crate) fn copy_utf16(self, units: &mut [u16; 12]) -> u16 {
         for (target, byte) in units.iter_mut().zip(self.bytes()) {

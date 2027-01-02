@@ -66,6 +66,8 @@ pub(crate) use handle_times::{AutomaticTimeUpdate, HandleTimestampPolicy};
 mod kernel_object;
 mod mounted_volume_device;
 mod open_object;
+mod opened_aliases;
+pub(crate) use opened_aliases::OpenedAliases;
 mod opened_location;
 use opened_location::{LinkDeletionOutcome, OpenedLocations};
 pub(crate) use opened_location::{

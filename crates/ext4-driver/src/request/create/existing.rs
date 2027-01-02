@@ -14,7 +14,7 @@ use crate::{
     request::{ea::CreateEa, paging_file},
     state::{
         CommittedNodeStreamMetadata, ExistingStreamResidency, FileControlBlock,
-        MountedVolumeAccess, NodeStreamMetadata, OpenedLocation, OpenedNodeMode,
+        MountedVolumeAccess, NodeStreamMetadata, OpenedAliases, OpenedLocation, OpenedNodeMode,
         PendingFileDeletion, PreparedStreamWriteOpen, ShareClaim, UninitializedFileObject,
         VolumeControlBlock,
     },
@@ -359,6 +359,7 @@ impl PendingExistingCreateOpen {
         pending_deletion: Option<PendingFileDeletion>,
         intent: ExistingCreateIntent,
         checked: &CheckedCreateOplock,
+        aliases: OpenedAliases,
     ) -> DriverResult<Self> {
         let CommittedOpenTarget {
             volume,
@@ -422,7 +423,8 @@ impl PendingExistingCreateOpen {
             policy,
             pending_deletion,
             allocation_reserved,
-        )?;
+        )?
+        .with_opened_aliases(aliases);
         let write_open = match node {
             // Reset admission belongs to the final size plan: it checks image and data sections
             // under one permit, including when the existing EOF is already zero.
@@ -858,7 +860,7 @@ pub(crate) fn publish_existing_mutation(
 pub(super) fn open_existing_node(
     owner: CreateCompletionOwner<'_>,
     create_ea: CreateEa,
-    target: ResolvedNode,
+    (target, aliases): (ResolvedNode, OpenedAliases),
     operations: &MountedVolumeAccess<'_>,
     mutation: &mut impl CreatePass,
     pending_existing: &mut Option<PendingExistingCreateOpen>,
@@ -928,6 +930,7 @@ pub(super) fn open_existing_node(
         deletion,
         intent,
         checked_oplock,
+        aliases,
     )?;
     if parameters.file_mode() == crate::irp::CreateFileMode::PagingFile {
         let NodeId::File(file) = node else {
@@ -1123,6 +1126,8 @@ pub(super) fn open_target_directory(
         None,
         ExistingCreateIntent::Open(action),
         checked,
+        // The I/O Manager uses this handle only to resolve a rename or link target.
+        OpenedAliases::new(),
     )?;
     select_existing_open_gate(pending, pending_existing, operations, mutation)
 }
