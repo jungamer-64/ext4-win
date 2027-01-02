@@ -223,9 +223,8 @@ impl DriverError {
             Self::WrongVolume => wdk_sys::STATUS_WRONG_VOLUME,
             Self::VerifyRequired | Self::MediaAdmissionRequired => wdk_sys::STATUS_VERIFY_REQUIRED,
             Self::MediaVerificationFailed(status) => status,
-            Self::InvalidParameter | Self::InvalidName | Self::InvalidWindowsMetadata => {
-                STATUS_INVALID_PARAMETER
-            }
+            Self::InvalidParameter | Self::InvalidWindowsMetadata => STATUS_INVALID_PARAMETER,
+            Self::InvalidName => wdk_sys::STATUS_OBJECT_NAME_INVALID,
             Self::AmbiguousName => STATUS_OBJECT_NAME_COLLISION,
             Self::InvalidBufferSize => STATUS_INVALID_BUFFER_SIZE,
             Self::ClusterControlCaptureFailed(status) => status,
@@ -363,9 +362,9 @@ const fn core_error_status(error: Error) -> NTSTATUS {
         | Error::UnsupportedQuotaFormat
         | Error::UnsupportedVerity => STATUS_NOT_SUPPORTED,
         Error::OrphanRecoveryLimitExceeded => STATUS_NOT_SUPPORTED,
+        Error::InvalidName => wdk_sys::STATUS_OBJECT_NAME_INVALID,
         Error::DeviceRange
         | Error::ArithmeticOverflow
-        | Error::InvalidName
         | Error::InvalidXattr
         | Error::InvalidAcl
         | Error::InvalidEncryptionContext
@@ -444,6 +443,9 @@ mod tests {
             DriverError::from(Error::TooManyLinks).ntstatus(),
             super::ntstatus(0xC000_0265)
         );
+        for invalid in [DriverError::InvalidName, Error::InvalidName.into()] {
+            assert_eq!(invalid.ntstatus(), wdk_sys::STATUS_OBJECT_NAME_INVALID);
+        }
     }
 
     #[test]

@@ -191,6 +191,9 @@ pub(crate) fn lookup_child(
     }
 }
 
+/// UTF-16 `.`.
+const UTF16_DOT: u16 = 0x002E;
+
 /// Name that can be losslessly exposed through the Windows UTF-16 namespace.
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct WindowsName {
@@ -230,11 +233,16 @@ impl WindowsName {
     }
 
     /// Checks Windows component syntax before any Unicode decoding.
+    ///
+    /// Win32 removes dot components before a name reaches a filesystem. ext4 stores both as real
+    /// entries, so looking one up would give its directory a second link identity.
     /// # Errors
-    /// Rejects empty components and forbidden Windows code units.
+    /// Rejects empty components, `.`, `..` and forbidden Windows code units.
     fn validate_units(mut units: impl ExactSizeIterator<Item = u16>) -> DriverResult<()> {
+        let mut dots = units.len() <= 2;
         if units.len() == 0
             || units.any(|unit| {
+                dots &= unit == UTF16_DOT;
                 matches!(
                     unit,
                     0x0000
@@ -249,6 +257,7 @@ impl WindowsName {
                         | 0x007C
                 )
             })
+            || dots
         {
             return Err(DriverError::InvalidName);
         }
@@ -780,6 +789,26 @@ mod tests {
                 WindowsName::from_utf16(&units)?.to_ext4(),
                 Err(super::DriverError::InvalidName)
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn caller_names_exclude_dot_components_but_listings_keep_them() -> super::DriverResult<()> {
+        for name in [".", ".."] {
+            let units: alloc::vec::Vec<_> = name.encode_utf16().collect();
+            assert_eq!(
+                WindowsName::from_utf16(&units),
+                Err(super::DriverError::InvalidName)
+            );
+            assert_eq!(
+                WindowsName::from_ext4(&ext4_core::Ext4Name::new(name.as_bytes())?)?.utf16(),
+                units.as_slice()
+            );
+        }
+        for name in ["...", ".a", "a."] {
+            let units: alloc::vec::Vec<_> = name.encode_utf16().collect();
+            assert_eq!(WindowsName::from_utf16(&units)?.utf16(), units.as_slice());
         }
         Ok(())
     }

@@ -352,7 +352,7 @@ fn namespace_target_distinguishes_opened_parent_from_volume_root() {
     if let Some(relative_path) = relative_path {
         assert_eq!(
             super::NamespaceTargetPath::decode(&relative_path, DirectoryNodeId::ROOT, None),
-            Err(DriverError::InvalidParameter)
+            Err(DriverError::InvalidName)
         );
     }
 }
@@ -424,7 +424,9 @@ fn unresolved_namespace_checks_framing_before_syntax_and_defers_conversion() {
             ("\\", DriverError::InvalidParameter),
             ("\\bad:\\\\leaf", DriverError::InvalidParameter),
             ("\\dir\\", DriverError::InvalidParameter),
-            ("bad:\\leaf", DriverError::InvalidParameter),
+            ("dir\\leaf", DriverError::InvalidName),
+            ("leaf\\", DriverError::InvalidName),
+            ("..", DriverError::InvalidName),
             ("\\bad:\\leaf", DriverError::InvalidName),
             ("\\dir\\bad:", DriverError::InvalidName),
         ] {

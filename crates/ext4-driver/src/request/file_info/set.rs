@@ -3087,7 +3087,8 @@ fn read_case_sensitive_input(active: &ActiveIrp<'_>, length: IrpBufferLength) ->
 
 /// Decodes an explicitly sized 8.3 component. A zero byte count deletes the alias.
 /// # Errors
-/// Rejects incomplete UTF-16, invalid DOS syntax and names outside the supported OEM subset.
+/// Returns invalid parameter for incomplete UTF-16, invalid DOS syntax and names outside the
+/// supported OEM subset, as MS-FSA 2.1.5.15.14 step 3.4 requires for a name that is not 8.3.
 fn decode_short_name(bytes: &[u8]) -> DriverResult<Option<crate::short_name::ShortName>> {
     let count =
         decode_fixed_file_information(bytes, 4, |input| input.read_u32(WireOffset::new(0)))?;
@@ -3095,9 +3096,9 @@ fn decode_short_name(bytes: &[u8]) -> DriverResult<Option<crate::short_name::Sho
         return Ok(None);
     }
     if count > 24 || count % 2 != 0 {
-        return Err(DriverError::InvalidName);
+        return Err(DriverError::InvalidParameter);
     }
-    let size = usize::try_from(count).map_err(|_| DriverError::InvalidName)?;
+    let size = usize::try_from(count).map_err(|_| DriverError::InvalidParameter)?;
     let encoded = bytes
         .get(4..)
         .and_then(|tail| tail.get(..size))
@@ -3105,12 +3106,14 @@ fn decode_short_name(bytes: &[u8]) -> DriverResult<Option<crate::short_name::Sho
     let mut units = [0_u16; 12];
     for (unit, pair) in units.iter_mut().zip(encoded.as_chunks::<2>().0) {
         let value =
-            u8::try_from(u16::from_le_bytes(*pair)).map_err(|_| DriverError::InvalidName)?;
+            u8::try_from(u16::from_le_bytes(*pair)).map_err(|_| DriverError::InvalidParameter)?;
         *unit = u16::from(value.to_ascii_uppercase());
     }
-    crate::short_name::ShortName::from_utf16(units.get(..size / 2).ok_or(DriverError::InvalidName)?)
+    units
+        .get(..size / 2)
+        .and_then(|name| crate::short_name::ShortName::from_utf16(name).ok())
         .map(Some)
-        .map_err(|_| DriverError::InvalidName)
+        .ok_or(DriverError::InvalidParameter)
 }
 
 /// # Errors
@@ -3308,8 +3311,10 @@ impl NamespaceTargetPath {
         }
         let (parent, path_units) = match units.split_first() {
             Some((first, rest)) if *first == UTF16_BACKSLASH_LE => (DirectoryNodeId::ROOT, rest),
+            // Without a root the name is one leaf beside the opened link. MS-FSA 2.1.5.15.7
+            // step 10.1 fixes this status for links, and NTFS returns it for renames too.
             Some(_) if units.contains(&UTF16_BACKSLASH_LE) => {
-                return Err(DriverError::InvalidParameter);
+                return Err(DriverError::InvalidName);
             }
             Some(_) => (opened_parent, units),
             None => return Err(DriverError::InvalidParameter),

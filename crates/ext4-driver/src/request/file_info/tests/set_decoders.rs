@@ -296,7 +296,10 @@ fn explicit_alias_validates_length_syntax_and_deletion() {
     assert_eq!(decode_short_name(&[0; 4]), Ok(None));
     assert!(decode_short_name(&[1, 0, 0, 0, 65]).is_err());
     assert!(decode_short_name(&[2, 0, 0, 0, 65]).is_err());
-    assert!(decode_short_name(&[2, 0, 0, 0, b'*', 0]).is_err());
+    assert_eq!(
+        decode_short_name(&[2, 0, 0, 0, b'*', 0]),
+        Err(crate::kernel::status::DriverError::InvalidParameter)
+    );
     assert_eq!(
         decode_short_name(&[2, 0, 0, 0, b'a', 0]),
         crate::short_name::ShortName::from_utf16(&[65]).map(Some)
