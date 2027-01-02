@@ -282,7 +282,9 @@ impl MountedVolumeOperation for DirectoryRequestOperation {
                                         return self.finish(query, None);
                                     }
                                     Ok(DirectorySelection::Record(record)) => {
-                                        match query.append_observed(record) {
+                                        match query
+                                            .append_observed(record, access.attribute_source())
+                                        {
                                             Ok(true) => {
                                                 drop(continuation);
                                                 return self.finish(query, None);

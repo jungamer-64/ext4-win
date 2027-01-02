@@ -352,10 +352,17 @@ impl From<FileMetadata> for DirectoryFileMetadata {
     }
 }
 
-impl From<ext4_core::SpecialInode> for DirectoryFileMetadata {
-    fn from(inode: ext4_core::SpecialInode) -> Self {
+impl DirectoryFileMetadata {
+    /// Describes an inode without Windows access. It cannot be opened, so no attribute overlay
+    /// can mark it read-only.
+    fn from_special(
+        inode: ext4_core::SpecialInode,
+        source: crate::metadata::AttributeSource,
+    ) -> Self {
         let mut file_attributes = wdk_sys::FILE_ATTRIBUTE_SYSTEM;
-        if inode.permissions().as_u16() & 0o222 == 0 {
+        if source == crate::metadata::AttributeSource::Mode
+            && inode.permissions().as_u16() & 0o222 == 0
+        {
             file_attributes |= wdk_sys::FILE_ATTRIBUTE_READONLY;
         }
         Self {
@@ -1065,11 +1072,15 @@ impl DirectoryQuery {
     /// Serializes a name-only record or a special inode already observed during traversal.
     /// # Errors
     /// Returns record layout or output range failures.
-    pub(crate) fn append_observed(&mut self, record: DirectoryRecord) -> DriverResult<bool> {
+    pub(crate) fn append_observed(
+        &mut self,
+        record: DirectoryRecord,
+        source: crate::metadata::AttributeSource,
+    ) -> DriverResult<bool> {
         let metadata = match (self.class, record.entry.entry().target()) {
             (DirectoryInformationClass::Names, _) => None,
             (_, ext4_core::DirectoryEntryTarget::Special(inode)) => Some(DirectoryMetadata {
-                file: inode.into(),
+                file: DirectoryFileMetadata::from_special(inode, source),
                 ea_size: 0,
                 short_name: None,
             }),
