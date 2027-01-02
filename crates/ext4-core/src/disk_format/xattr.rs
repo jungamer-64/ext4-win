@@ -3222,6 +3222,46 @@ mod tests {
         }
     }
 
+    /// The expected hashes were read from blocks that Linux 6.18 wrote for the same attributes.
+    /// Linux finds a block to share by this value.
+    #[test]
+    fn external_block_hash_vectors() -> crate::Result<()> {
+        use super::AttributeValueStorage::LocalOnly;
+        use crate::Error;
+        use XattrNamespace::{Security, User};
+
+        let counting: [u8; 190] = core::array::from_fn(|index| index.to_le_bytes()[0]);
+        let single = [(Security, b"policy".as_slice(), [0x51; 190].as_slice())];
+        let several = [
+            (Security, b"policy".as_slice(), counting.as_slice()),
+            (User, b"note".as_slice(), [0x9f; 201].as_slice()),
+        ];
+        let high = [(User, "caf\u{e9}".as_bytes(), [0x80; 190].as_slice())];
+        for (rows, expected) in [
+            (single.as_slice(), 0xb796_a819_u32),
+            (several.as_slice(), 0x59d0_1afc),
+            (high.as_slice(), 0x8681_00c9),
+        ] {
+            let mut set = InodeXattrSet::empty();
+            for (namespace, name, value) in rows {
+                set.public_mut()
+                    .insert(XattrName::new(*namespace, name)?, XattrValue::new(value)?)?;
+            }
+            let mut block = vec![0_u8; 4096];
+            super::XattrLayout::for_inode(&set, 32, 4096, LocalOnly)?
+                .block
+                .ok_or(Error::InvalidXattr)?
+                .bind(|_| Err(Error::InvalidXattr))?
+                .write_into(&mut block, 32, 0)?;
+            assert_eq!(
+                block.get(12..16),
+                Some(expected.to_le_bytes().as_slice()),
+                "{rows:?}"
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn inode_attributes_accept_unsorted_disk_entries() -> crate::Result<()> {
         // A 96-byte inode region: user.z was inserted before user.a. Offsets are relative to
