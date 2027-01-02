@@ -1025,6 +1025,7 @@ impl MetadataGrants {
             mask & (wdk_sys::WRITE_DAC
                 | wdk_sys::WRITE_OWNER
                 | wdk_sys::READ_CONTROL
+                | wdk_sys::ACCESS_SYSTEM_SECURITY
                 | wdk_sys::FILE_READ_ATTRIBUTES
                 | wdk_sys::FILE_READ_EA
                 | wdk_sys::FILE_WRITE_EA),
@@ -1057,6 +1058,15 @@ impl MetadataGrants {
             Access::WriteProject => wdk_sys::WRITE_DAC,
         };
         if self.0 & required != required {
+            return Err(DriverError::AccessDenied);
+        }
+        Ok(())
+    }
+
+    /// # Errors
+    /// The open must retain every standard right that the descriptor operation names.
+    pub(super) fn require_mask(self, required: u32) -> DriverResult<()> {
+        if required == 0 || self.0 & required != required {
             return Err(DriverError::AccessDenied);
         }
         Ok(())
@@ -1586,6 +1596,13 @@ impl<'owner> OpenedObject<'owner> {
         edit: &ext4_security::SecurityEdit,
     ) -> DriverResult<()> {
         self.handle().state.metadata_grants.require(edit)
+    }
+
+    /// Requires the handle rights that Windows demands for one descriptor query or change.
+    /// # Errors
+    /// Rejects a handle that was not opened with every matching control right.
+    pub(crate) fn require_descriptor_access(&self, required: u32) -> DriverResult<()> {
+        self.handle().state.metadata_grants.require_mask(required)
     }
 
     /// Selects the regular file whose data stream this handle may write by either data right.

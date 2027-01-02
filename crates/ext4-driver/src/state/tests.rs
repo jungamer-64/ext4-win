@@ -316,6 +316,30 @@ fn security_components_require_their_own_grant() -> Result<(), DriverError> {
             Err(DriverError::AccessDenied)
         );
     }
+    // A data-volume `MODIFY` grant can query the access list and cannot replace it.
+    const MODIFY: u32 = 0x0013_01BF;
+    assert_eq!(
+        MetadataGrants::from_mask(MODIFY).require_mask(wdk_sys::READ_CONTROL),
+        Ok(())
+    );
+    assert_eq!(
+        MetadataGrants::from_mask(MODIFY).require_mask(wdk_sys::WRITE_DAC),
+        Err(DriverError::AccessDenied)
+    );
+    assert_eq!(
+        MetadataGrants::from_mask(wdk_sys::ACCESS_SYSTEM_SECURITY)
+            .require_mask(wdk_sys::ACCESS_SYSTEM_SECURITY),
+        Ok(())
+    );
+    assert_eq!(
+        MetadataGrants::from_mask(wdk_sys::READ_CONTROL)
+            .require_mask(wdk_sys::ACCESS_SYSTEM_SECURITY),
+        Err(DriverError::AccessDenied)
+    );
+    assert_eq!(
+        MetadataGrants::from_mask(wdk_sys::WRITE_DAC).require_mask(0),
+        Err(DriverError::AccessDenied)
+    );
     Ok(())
 }
 

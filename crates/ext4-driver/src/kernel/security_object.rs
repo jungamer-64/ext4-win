@@ -87,7 +87,7 @@ pub(crate) unsafe fn create(
 }
 
 /// Applies the selected components of a captured modification to the current descriptor.
-/// Dispatch already checked the requestor's handle rights and its authority over a new owner.
+/// The request path already checked the handle rights. Capture recorded the owner decision.
 /// # Errors
 /// Preserves native composition failure and reports allocation failure.
 pub(crate) fn modify(

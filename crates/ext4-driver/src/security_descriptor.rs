@@ -458,8 +458,20 @@ impl SecuritySelection {
     /// Integrity label, resource attributes, central policy, trust label and access filter all
     /// live in the system list.
     const SYSTEM_PARTS: wdk_sys::SECURITY_INFORMATION = 0x0000_01F0;
+    /// Mandatory integrity label. Query needs `READ_CONTROL`; set needs `WRITE_OWNER`.
+    const LABEL: wdk_sys::SECURITY_INFORMATION = 0x0000_0010;
+    /// Resource attributes stored as SACL entries. Set needs `WRITE_DAC`.
+    const ATTRIBUTE: wdk_sys::SECURITY_INFORMATION = 0x0000_0020;
+    /// Central-access-policy identifier stored as a SACL entry.
+    const SCOPE: wdk_sys::SECURITY_INFORMATION = 0x0000_0040;
+    /// Trust label and access filter, both stored in the system list.
+    const TRUST_AND_FILTER: wdk_sys::SECURITY_INFORMATION = 0x0000_0180;
     /// Every component at once.
     const BACKUP: wdk_sys::SECURITY_INFORMATION = 0x0001_0000;
+    /// `PROTECTED_DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION`.
+    const DACL_INHERITANCE: wdk_sys::SECURITY_INFORMATION = 0xA000_0000;
+    /// `PROTECTED_SACL_SECURITY_INFORMATION | UNPROTECTED_SACL_SECURITY_INFORMATION`.
+    const SACL_INHERITANCE: wdk_sys::SECURITY_INFORMATION = 0x5000_0000;
 
     /// Validates raw `SECURITY_INFORMATION` bits independently of the access model.
     /// # Errors
@@ -510,6 +522,72 @@ impl SecuritySelection {
     /// Whether the modification replaces the access list.
     pub(crate) const fn replaces_access_list(self) -> bool {
         self.required_information() & wdk_sys::DACL_SECURITY_INFORMATION != 0
+    }
+
+    /// Handle rights `QuerySecurityAccessMask` requires before this selection can be read.
+    ///
+    /// The mapping uses the raw selection. `LABEL_SECURITY_INFORMATION` is not a SACL request
+    /// for this check, even though the label itself lives in the system list.
+    pub(crate) const fn query_access(self) -> u32 {
+        if self.0 & Self::BACKUP != 0 {
+            return wdk_sys::READ_CONTROL | wdk_sys::ACCESS_SYSTEM_SECURITY;
+        }
+        let mut access = 0;
+        if self.0
+            & (wdk_sys::OWNER_SECURITY_INFORMATION
+                | wdk_sys::GROUP_SECURITY_INFORMATION
+                | wdk_sys::DACL_SECURITY_INFORMATION
+                | Self::LABEL
+                | Self::ATTRIBUTE
+                | Self::SCOPE
+                | Self::TRUST_AND_FILTER
+                | Self::DACL_INHERITANCE)
+            != 0
+        {
+            access |= wdk_sys::READ_CONTROL;
+        }
+        if self.0 & (wdk_sys::SACL_SECURITY_INFORMATION | Self::SACL_INHERITANCE) != 0 {
+            access |= wdk_sys::ACCESS_SYSTEM_SECURITY;
+        }
+        if access == 0 {
+            wdk_sys::READ_CONTROL
+        } else {
+            access
+        }
+    }
+
+    /// Handle rights `SetSecurityAccessMask` requires before this selection can be written.
+    ///
+    /// The mapping uses the raw selection. A label change needs `WRITE_OWNER`, matching NTFS,
+    /// and does not demand `ACCESS_SYSTEM_SECURITY`.
+    pub(crate) const fn set_access(self) -> u32 {
+        if self.0 & Self::BACKUP != 0 {
+            return wdk_sys::WRITE_OWNER | wdk_sys::WRITE_DAC | wdk_sys::ACCESS_SYSTEM_SECURITY;
+        }
+        let mut access = 0;
+        if self.0
+            & (wdk_sys::OWNER_SECURITY_INFORMATION
+                | wdk_sys::GROUP_SECURITY_INFORMATION
+                | Self::LABEL)
+            != 0
+        {
+            access |= wdk_sys::WRITE_OWNER;
+        }
+        if self.0 & (wdk_sys::DACL_SECURITY_INFORMATION | Self::ATTRIBUTE | Self::DACL_INHERITANCE)
+            != 0
+        {
+            access |= wdk_sys::WRITE_DAC;
+        }
+        if self.0
+            & (wdk_sys::SACL_SECURITY_INFORMATION
+                | Self::SCOPE
+                | Self::TRUST_AND_FILTER
+                | Self::SACL_INHERITANCE)
+            != 0
+        {
+            access |= wdk_sys::ACCESS_SYSTEM_SECURITY;
+        }
+        access
     }
 }
 
@@ -603,6 +681,49 @@ mod tests {
                 Ok(required & DACL != 0)
             );
         }
+    }
+
+    #[test]
+    fn descriptor_operations_need_the_matching_handle_rights() {
+        use wdk_sys::{
+            ACCESS_SYSTEM_SECURITY, DACL_SECURITY_INFORMATION as DACL,
+            GROUP_SECURITY_INFORMATION as GROUP, OWNER_SECURITY_INFORMATION as OWNER, READ_CONTROL,
+            SACL_SECURITY_INFORMATION as SACL, WRITE_DAC, WRITE_OWNER,
+        };
+        const LABEL: u32 = 0x10;
+        const ATTRIBUTE: u32 = 0x20;
+        const SCOPE: u32 = 0x40;
+        const BACKUP: u32 = 0x0001_0000;
+        const PROTECTED_DACL: u32 = 0x8000_0000;
+        const UNPROTECTED_SACL: u32 = 0x1000_0000;
+        // Authenticated Users `MODIFY` on a data volume: includes `READ_CONTROL`, not `WRITE_DAC`.
+        const MODIFY: u32 = 0x0013_01BF;
+        for (raw, query, set) in [
+            (OWNER | GROUP | DACL, READ_CONTROL, WRITE_OWNER | WRITE_DAC),
+            (DACL, READ_CONTROL, WRITE_DAC),
+            (LABEL, READ_CONTROL, WRITE_OWNER),
+            (SACL, ACCESS_SYSTEM_SECURITY, ACCESS_SYSTEM_SECURITY),
+            (ATTRIBUTE, READ_CONTROL, WRITE_DAC),
+            (SCOPE, READ_CONTROL, ACCESS_SYSTEM_SECURITY),
+            (DACL | PROTECTED_DACL, READ_CONTROL, WRITE_DAC),
+            (
+                UNPROTECTED_SACL,
+                ACCESS_SYSTEM_SECURITY,
+                ACCESS_SYSTEM_SECURITY,
+            ),
+            (
+                BACKUP,
+                READ_CONTROL | ACCESS_SYSTEM_SECURITY,
+                WRITE_OWNER | WRITE_DAC | ACCESS_SYSTEM_SECURITY,
+            ),
+        ] {
+            let selection = SecuritySelection::from_raw(raw);
+            assert_eq!(selection.map(SecuritySelection::query_access), Ok(query));
+            assert_eq!(selection.map(SecuritySelection::set_access), Ok(set));
+        }
+        assert_eq!(MODIFY & READ_CONTROL, READ_CONTROL);
+        assert_eq!(MODIFY & WRITE_DAC, 0);
+        assert_eq!(MODIFY & WRITE_OWNER, 0);
     }
 
     #[test]
