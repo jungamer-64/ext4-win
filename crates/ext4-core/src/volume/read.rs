@@ -1663,8 +1663,8 @@ impl EpochReadView<'_, '_> {
     /// extents read as zeroes.
     /// # Errors
     ///
-    /// Rejects invalid range arithmetic or inline payload bounds. Extent cursor setup,
-    /// traversal and mapped reads can also fail.
+    /// Rejects invalid range arithmetic. Extent cursor setup, traversal and mapped reads
+    /// can also fail.
     pub(super) fn read_inode_data(
         &mut self,
         inode: &Inode,
@@ -1680,13 +1680,19 @@ impl EpochReadView<'_, '_> {
             inode.size().remaining_from(offset)?,
         );
         if let InodeStorage::InlineData(data) = inode.storage() {
-            let start = usize::try_from(offset.bytes()).map_err(|_| Error::DeviceRange)?;
-            let bytes = data.file()?.get(start..).ok_or(Error::DeviceRange)?;
-            let count = core::cmp::min(out.len(), bytes.len());
+            let count = usize::try_from(readable).map_err(|_| Error::ArithmeticOverflow)?;
+            let start = usize::try_from(offset.bytes()).map_err(|_| Error::ArithmeticOverflow)?;
+            let stored = data.file()?.get(start..).unwrap_or_default();
+            let (copied, hole) = out
+                .get_mut(..count)
+                .ok_or(Error::DeviceRange)?
+                .split_at_mut_checked(core::cmp::min(count, stored.len()))
+                .ok_or(Error::DeviceRange)?;
             memory::copy_exact(
-                out.get_mut(..count).ok_or(Error::DeviceRange)?,
-                bytes.get(..count).ok_or(Error::DeviceRange)?,
+                copied,
+                stored.get(..copied.len()).ok_or(Error::DeviceRange)?,
             )?;
+            hole.fill(0);
             return Ok(ReadBytes::from_usize(count));
         }
         let context = self.extent_tree_context(inode);

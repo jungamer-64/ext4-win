@@ -536,12 +536,9 @@ impl MutationResolvePass<'_, '_, '_> {
             None
         };
 
-        if let InodeStorage::InlineData(data) = inode.storage() {
-            let previous = data.file()?;
-            let total = core::cmp::max(
-                previous.len(),
-                usize::try_from(end_offset.bytes()).map_err(|_| Error::DeviceRange)?,
-            );
+        if matches!(inode.storage(), InodeStorage::InlineData(_)) {
+            // The size can exceed the stored prefix; a successor must cover that hole too.
+            let total = core::cmp::max(new_size, inode.size()).to_usize()?;
             let capacity = 60_usize
                 .checked_add(record.writable_inline_xattr_region()?.len())
                 .ok_or(Error::ArithmeticOverflow)?;
@@ -919,6 +916,17 @@ impl MutationResolvePass<'_, '_, '_> {
             pass.require_file_data_mutation(&inode)?;
             let end = FileOffset::from_bytes(beyond.bytes().min(inode.size().bytes()));
             if start < end {
+                let inode = if let InodeStorage::InlineData(data) = inode.storage()
+                    && u64::try_from(data.file()?.len()).map_err(|_| Error::ArithmeticOverflow)?
+                        < inode.size().bytes()
+                {
+                    // Rewriting the inline bytes would shrink the file to its stored prefix.
+                    pass.mutation
+                        .require_extent_storage_from_unchanged_parse(&mut raw_inode, inode)?;
+                    raw_inode.parse()?
+                } else {
+                    inode
+                };
                 if matches!(inode.storage(), InodeStorage::InlineData(_)) {
                     let mut bytes = inode.into_inline_file_bytes()?;
                     let first =
@@ -1677,22 +1685,20 @@ impl MutationResolvePass<'_, '_, '_> {
             if let InodeStorage::InlineData(data) = inode.storage() {
                 let previous = data.file()?;
                 let requested = new_size.to_usize()?;
-                if requested > previous.len() {
-                    return Err(Error::InvalidWriteRange);
-                }
                 let capacity = 60_usize
                     .checked_add(raw_inode.writable_inline_xattr_region()?.len())
                     .ok_or(Error::ArithmeticOverflow)?;
-                if requested <= capacity {
-                    let payload = previous.get(..requested).ok_or(Error::DeviceRange)?;
-                    if pass.mutation.store_inline_file(&mut raw_inode, payload)? {
-                        pass.mutation.retire_file_privileges(&mut raw_inode)?;
-                        raw_inode.touch_contents(pass.now)?;
-                        pass.mutation
-                            .inode_updates
-                            .finish_edit(edit, raw_inode.into())?;
-                        return Ok(());
-                    }
+                // A target inside the hole past the stored prefix needs extent storage.
+                if requested <= capacity
+                    && let Some(payload) = previous.get(..requested)
+                    && pass.mutation.store_inline_file(&mut raw_inode, payload)?
+                {
+                    pass.mutation.retire_file_privileges(&mut raw_inode)?;
+                    raw_inode.touch_contents(pass.now)?;
+                    pass.mutation
+                        .inode_updates
+                        .finish_edit(edit, raw_inode.into())?;
+                    return Ok(());
                 }
                 pass.mutation.require_extent_storage(&mut raw_inode)?;
                 inode = raw_inode.parse()?;

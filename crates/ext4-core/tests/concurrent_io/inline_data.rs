@@ -130,41 +130,186 @@ fn inline_growth_and_read_only_mount_preserve_storage_contracts() -> Result<()> 
 }
 
 #[test]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "checked format-vector fields have exact encoded widths"
-)]
 fn inline_inode_admission_requires_its_complete_private_body() -> Result<()> {
-    for missing_body in [true, false] {
-        let mut fixture = inline_fixture()?;
-        let node = NodeId::File(fixture.a);
-        let offset = fixture_inode_offset(&fixture.disk, node)?;
-        if missing_body {
-            let start = offset.checked_add(160).ok_or(Error::ArithmeticOverflow)?;
-            let end = offset.checked_add(256).ok_or(Error::ArithmeticOverflow)?;
-            fixture
-                .disk
-                .filesystem
-                .get_mut(start..end)
-                .ok_or(Error::DeviceRange)?
-                .fill(0);
-        } else {
-            let start = offset.checked_add(4).ok_or(Error::ArithmeticOverflow)?;
-            let end = start.checked_add(4).ok_or(Error::ArithmeticOverflow)?;
-            fixture
-                .disk
-                .filesystem
-                .get_mut(start..end)
-                .ok_or(Error::DeviceRange)?
-                .copy_from_slice(&200_u32.to_le_bytes());
-        }
-        fixture.disk.encode_inode(node, 0x1000_0000, None)?;
-        fixture.disk.storage_effects = 0;
+    let mut fixture = inline_fixture()?;
+    let node = NodeId::File(fixture.a);
+    let offset = fixture_inode_offset(&fixture.disk, node)?;
+    let start = offset.checked_add(160).ok_or(Error::ArithmeticOverflow)?;
+    let end = offset.checked_add(256).ok_or(Error::ArithmeticOverflow)?;
+    fixture
+        .disk
+        .filesystem
+        .get_mut(start..end)
+        .ok_or(Error::DeviceRange)?
+        .fill(0);
+    fixture.disk.encode_inode(node, 0x1000_0000, None)?;
+    fixture.disk.storage_effects = 0;
+    assert_eq!(
+        fixture.disk.mount(MountAccess::ReadWrite).err(),
+        Some(Error::InvalidInode)
+    );
+    assert_eq!(fixture.disk.storage_effects, 0);
+    Ok(())
+}
+
+/// Stores `content` inline and then raises only the persisted size, as an interrupted or
+/// unconverted extending truncate leaves it.
+/// # Errors
+/// Returns mutation, fixture layout or mount failures.
+fn inline_file_with_hole(content: &[u8], size: u32) -> Result<Fixture> {
+    let mut fixture = inline_fixture()?;
+    let file = fixture.a;
+    fixture.mutate(|pass| {
+        let file = pass.file(file)?;
+        pass.write_file_range(file, FileOffset::ZERO, content)
+    })?;
+    let node = NodeId::File(file);
+    let field = fixture_inode_offset(&fixture.disk, node)?
+        .checked_add(4)
+        .ok_or(Error::ArithmeticOverflow)?;
+    super::journal::put(&mut fixture.disk.filesystem, field, &size.to_le_bytes())?;
+    fixture.disk.encode_inode(node, 0x1000_0000, None)?;
+    fixture.remount()?;
+    Ok(fixture)
+}
+
+/// Reads the whole file plus a guard, in one request and from every offset near the boundaries.
+/// # Errors
+/// Returns read failures.
+fn require_content(fixture: &mut Fixture, expected: &[u8]) -> Result<()> {
+    let file = fixture.a;
+    for start in [0, 1, 59, 60, 61, 127, 129, 4095, 4097] {
+        let Some(rest) = expected.get(start..) else {
+            continue;
+        };
+        let mut actual = vec![0xa5; rest.len()];
+        actual.extend([0xa5; 3]);
+        let offset =
+            FileOffset::from_bytes(u64::try_from(start).map_err(|_| Error::ArithmeticOverflow)?);
         assert_eq!(
-            fixture.disk.mount(MountAccess::ReadWrite).err(),
-            Some(Error::InvalidInode)
+            fixture.read(|pass| pass.read_file(file, offset, &mut actual))?,
+            ReadBytes::from_usize(rest.len())
         );
-        assert_eq!(fixture.disk.storage_effects, 0);
+        assert_eq!(actual.get(..rest.len()), Some(rest));
+        assert_eq!(actual.get(rest.len()..), Some([0xa5; 3].as_slice()));
+    }
+    Ok(())
+}
+
+#[test]
+fn inline_size_beyond_the_stored_prefix_reads_as_a_hole_and_stays_mutable() -> Result<()> {
+    /// One edit of a file whose size exceeds its inline storage.
+    #[derive(Clone, Copy)]
+    enum Edit {
+        /// Overwrites inside the stored prefix.
+        WritePrefix,
+        /// Writes across the end of the file.
+        Append,
+        /// Moves the end further out.
+        Extend,
+        /// Keeps part of the stored prefix.
+        ShrinkToPrefix,
+        /// Keeps part of the hole.
+        ShrinkToHole,
+        /// Zeroes from the prefix into the hole.
+        Zero(ZeroRangeAllocation),
+    }
+
+    const CONTENT: &[u8] = b"thirty bytes of inline content";
+    for size in [100_u32, 200, 9000] {
+        let length = usize::try_from(size).map_err(|_| Error::ArithmeticOverflow)?;
+        let mut original = CONTENT.to_vec();
+        original.resize(length, 0);
+        let before_end = |bytes: usize| length.checked_sub(bytes).ok_or(Error::ArithmeticOverflow);
+        let offset_before_end = |bytes: usize| -> Result<FileOffset> {
+            let offset = before_end(bytes)?;
+            Ok(FileOffset::from_bytes(
+                u64::try_from(offset).map_err(|_| Error::ArithmeticOverflow)?,
+            ))
+        };
+        for edit in [
+            Edit::WritePrefix,
+            Edit::Append,
+            Edit::Extend,
+            Edit::ShrinkToPrefix,
+            Edit::ShrinkToHole,
+            Edit::Zero(ZeroRangeAllocation::Retain),
+            Edit::Zero(ZeroRangeAllocation::Release),
+        ] {
+            let mut fixture = inline_file_with_hole(CONTENT, size)?;
+            let file = fixture.a;
+            let node = NodeId::File(file);
+            require_content(&mut fixture, &original)?;
+            assert_eq!(
+                fixture.read(|pass| pass.load_node_metadata(node))?.size(),
+                FileSize::from_bytes(u64::from(size))
+            );
+            let mut expected = original.clone();
+            match edit {
+                Edit::WritePrefix => {
+                    super::journal::put(&mut expected, 7, b"octets")?;
+                }
+                Edit::Append => {
+                    expected.truncate(before_end(2)?);
+                    expected.extend_from_slice(b"tail");
+                }
+                Edit::Extend => expected.extend([0; 5000]),
+                Edit::ShrinkToPrefix => expected.truncate(20),
+                Edit::ShrinkToHole => expected.truncate(before_end(3)?),
+                Edit::Zero(_) => expected
+                    .get_mut(5..before_end(1)?)
+                    .ok_or(Error::DeviceRange)?
+                    .fill(0),
+            }
+            let end = u64::try_from(expected.len()).map_err(|_| Error::ArithmeticOverflow)?;
+            fixture.mutate(|pass| {
+                let file = pass.file(file)?;
+                match edit {
+                    Edit::WritePrefix => {
+                        pass.write_file_range(file, FileOffset::from_bytes(7), b"octets")
+                    }
+                    Edit::Append => pass.write_file_range(file, offset_before_end(2)?, b"tail"),
+                    Edit::Extend => pass.extend_file(file, FileSize::from_bytes(end)),
+                    Edit::ShrinkToPrefix | Edit::ShrinkToHole => {
+                        pass.truncate_file(file, FileSize::from_bytes(end))
+                    }
+                    Edit::Zero(allocation) => pass.zero_file_range(
+                        file,
+                        FileOffset::from_bytes(5),
+                        offset_before_end(1)?,
+                        allocation,
+                    ),
+                }
+            })?;
+            require_content(&mut fixture, &expected)?;
+            fixture.remount()?;
+            require_content(&mut fixture, &expected)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn inline_hole_survives_attribute_growth_and_removal() -> Result<()> {
+    let mut expected = b"stored".to_vec();
+    expected.resize(200, 0);
+    // The small value keeps the inline body; the large one forces extent storage.
+    for length in [4, 900] {
+        let mut fixture = inline_file_with_hole(b"stored", 200)?;
+        let file = fixture.a;
+        let node = NodeId::File(file);
+        let name = XattrName::new(XattrNamespace::User, b"n")?;
+        fixture.mutate(|pass| {
+            let target = pass.node(node)?;
+            pass.set_xattr(target, name.clone(), XattrValue::new(&vec![b'v'; length])?)
+        })?;
+        fixture.remount()?;
+        require_content(&mut fixture, &expected)?;
+        fixture.mutate(|pass| {
+            let root = pass.directory(DirectoryNodeId::ROOT)?;
+            pass.unlink_file(root, &Ext4Name::new(b"concurrent-a")?)
+        })?;
+        fixture.remount()?;
     }
     Ok(())
 }

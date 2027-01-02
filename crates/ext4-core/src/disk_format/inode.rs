@@ -1733,7 +1733,8 @@ pub enum InodeStorage {
 /// Complete inline storage with file and directory interpretations kept distinct.
 #[derive(Debug, Eq, PartialEq)]
 pub enum InodeInlineData {
-    /// Visible file payload, bounded by its inode size.
+    /// Stored file prefix, bounded by both the inode size and the inline capacity. The inode
+    /// size can lie beyond it; that remainder is a hole that reads as zeroes.
     File(alloc::vec::Vec<u8>),
     /// Directory parent identity and two independently bounded dirent regions.
     Directory {
@@ -1749,8 +1750,8 @@ impl InodeInlineData {
     /// Decodes the inode body and `system.data` tail after the caller checks the storage
     /// flags. Directory regions remain separately bounded.
     /// # Errors
-    /// Requires a valid inline xattr tail. A file must fit the combined capacity, a directory
-    /// must occupy it and name a valid parent, and a symlink is not an inline-data inode.
+    /// Requires a valid inline xattr tail. A directory must occupy the combined capacity and
+    /// name a valid parent, and a symlink is not an inline-data inode.
     /// Length arithmetic and copying the selected bytes can also fail.
     fn parse(kind: InodeKind, size: FileSize, block: [u8; 60], raw: &[u8]) -> Result<Self> {
         let offset = InodeRecordLayout::parse(raw)?.xattr_offset();
@@ -1766,10 +1767,8 @@ impl InodeInlineData {
             .ok_or(Error::ArithmeticOverflow)?;
         match kind {
             InodeKind::File => {
-                let visible = size.to_usize()?;
-                if visible > capacity {
-                    return Err(Error::InvalidInode);
-                }
+                let visible =
+                    usize::try_from(size.bytes()).map_or(capacity, |size| size.min(capacity));
                 let mut bytes = Vec::new();
                 bytes
                     .try_reserve_exact(visible)
@@ -1843,7 +1842,7 @@ impl InodeInlineData {
         }
         Ok(entries)
     }
-    /// Borrows file bytes while rejecting the separate directory representation.
+    /// Borrows the stored file prefix while rejecting the separate directory representation.
     /// # Errors
     /// Returns wrong-inode-kind for directories.
     pub(crate) fn file(&self) -> Result<&[u8]> {
@@ -2283,7 +2282,7 @@ impl Inode {
         &self.data.storage
     }
 
-    /// Takes the decoded visible payload of an inline regular file.
+    /// Takes the stored prefix of an inline regular file, which can end before the inode size.
     /// # Errors
     /// Returns wrong-inode-kind without an inline file payload.
     pub(crate) fn into_inline_file_bytes(self) -> Result<Vec<u8>> {
