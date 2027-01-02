@@ -274,7 +274,9 @@ fn retain_entries(
         }
         entries = following;
     }
-    body.resize(capacity, 0);
+    while body.len() < capacity {
+        crate::append_reserved(&mut body, &[0])?;
+    }
     crate::append_reserved(target, list.get(..4).ok_or(Error::InvalidEncoding)?)?;
     crate::append_reserved(target, &kept.to_le_bytes())?;
     crate::append_reserved(target, list.get(6..HEADER).ok_or(Error::InvalidEncoding)?)?;
