@@ -54,9 +54,9 @@ pub(crate) fn set(
     operations: &mut MountedVolumeAccess<'_>,
     mutation: &mut DriverMutationPass<'_, '_, '_>,
     continuation: SetFileContinuation<'_>,
-    mapping: &ext4_security::IdentityMap,
+    authority: crate::access_authority::AccessAuthority<'_>,
 ) -> DriverResult<SetFileResolution> {
-    set_file_information(request, operations, mutation, continuation, mapping)
+    set_file_information(request, operations, mutation, continuation, authority)
 }
 
 /// Transfers one queued directory-change IRP to the VCB's FsRtl notification list.

@@ -72,6 +72,8 @@ pub(crate) struct WindowsNodeMetadata {
     cached_write: bool,
     /// Validated Windows attribute overlay.
     attributes: WindowsAttributes,
+    /// Authority of the read-only attribute on this volume.
+    source: AttributeSource,
     /// Explicit Windows sparse policy, independent of holes in the ext4 data map.
     sparse: bool,
     /// Interpretation of the inode kind and validated private reparse xattr.
@@ -94,6 +96,7 @@ impl WindowsNodeMetadata {
     pub(crate) fn from_ext4(
         inode: ext4_core::NodeMetadataSnapshot,
         xattrs: &XattrSet,
+        source: AttributeSource,
     ) -> DriverResult<Self> {
         let attributes = WindowsOverlay::read_attributes(xattrs)?;
         let reparse = match inode.node() {
@@ -111,6 +114,7 @@ impl WindowsNodeMetadata {
             cached_write: inode.permits_cached_write(xattrs),
             sparse: matches!(inode.node(), NodeId::File(_)) && sparse_marker(xattrs)?,
             attributes,
+            source,
             reparse,
         })
     }
@@ -164,11 +168,18 @@ impl WindowsNodeMetadata {
     pub(crate) const fn reparse_point(self) -> WindowsReparsePoint {
         self.reparse
     }
-    /// Complete Windows file-attribute projection, including mode and inode kind.
+    /// Authority of the read-only attribute on this volume.
+    pub(crate) const fn attribute_source(self) -> AttributeSource {
+        self.source
+    }
+    /// Complete Windows file-attribute projection, including inode kind.
     pub(crate) fn windows_file_attributes(self) -> u32 {
         let mut attributes = self.attributes.bits();
-        if self.inode.security().permissions().as_u16() & 0o222 == 0 {
-            attributes |= wdk_sys::FILE_ATTRIBUTE_READONLY;
+        if self.source == AttributeSource::Mode {
+            attributes &= !WindowsAttributes::READONLY;
+            if self.inode.security().permissions().as_u16() & 0o222 == 0 {
+                attributes |= WindowsAttributes::READONLY;
+            }
         }
         if matches!(self.inode.node(), NodeId::Directory(_)) {
             attributes |= wdk_sys::FILE_ATTRIBUTE_DIRECTORY;
@@ -193,9 +204,10 @@ impl WindowsNodeMetadata {
 pub(crate) fn load_node_metadata(
     read: &mut impl CommittedReadPass,
     node: NodeId,
+    source: AttributeSource,
 ) -> DriverResult<WindowsNodeMetadata> {
     let inode = read.load_node_metadata(node)?;
-    WindowsNodeMetadata::from_ext4(inode, &read.read_xattrs(node)?)
+    WindowsNodeMetadata::from_ext4(inode, &read.read_xattrs(node)?, source)
 }
 
 /// Prepares a Windows projection from the latest uncommitted ext4 inode and xattrs.
@@ -204,9 +216,10 @@ pub(crate) fn load_node_metadata(
 pub(crate) fn staged_node_metadata(
     mutation: &mut DriverMutationPass<'_, '_, '_>,
     node: NodeId,
+    source: AttributeSource,
 ) -> DriverResult<WindowsNodeMetadata> {
     let inode = mutation.staged_node_metadata(node)?;
-    WindowsNodeMetadata::from_ext4(inode, &mutation.staged_xattrs(node)?)
+    WindowsNodeMetadata::from_ext4(inode, &mutation.staged_xattrs(node)?, source)
 }
 
 /// Reads the private Windows symbolic-link record from a committed pass.
@@ -222,13 +235,25 @@ pub(crate) fn read_symlink(
         .transpose()
 }
 
-/// File attributes that cannot be represented by POSIX mode bits.
+/// Authority of the Windows read-only attribute, fixed by the volume's access model.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AttributeSource {
+    /// A file is read-only when its mode grants write access to nobody.
+    Mode,
+    /// The private attribute overlay alone decides; the mode belongs to Linux.
+    Overlay,
+}
+
+/// File attributes stored beside the inode. The read-only bit is authoritative only under
+/// `AttributeSource::Overlay`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct WindowsAttributes(u32);
 
 impl WindowsAttributes {
     /// No Windows-only attributes are attached to the inode.
     pub(crate) const NONE: Self = Self(0);
+    /// Windows read-only attribute.
+    pub(crate) const READONLY: u32 = 0x0000_0001;
     /// Windows hidden attribute.
     pub(crate) const HIDDEN: u32 = 0x0000_0002;
     /// Windows system attribute.
@@ -241,9 +266,10 @@ impl WindowsAttributes {
     pub(crate) const OFFLINE: u32 = 0x0000_1000;
     /// Windows not-content-indexed attribute.
     pub(crate) const NOT_CONTENT_INDEXED: u32 = 0x0000_2000;
-    /// Attribute mask stored in the ext4win overlay xattr. Together with the mode-derived
-    /// read-only bit it is exactly the set applications may assign directly.
-    pub(crate) const SUPPORTED_MASK: u32 = Self::HIDDEN
+    /// Attribute mask stored in the ext4win overlay xattr, which is exactly the set that
+    /// applications may assign directly.
+    pub(crate) const SUPPORTED_MASK: u32 = Self::READONLY
+        | Self::HIDDEN
         | Self::SYSTEM
         | Self::ARCHIVE
         | Self::TEMPORARY
@@ -253,8 +279,8 @@ impl WindowsAttributes {
     /// Creates a validated attribute set.
     ///
     /// # Errors
-    /// Rejects any bit outside `SUPPORTED_MASK`, including attributes derived from POSIX
-    /// mode or the ext4 node kind.
+    /// Rejects any bit outside `SUPPORTED_MASK`, including attributes derived from the ext4
+    /// node kind.
     pub(crate) fn new(value: u32) -> DriverResult<Self> {
         if value & !Self::SUPPORTED_MASK != 0 {
             return Err(DriverError::InvalidWindowsMetadata);
@@ -1049,8 +1075,14 @@ mod tests {
     }
 
     #[test]
-    fn windows_overlay_rejects_readonly_attribute() {
-        assert!(WindowsAttributes::new(0x0000_0001).is_err());
+    fn windows_overlay_rejects_attributes_derived_from_the_inode() {
+        for derived in [
+            wdk_sys::FILE_ATTRIBUTE_DIRECTORY,
+            wdk_sys::FILE_ATTRIBUTE_SPARSE_FILE,
+            wdk_sys::FILE_ATTRIBUTE_REPARSE_POINT,
+        ] {
+            assert!(WindowsAttributes::new(derived).is_err());
+        }
     }
 
     #[test]

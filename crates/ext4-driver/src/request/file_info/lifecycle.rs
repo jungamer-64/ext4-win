@@ -457,7 +457,7 @@ pub(crate) fn stage_cleanup_deletion(
         return stage_retained_link_cleanup(plan, operations, mutation).map(Some);
     }
     let allocation_released = stage_stream_allocation_release(plan.fcb, mutation)?;
-    let identity = operations.identity_snapshot()?;
+    let identity = operations.access_snapshot()?;
     let capacity = plan
         .additional
         .len()
@@ -481,7 +481,11 @@ pub(crate) fn stage_cleanup_deletion(
         let (metadata, has_stored_linkset) = {
             let inode = mutation.staged_node_metadata(plan.node)?;
             let xattrs = mutation.staged_xattrs(plan.node)?;
-            let metadata = crate::metadata::WindowsNodeMetadata::from_ext4(inode, &xattrs)?;
+            let metadata = crate::metadata::WindowsNodeMetadata::from_ext4(
+                inode,
+                &xattrs,
+                operations.attribute_source(),
+            )?;
             (metadata, crate::short_name::has_stored_linkset(&xattrs))
         };
         if (matches!(plan.node, NodeId::Directory(_))
@@ -495,7 +499,7 @@ pub(crate) fn stage_cleanup_deletion(
         }
         let notification = DirectoryChange::new(
             mutation,
-            &identity.get().map,
+            identity.authority(),
             target.parent(),
             target.name(),
             plan.node,
@@ -562,11 +566,17 @@ fn stage_retained_link_cleanup(
         .retained_origin()
         .ok_or(DriverError::InternalInvariantViolation)?;
     plan.require_retained_profile(operations)?;
-    super::validate_pending_deletion(mutation, plan.node, target, target.readonly_policy())?;
-    let identity = operations.identity_snapshot()?;
+    super::validate_pending_deletion(
+        mutation,
+        plan.node,
+        target,
+        target.readonly_policy(),
+        operations.attribute_source(),
+    )?;
+    let identity = operations.access_snapshot()?;
     let notification = DirectoryChange::new(
         mutation,
-        &identity.get().map,
+        identity.authority(),
         target.parent(),
         target.name(),
         plan.node,
@@ -594,7 +604,8 @@ fn stage_retained_link_cleanup(
         })
         .map_err(|failure| failure.into_parts().0)?;
     let parent = mutation.directory(target.parent())?;
-    let metadata = crate::metadata::staged_node_metadata(mutation, plan.node)?;
+    let metadata =
+        crate::metadata::staged_node_metadata(mutation, plan.node, operations.attribute_source())?;
     let is_final =
         matches!(plan.node, NodeId::Directory(_)) || metadata.links_count() == Ext4LinkCount::ONE;
     if !is_final && crate::short_name::has_stored_linkset(&mutation.staged_xattrs(plan.node)?) {

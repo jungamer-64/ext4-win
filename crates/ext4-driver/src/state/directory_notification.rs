@@ -1,6 +1,7 @@
 //! Directory-change registration, encoding, publication, and cleanup.
 
 use super::*;
+use crate::access_authority::AccessAuthority;
 use core::cell::Cell;
 use ext4_shared::Shared;
 
@@ -330,7 +331,7 @@ impl DirectoryChange {
     /// Returns an encoding, length, or allocation error while preparing the notification payload.
     pub(crate) fn new(
         read: &mut impl ext4_core::CommittedReadPass,
-        mapping: &ext4_security::IdentityMap,
+        authority: AccessAuthority<'_>,
         parent: DirectoryNodeId,
         name: &Ext4Name,
         node: NodeId,
@@ -342,7 +343,7 @@ impl DirectoryChange {
             wdk_sys::FILE_NOTIFY_CHANGE_FILE_NAME
         };
         Ok(Self {
-            path: DirectoryNotificationPath::prepare(read, mapping, parent, name)?,
+            path: DirectoryNotificationPath::prepare(read, authority, parent, name)?,
             tunnel: None,
             completion_filter,
             action,
@@ -354,13 +355,13 @@ impl DirectoryChange {
     /// Returns ancestry, encoding or allocation failure before any media write.
     pub(crate) fn modified(
         read: &mut impl ext4_core::CommittedReadPass,
-        mapping: &ext4_security::IdentityMap,
+        authority: AccessAuthority<'_>,
         parent: DirectoryNodeId,
         name: &Ext4Name,
         filter: u32,
     ) -> DriverResult<Self> {
         Ok(Self::modified_path(
-            DirectoryNotificationPath::prepare(read, mapping, parent, name)?,
+            DirectoryNotificationPath::prepare(read, authority, parent, name)?,
             filter,
         ))
     }
@@ -370,7 +371,7 @@ impl DirectoryChange {
     /// Returns parent-link, ancestry, encoding, or allocation failure before publication.
     pub(crate) fn modified_directory(
         read: &mut impl ext4_core::CommittedReadPass,
-        mapping: &ext4_security::IdentityMap,
+        authority: AccessAuthority<'_>,
         directory: DirectoryNodeId,
         filter: u32,
     ) -> DriverResult<Self> {
@@ -378,7 +379,12 @@ impl DirectoryChange {
         // The projected name came from a valid ext4 component. Encoding it back to
         // UTF-8 and decoding again would reproduce exactly the same UTF-16 units.
         Ok(Self::modified_path(
-            DirectoryNotificationPath::prepare_projected(read, mapping, link.directory, link.name)?,
+            DirectoryNotificationPath::prepare_projected(
+                read,
+                authority,
+                link.directory,
+                link.name,
+            )?,
             filter,
         ))
     }
@@ -399,7 +405,7 @@ impl DirectoryChange {
     /// Returns an encoding, length, or allocation error while preparing the notification payload.
     pub(crate) fn hard_link_replaced(
         read: &mut impl ext4_core::CommittedReadPass,
-        mapping: &ext4_security::IdentityMap,
+        authority: AccessAuthority<'_>,
         parent: DirectoryNodeId,
         name: &Ext4Name,
     ) -> DriverResult<Self> {
@@ -411,7 +417,7 @@ impl DirectoryChange {
             | wdk_sys::FILE_NOTIFY_CHANGE_SECURITY
             | wdk_sys::FILE_NOTIFY_CHANGE_EA;
         Ok(Self {
-            path: DirectoryNotificationPath::prepare(read, mapping, parent, name)?,
+            path: DirectoryNotificationPath::prepare(read, authority, parent, name)?,
             tunnel: None,
             completion_filter: FILTER,
             action: DirectoryChangeAction::Modified,
@@ -928,8 +934,54 @@ enum DirectoryNotificationStep {
         /// Synthetic name for this exact watched-directory identity.
         target: DirectoryNotificationTarget,
         /// Complete aligned projection of the crossed directory's access policy.
-        descriptor: ext4_security::Descriptor,
+        descriptor: TraversalDescriptor,
     },
+}
+
+/// Owned access policy of one crossed directory under the volume's selected authority.
+#[derive(Debug)]
+#[cfg_attr(
+    test,
+    expect(
+        dead_code,
+        reason = "the native traversal callback that reads the image is unavailable in host tests"
+    )
+)]
+enum TraversalDescriptor {
+    /// Projection prepared for the traverse right alone.
+    Posix(ext4_security::Descriptor),
+    /// Stored or inherited Windows descriptor.
+    Nt(ext4_security::NtDescriptor),
+}
+
+impl TraversalDescriptor {
+    /// Resolves the current policy of a directory before publication.
+    /// # Errors
+    /// Propagates metadata, projection and allocation failures.
+    fn resolve(
+        read: &mut impl ext4_core::CommittedReadPass,
+        directory: DirectoryNodeId,
+        authority: AccessAuthority<'_>,
+    ) -> DriverResult<Self> {
+        let observed = read.observe_node(NodeId::Directory(directory))?;
+        match authority {
+            AccessAuthority::Posix(map) => Ok(Self::Posix(ext4_security::Descriptor::for_request(
+                &observed.access()?,
+                map,
+                wdk_sys::FILE_TRAVERSE,
+            )?)),
+            AccessAuthority::Nt(volume) => volume.resolve(read, &observed, None).map(Self::Nt),
+        }
+    }
+
+    /// Complete aligned self-relative image.
+    #[cfg(not(test))]
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Posix(descriptor) => descriptor.bytes(),
+            Self::Nt(descriptor) => descriptor.bytes(),
+        }
+    }
 }
 
 impl DirectoryNotificationStep {
@@ -949,11 +1001,11 @@ impl DirectoryNotificationPath {
     /// Returns cyclic/malformed ancestry, encoding, length or allocation failures.
     fn prepare(
         read: &mut impl ext4_core::CommittedReadPass,
-        mapping: &ext4_security::IdentityMap,
+        authority: AccessAuthority<'_>,
         parent: DirectoryNodeId,
         name: &Ext4Name,
     ) -> DriverResult<Self> {
-        Self::prepare_projected(read, mapping, parent, WindowsName::from_ext4(name)?)
+        Self::prepare_projected(read, authority, parent, WindowsName::from_ext4(name)?)
     }
 
     /// Moves an ext4-projected component into the ancestor walk.
@@ -961,7 +1013,7 @@ impl DirectoryNotificationPath {
     /// Returns invalid ancestry, encoding, length or allocation failures.
     fn prepare_projected(
         read: &mut impl ext4_core::CommittedReadPass,
-        mapping: &ext4_security::IdentityMap,
+        authority: AccessAuthority<'_>,
         mut parent: DirectoryNodeId,
         name: WindowsName,
     ) -> DriverResult<Self> {
@@ -985,9 +1037,7 @@ impl DirectoryNotificationPath {
                 return Err(ext4_core::Error::InvalidDirectoryEntry.into());
             }
             visited.try_push(parent)?;
-            let access = read.load_access(NodeId::Directory(parent))?;
-            let descriptor =
-                ext4_security::Descriptor::for_request(&access, mapping, wdk_sys::FILE_TRAVERSE)?;
+            let descriptor = TraversalDescriptor::resolve(read, parent, authority)?;
             let link = crate::namespace::directory_parent(read, parent)?;
             components
                 .try_push_owned(link.name)
@@ -1028,7 +1078,7 @@ struct NotificationTraversal<'a> {
 
 impl NotificationTraversal<'_> {
     /// Every crossed directory must grant traversal to the same captured subject.
-    fn permits(&self, mut check: impl FnMut(&ext4_security::Descriptor) -> bool) -> bool {
+    fn permits(&self, mut check: impl FnMut(&TraversalDescriptor) -> bool) -> bool {
         self.steps.iter().all(|step| match step {
             DirectoryNotificationStep::Direct { .. } => true,
             DirectoryNotificationStep::Crossed { descriptor, .. } => check(descriptor),
@@ -1179,7 +1229,7 @@ mod tests {
     /// Produces distinct valid native policy images for independent traversal decisions.
     /// # Errors
     /// Returns fixture permission or native descriptor construction failure.
-    fn traversal_descriptor(mode: u16) -> DriverResult<ext4_security::Descriptor> {
+    fn traversal_descriptor(mode: u16) -> DriverResult<TraversalDescriptor> {
         let access = ext4_core::Ext4Access::from_mode(ext4_core::Ext4Security::new(
             ext4_core::Ext4Owner::new(
                 ext4_core::Ext4Uid::from_u32(1000),
@@ -1187,11 +1237,13 @@ mod tests {
             ),
             ext4_core::Ext4Permissions::new(mode)?,
         ));
-        Ok(ext4_security::Descriptor::for_request(
-            &access,
-            &ext4_security::IdentityMap::empty(),
-            wdk_sys::FILE_TRAVERSE,
-        )?)
+        Ok(TraversalDescriptor::Posix(
+            ext4_security::Descriptor::for_request(
+                &access,
+                &ext4_security::IdentityMap::empty(),
+                wdk_sys::FILE_TRAVERSE,
+            )?,
+        ))
     }
 
     #[test]

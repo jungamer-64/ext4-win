@@ -26,7 +26,7 @@ pub(crate) fn query_open(
     mut request: PendingIrpLease<'_>,
     operations: &MountedVolumeAccess<'_>,
     read: &mut EpochReadPass<'_, '_, '_>,
-    identity: &ext4_security::IdentityMap,
+    authority: crate::access_authority::AccessAuthority<'_>,
 ) -> DriverResult<IrpCompletion> {
     let (parameters, target) = request.with_active(|active| {
         let current = active.current_stack()?;
@@ -47,7 +47,7 @@ pub(crate) fn query_open(
     };
     operations.authorize_create()?;
     let mut access = CreateAccess {
-        identity,
+        authority,
         request,
         parameters,
     };

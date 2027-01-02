@@ -255,8 +255,10 @@ pub(crate) unsafe fn MmMapLockedPagesSpecifyCache(
 
 #[cfg(not(test))]
 pub(crate) use wdk_sys::ntddk::{
-    IoGetFileObjectGenericMapping, SeAccessCheck, SeAppendPrivileges, SeFreePrivileges,
-    SeLockSubjectContext, SeSetAccessStateGenericMapping, SeUnlockSubjectContext,
+    IoGetFileObjectGenericMapping, RtlLengthSecurityDescriptor, SeAccessCheck, SeAppendPrivileges,
+    SeAssignSecurityEx, SeCaptureSubjectContext, SeDeassignSecurity, SeFreePrivileges,
+    SeLockSubjectContext, SeQuerySecurityDescriptorInfo, SeReleaseSubjectContext,
+    SeSetAccessStateGenericMapping, SeSetSecurityDescriptorInfoEx, SeUnlockSubjectContext,
 };
 
 #[expect(
@@ -273,6 +275,14 @@ unsafe extern "system" {
     pub(crate) fn ext4win_require_requestor_privilege(
         irp: wdk_sys::PIRP,
         privilege: wdk_sys::ULONG,
+    ) -> wdk_sys::NTSTATUS;
+    /// Checks whether the issuing requestor may make the descriptor's owner own a file.
+    ///
+    /// # Safety
+    /// The active IRP must retain its issuing thread, and the descriptor must stay valid.
+    pub(crate) fn ext4win_require_assignable_owner(
+        irp: wdk_sys::PIRP,
+        descriptor: wdk_sys::PSECURITY_DESCRIPTOR,
     ) -> wdk_sys::NTSTATUS;
     /// Captures the effective requestor and retains a device-bound cleanup work item.
     pub(crate) fn ext4win_subject_capture(

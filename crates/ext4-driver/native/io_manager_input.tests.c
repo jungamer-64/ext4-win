@@ -213,8 +213,28 @@ static VOID test_descriptors(VOID)
     assert(ext4win_capture_io_manager_security_descriptor(source, 7, 19,
         &snapshot, &length) == STATUS_INVALID_PARAMETER);
     assert(copies == 0 && !live_allocation && snapshot == NULL && length == 0);
-    assert(ext4win_capture_io_manager_security_descriptor(source, 8, sizeof(source),
+    assert(ext4win_capture_io_manager_security_descriptor(source, 16, sizeof(source),
         &snapshot, &length) == STATUS_INVALID_PARAMETER);
+
+    /* The access list doubles as a system list: both share one layout. */
+    for (SIZE_T j = 0; j < sizeof(source); ++j) { source[j] = descriptor[j]; }
+    source[2] = 20; /* SE_SACL_PRESENT | SE_DACL_PRESENT */
+    source[12] = 44;
+    for (unsigned selected = 4; selected <= 8; selected += 4) {
+        begin(source, sizeof(source), NULL, 0);
+        assert(ext4win_capture_io_manager_security_descriptor(source, selected,
+            sizeof(source), &snapshot, &length) == STATUS_SUCCESS);
+        const SECURITY_DESCRIPTOR_RELATIVE *header = snapshot;
+        assert(length == sizeof(source));
+        assert((header->Sacl != 0) == (selected == 8));
+        assert((header->Dacl != 0) == (selected == 4));
+        ext4win_release_set_security_descriptor(snapshot);
+    }
+    source[12] = 255; /* The selected system list lies outside the admitted bound. */
+    begin(source, sizeof(source), NULL, 0);
+    assert(ext4win_capture_io_manager_security_descriptor(source, 8, sizeof(source),
+        &snapshot, &length) == STATUS_INVALID_SECURITY_DESCR);
+    assert(!live_allocation && snapshot == NULL && length == 0);
 }
 
 static VOID test_ea_names(VOID)

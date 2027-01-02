@@ -397,6 +397,7 @@ impl PolicyWork {
 )]
 mod tests {
     use super::*;
+    use ext4_control::SecurityModel;
     use ext4_core::{MountAccess, ReadOnlyRecovery};
 
     #[test]
@@ -412,6 +413,7 @@ mod tests {
             policy: MountAccess::ReadOnly {
                 recovery: ReadOnlyRecovery::Replay,
             },
+            security: SecurityModel::Posix,
         };
         binding.get().0.with(|state| {
             state.observation = PolicyState {
@@ -422,7 +424,8 @@ mod tests {
         });
         assert_eq!(selected.policy, MountAccess::ReadWrite);
         assert_eq!(catalog.directory.select(uuid)?, readonly);
-        let replacement = PolicyReplacement::new(1, uuid, MountAccess::ReadWrite)?;
+        let replacement =
+            PolicyReplacement::new(1, uuid, MountAccess::ReadWrite, SecurityModel::Nt)?;
         let PreparedPolicyAction::Work(work) =
             catalog.prepare(PolicyCommand::Replace(replacement), POLICY_REPLY_BYTES)?
         else {
@@ -475,6 +478,7 @@ mod tests {
             MountAccess::ReadOnly {
                 recovery: ReadOnlyRecovery::Replay,
             },
+            SecurityModel::Nt,
         )?;
         assert!(matches!(
             catalog.prepare(

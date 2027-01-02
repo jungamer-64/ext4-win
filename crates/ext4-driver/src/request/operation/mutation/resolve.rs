@@ -99,7 +99,7 @@ impl MutationRequestOperation {
         mutation: &mut impl crate::request::create::CreatePass,
     ) -> DriverResult<DriverResolveDisposition> {
         let PreparedMutationRequest::Create {
-            mapping,
+            access,
             creator,
             quota_admission,
         } = request
@@ -118,7 +118,7 @@ impl MutationRequestOperation {
                 checked_oplock: state.create_oplock,
             },
             crate::identity::CreationContext {
-                mapping: &mapping.get().map,
+                authority: access.authority(),
                 creator: *creator,
             },
         )? {
@@ -311,7 +311,7 @@ impl MutationRequestOperation {
                 operations,
             )
             .map(Self::resolved_write),
-            PreparedMutationRequest::SetInformation(mapping) => {
+            PreparedMutationRequest::SetInformation(access) => {
                 match crate::request::file_info::set(
                     owned.request(),
                     operations,
@@ -323,7 +323,7 @@ impl MutationRequestOperation {
                         namespace_oplocks: state.namespace_oplocks,
                         descendant_oplocks: state.descendant_oplocks,
                     },
-                    &mapping.get().map,
+                    access.authority(),
                 )? {
                     crate::request::file_info::SetFileResolution::Complete(completion) => Ok(
                         DriverResolveDisposition::Complete(TopLevelCompletion::Normal(completion)),
@@ -408,11 +408,11 @@ impl MutationRequestOperation {
                     PendingDriverPublication::new(PendingDriverEffect::Normal(completion)),
                 ))
             }
-            PreparedMutationRequest::Security { mapping, source } => {
+            PreparedMutationRequest::Security { access, source } => {
                 match crate::request::security::set(
                     owned.request(),
                     mutation,
-                    &mapping.get().map,
+                    access,
                     *source,
                     operations,
                 )? {
@@ -495,7 +495,13 @@ impl MutationRequestOperation {
                     FrozenOperation::EnableVerity => {
                         crate::request::fsctl::enable_verity(request, mutation, prepared)?
                     }
-                    _ => file_range::apply(request, mutation, operation, prepared)?,
+                    _ => file_range::apply(
+                        request,
+                        mutation,
+                        operation,
+                        prepared,
+                        operations.attribute_source(),
+                    )?,
                 };
                 Ok(DriverResolveDisposition::Mutation(
                     PendingDriverPublication::new(PendingDriverEffect::Normal(completion)),

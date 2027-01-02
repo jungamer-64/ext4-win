@@ -530,6 +530,28 @@ impl GrantedAccess {
         Ok(())
     }
 
+    /// Removes every right that a read-only mount cannot honor.
+    pub(crate) const fn limited_to_read_only(self) -> Self {
+        Self::from_authorized(
+            self.as_raw() & READ_ONLY_RIGHTS,
+            ValidDataLengthAccess::Denied,
+            self.namespace_replacement,
+        )
+    }
+
+    /// Removes the rights that a read-only object withholds from a maximum request
+    /// (MS-FSA 2.1.5.1.2.1 step 3.1.2). Other rights and their origin are unchanged.
+    pub(crate) const fn without_data_writes(self) -> Self {
+        Self {
+            other_rights: self.other_rights
+                & !(wdk_sys::FILE_WRITE_DATA
+                    | wdk_sys::FILE_APPEND_DATA
+                    | wdk_sys::FILE_DELETE_CHILD),
+            valid_data_length: ValidDataLengthAccess::Denied,
+            ..self
+        }
+    }
+
     /// Constructs concrete rights after the access-check boundary authorizes them.
     pub(super) const fn from_authorized(
         raw: wdk_sys::ACCESS_MASK,
@@ -717,14 +739,14 @@ impl CreateAccessState<'_> {
         };
         // A grant on the selected parent applies only to this attempt. Supersede's
         // operation-only DELETE never expands the returned handle.
-        let parent_delete = self.parent_delete_access(parent, descriptor, desired | operation)?;
-        self.authorize_operation(descriptor, operation & !parent_delete)?;
-        let selected = if desired & (wdk_sys::DELETE | wdk_sys::MAXIMUM_ALLOWED) != 0 {
-            parent_delete
+        let link_rights = self.link_rights(parent, descriptor, desired | operation)?;
+        self.authorize_operation(descriptor, operation & !link_rights)?;
+        let selected = if desired & wdk_sys::MAXIMUM_ALLOWED != 0 {
+            link_rights
         } else {
-            0
+            desired & link_rights
         };
-        let from_parent = selected != 0 && previously_granted & wdk_sys::DELETE == 0;
+        let from_parent = selected & !previously_granted & wdk_sys::DELETE != 0;
         let previously_granted = previously_granted | selected;
         let desired = desired & !selected;
         let (granted, namespace_replacement) = if desired == 0
@@ -750,7 +772,93 @@ impl CreateAccessState<'_> {
         Ok(grant)
     }
 
-    /// Grants a specific right for a named entry only, never FILE_DELETE_CHILD on the child.
+    /// Grants a new object's first handle everything it asked for once its directory admitted the
+    /// name (MS-FSA 2.1.5.1.1 step 17). The new descriptor does not constrain this handle.
+    /// # Errors
+    ///
+    /// Denies system-list access without the security privilege. Native failures propagate.
+    #[expect(
+        unsafe_code,
+        reason = "the access-state observation is confined to the active create owner"
+    )]
+    pub(crate) fn authorize_new_object(
+        &mut self,
+        directory: SecurityDescriptorRef<'_>,
+    ) -> DriverResult<GrantedAccess> {
+        let (desired, previous) = unsafe {
+            // SAFETY: This create IRP retains ACCESS_STATE; no reference outlives the snapshot.
+            let state = self.access_state.as_ref();
+            (
+                map_file_generic_access(state.RemainingDesiredAccess),
+                map_file_generic_access(state.PreviouslyGrantedAccess),
+            )
+        };
+        let rights = if desired & wdk_sys::MAXIMUM_ALLOWED != 0 {
+            (desired & !wdk_sys::MAXIMUM_ALLOWED) | wdk_sys::FILE_ALL_ACCESS
+        } else {
+            desired
+        };
+        self.authorize_operation(
+            directory,
+            rights & !previous & wdk_sys::ACCESS_SYSTEM_SECURITY,
+        )?;
+        let granted = previous | rights;
+        let namespace_replacement = if self.intent == CreateIntent::Ordinary {
+            NamespaceReplacementAccess::CheckDescriptor
+        } else {
+            // A restore operation keeps its privileged authority over later replacement.
+            match self.check(directory, rights, previous) {
+                Ok((_, replacement)) => replacement,
+                Err(DriverError::SecurityCheckFailed(wdk_sys::STATUS_ACCESS_DENIED)) => {
+                    NamespaceReplacementAccess::CheckDescriptor
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        Ok(GrantedAccess::from_authorized(
+            granted,
+            self.valid_data_length_access(granted),
+            namespace_replacement,
+        ))
+    }
+
+    /// Builds the stored descriptor of a new child from its directory, the descriptor supplied
+    /// by the creator and the creator's token.
+    /// # Errors
+    ///
+    /// Preserves the native refusal of an owner or system list that the creator cannot assign.
+    /// Host fixtures return `NotSupported`.
+    #[cfg_attr(
+        not(test),
+        expect(
+            unsafe_code,
+            reason = "the active create retains the captured descriptor and the unlocked subject"
+        )
+    )]
+    pub(crate) fn assign_descriptor(
+        &self,
+        directory: &ext4_security::NtDescriptor,
+        kind: ext4_security::ChildKind,
+    ) -> DriverResult<ext4_security::NtDescriptor> {
+        #[cfg(not(test))]
+        unsafe {
+            // SAFETY: The I/O Manager captured any explicit descriptor into ACCESS_STATE, which
+            // this create IRP retains together with its unlocked subject.
+            crate::kernel::security_object::create(
+                directory,
+                self.access_state.as_ref().SecurityDescriptor,
+                kind == ext4_security::ChildKind::Directory,
+                self.subject_context(),
+            )
+        }
+        #[cfg(test)]
+        {
+            core::hint::black_box((directory, kind));
+            Err(DriverError::NotSupported)
+        }
+    }
+
+    /// Grants rights for a named entry only, never `FILE_DELETE_CHILD` on the child.
     /// # Errors
     /// A monitor failure must not be interpreted as an ordinary maximum-rights omission.
     #[cfg_attr(
@@ -760,29 +868,26 @@ impl CreateAccessState<'_> {
             reason = "the current create retains the unlocked subject while evaluating this resolved link"
         )
     )]
-    fn parent_delete_access(
+    fn link_rights(
         &self,
         parent: Option<SecurityDescriptorRef<'_>>,
         child: SecurityDescriptorRef<'_>,
         desired: u32,
     ) -> DriverResult<u32> {
-        let Some(parent) =
-            parent.filter(|_| desired & (wdk_sys::DELETE | wdk_sys::MAXIMUM_ALLOWED) != 0)
-        else {
+        let Some(parent) = parent else {
             return Ok(0);
         };
         #[cfg(not(test))]
         {
-            let allowed = unsafe {
+            unsafe {
                 // SAFETY: The active create owns its captured subject. Both policies were
                 // resolved together before taking any token lock.
-                parent.permits_directory_change(self.subject_context(), Some(child))?
-            };
-            Ok(if allowed { wdk_sys::DELETE } else { 0 })
+                parent.link_rights(self.subject_context(), child, desired)
+            }
         }
         #[cfg(test)]
         {
-            core::hint::black_box((parent, child));
+            core::hint::black_box((parent, child, desired));
             Err(DriverError::NotSupported)
         }
     }
@@ -922,66 +1027,68 @@ impl CreateAccessState<'_> {
         } else {
             0
         };
-        let result = ext4_security::evaluate_access(
-            desired,
-            previously_granted | backup_granted,
-            |wanted, previous| {
-                let prepared = descriptor.prepare(wanted & !previous)?;
-                let mut privileges: wdk_sys::PPRIVILEGE_SET = core::ptr::null_mut();
-                let mut granted = 0;
-                let mut status = wdk_sys::STATUS_ACCESS_DENIED;
-                let allowed = unsafe {
-                    // SAFETY: Every pointer names live storage; wanted contains no MAXIMUM_ALLOWED.
-                    // The same descriptor, mapping and locked subject are retained for every probe.
-                    ffi::SeAccessCheck(
-                        prepared.as_ptr(),
-                        context,
-                        1,
-                        wanted,
-                        previous,
-                        core::ptr::addr_of_mut!(privileges),
-                        mapping,
-                        self.access_mode,
-                        core::ptr::addr_of_mut!(granted),
-                        core::ptr::addr_of_mut!(status),
-                    )
-                };
-                if !privileges.is_null() {
-                    if allowed != 0 {
-                        if let Err(error) = privilege_sets.push_reserved_owned(privileges) {
-                            unsafe {
-                                // SAFETY: The failed insertion leaves this returned allocation owned here.
-                                ffi::SeFreePrivileges(privileges);
-                            }
-                            return Err(error.into_parts().0);
-                        }
-                    } else {
+        let mut probe = |wanted: u32, previous: u32| {
+            let prepared = descriptor.prepare(wanted & !previous)?;
+            let mut privileges: wdk_sys::PPRIVILEGE_SET = core::ptr::null_mut();
+            let mut granted = 0;
+            let mut status = wdk_sys::STATUS_ACCESS_DENIED;
+            let allowed = unsafe {
+                // SAFETY: Every pointer names live storage.
+                // The same descriptor, mapping and locked subject are retained for every probe.
+                ffi::SeAccessCheck(
+                    prepared.as_ptr(),
+                    context,
+                    1,
+                    wanted,
+                    previous,
+                    core::ptr::addr_of_mut!(privileges),
+                    mapping,
+                    self.access_mode,
+                    core::ptr::addr_of_mut!(granted),
+                    core::ptr::addr_of_mut!(status),
+                )
+            };
+            if !privileges.is_null() {
+                if allowed != 0 {
+                    if let Err(error) = privilege_sets.push_reserved_owned(privileges) {
                         unsafe {
-                            // SAFETY: Failed checks cannot transfer privilege ownership to the handle.
+                            // SAFETY: The failed insertion leaves this returned allocation owned here.
                             ffi::SeFreePrivileges(privileges);
                         }
+                        return Err(error.into_parts().0);
                     }
-                }
-                if allowed != 0 {
-                    if wanted & !(granted | previous) != 0 {
-                        return Err(DriverError::InternalInvariantViolation);
-                    }
-                    return Ok(ext4_security::AccessDecision::Granted(granted));
-                }
-                if status == wdk_sys::STATUS_ACCESS_DENIED
-                    || status == wdk_sys::STATUS_PRIVILEGE_NOT_HELD
-                {
-                    Ok(ext4_security::AccessDecision::Denied(status))
                 } else {
-                    // Token, resource and monitor failures are not ordinary missing candidate rights.
-                    Err(DriverError::SecurityCheckFailed(if status < 0 {
-                        status
-                    } else {
-                        wdk_sys::STATUS_INTERNAL_ERROR
-                    }))
+                    unsafe {
+                        // SAFETY: Failed checks cannot transfer privilege ownership to the handle.
+                        ffi::SeFreePrivileges(privileges);
+                    }
                 }
-            },
-        );
+            }
+            if allowed != 0 {
+                if wanted & !(granted | previous | wdk_sys::MAXIMUM_ALLOWED) != 0 {
+                    return Err(DriverError::InternalInvariantViolation);
+                }
+                return Ok(ext4_security::AccessDecision::Granted(granted));
+            }
+            if status == wdk_sys::STATUS_ACCESS_DENIED
+                || status == wdk_sys::STATUS_PRIVILEGE_NOT_HELD
+            {
+                Ok(ext4_security::AccessDecision::Denied(status))
+            } else {
+                // Token, resource and monitor failures are not ordinary missing candidate rights.
+                Err(DriverError::SecurityCheckFailed(if status < 0 {
+                    status
+                } else {
+                    wdk_sys::STATUS_INTERNAL_ERROR
+                }))
+            }
+        };
+        let previous = previously_granted | backup_granted;
+        let result = if descriptor.is_complete_policy() && desired != 0 {
+            probe(desired, previous)
+        } else {
+            ext4_security::evaluate_access(desired, previous, probe)
+        };
         unsafe {
             // SAFETY: Balances the single lock after all required and exploratory checks finish.
             ffi::SeUnlockSubjectContext(context);

@@ -290,7 +290,8 @@ impl CommittedOpenTarget {
         operations: &MountedVolumeAccess<'_>,
         read: &mut impl CommittedReadPass,
     ) -> DriverResult<Self> {
-        let metadata = crate::metadata::load_node_metadata(read, node.node)?;
+        let metadata =
+            crate::metadata::load_node_metadata(read, node.node, operations.attribute_source())?;
         Self::from_snapshot(node, operations, metadata)
     }
 
@@ -620,7 +621,7 @@ pub(super) fn resume_existing_open<'a, P: CreatePass>(
     mutation: &mut P,
     pending_existing: &mut Option<PendingExistingCreateOpen>,
     prepared_write_open: Option<&PreparedStreamWriteOpen>,
-    identity: &'a ext4_security::IdentityMap,
+    authority: crate::access_authority::AccessAuthority<'a>,
     creator: crate::identity::CreationIdentity,
 ) -> DriverResult<CreateResolution> {
     let pending = pending_existing
@@ -654,7 +655,7 @@ pub(super) fn resume_existing_open<'a, P: CreatePass>(
     pending.target.revalidate(mutation)?;
     let owner = CreateCompletionOwner {
         access: super::CreateAccess {
-            identity,
+            authority,
             request,
             parameters,
         },
@@ -689,6 +690,7 @@ pub(super) fn resume_existing_open<'a, P: CreatePass>(
             pending.target.node,
             deletion.target_ref(),
             crate::state::DeleteReadonlyPolicy::Enforce,
+            operations.attribute_source(),
         )?;
     }
     finish_existing_create(pending_existing, prepared_write_open, operations, mutation)
@@ -789,10 +791,12 @@ fn stage_existing_create(
         let NodeId::File(id) = open.target.node else {
             return Err(DriverError::InternalInvariantViolation);
         };
-        let current = crate::metadata::load_node_metadata(mutation, open.target.node)?;
-        if current.windows_attributes().bits() & wdk_sys::FILE_ATTRIBUTE_READONLY != 0
-            || current.security().permissions().as_u16() & 0o222 == 0
-        {
+        let current = crate::metadata::load_node_metadata(
+            mutation,
+            open.target.node,
+            operations.attribute_source(),
+        )?;
+        if current.windows_file_attributes() & wdk_sys::FILE_ATTRIBUTE_READONLY != 0 {
             return Err(DriverError::AccessDenied);
         }
         let mut metadata = *metadata;
@@ -806,10 +810,16 @@ fn stage_existing_create(
             mutation,
             open.policy.file_mode(),
             crate::request::file_info::CreationAttributeOrigin::ExistingReset,
+            operations.attribute_source(),
         )?;
         if *reset == ExistingFileReset::Supersede {
             let node = mutation.node(open.target.node)?;
-            let times = crate::metadata::staged_node_metadata(mutation, open.target.node)?.times();
+            let times = crate::metadata::staged_node_metadata(
+                mutation,
+                open.target.node,
+                operations.attribute_source(),
+            )?
+            .times();
             mutation.set_times(
                 node,
                 ext4_core::Ext4Times::new(
@@ -921,7 +931,13 @@ pub(super) fn open_existing_node(
     let checked_oplock = checked_oplock
         .as_ref()
         .ok_or(DriverError::InternalInvariantViolation)?;
-    let deletion = prepare_create_deletion(policy, node, &target.location, mutation)?;
+    let deletion = prepare_create_deletion(
+        policy,
+        node,
+        &target.location,
+        mutation,
+        operations.attribute_source(),
+    )?;
     let target = CommittedOpenTarget::from_snapshot(target, operations, metadata)?;
     let mut pending = PendingExistingCreateOpen::prepare(
         &mut request,
@@ -975,6 +991,7 @@ fn prepare_create_deletion(
     node: NodeId,
     location: &OpenedLocation,
     read: &mut impl CommittedReadPass,
+    source: crate::metadata::AttributeSource,
 ) -> DriverResult<Option<PendingFileDeletion>> {
     if policy.deletion() == CreateDeletion::Retain {
         return Ok(None);
@@ -985,6 +1002,7 @@ fn prepare_create_deletion(
         node,
         pending.target_ref(),
         crate::state::DeleteReadonlyPolicy::Enforce,
+        source,
     )?;
     Ok(Some(pending))
 }

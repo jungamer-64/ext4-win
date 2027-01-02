@@ -245,6 +245,8 @@ impl fmt::Debug for EpochPublicationSlot {
 pub(crate) struct VolumeRuntime {
     /// UUID-specific identity publication independent of inode epochs.
     pub(super) identity: crate::identity::MountedIdentity,
+    /// Access authority selected by the mount policy before recovery.
+    pub(super) security: Shared<crate::access_authority::VolumeSecurity>,
     /// UUID publication is retained only when a user quota file is mounted.
     pub(super) quotas: Option<Shared<crate::quota_control::Binding>>,
     /// Raw metadata reuse owned by this volume and borrowed only by the sole reactor actor.
@@ -281,12 +283,14 @@ impl VolumeRuntime {
     /// allocated and initialized.
     pub(crate) fn try_new(
         mount: CompletedMount,
+        security: ext4_control::SecurityModel,
         storage: MountedStorage,
         catalog: &mut crate::administration::MountDirectory<'_>,
     ) -> DriverResult<Self> {
         let (profile, epoch, coordinator, mmp) = mount.into_parts();
         let uuid = epoch.identity().uuid();
         let identity = catalog.identities.mount(uuid)?;
+        let security = Shared::try_new(crate::access_authority::VolumeSecurity::new(security))?;
         let quotas = if profile.has_user_quotas() {
             Some(catalog.quotas.bind(uuid)?)
         } else {
@@ -304,6 +308,7 @@ impl VolumeRuntime {
         let metadata_cache = ext4_core::MetadataCache::try_new(&epoch).unwrap_or_default();
         Ok(Self {
             identity,
+            security,
             quotas,
             metadata_cache,
             names: crate::namespace::NameIndex::default(),

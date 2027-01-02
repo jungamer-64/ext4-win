@@ -650,11 +650,12 @@ impl MountedVolumeBinding {
     /// Returns allocation, provider, notification or native stream initialization failure before publication.
     pub(crate) fn from_completed_mount(
         mount: CompletedMount,
+        security: ext4_control::SecurityModel,
         storage: MountedStorage,
         trace: OperationalTrace,
         catalog: &mut crate::administration::MountDirectory<'_>,
     ) -> DriverResult<Self> {
-        let runtime = VolumeRuntime::try_new(mount, storage, catalog)?;
+        let runtime = VolumeRuntime::try_new(mount, security, storage, catalog)?;
         let actor = memory::boxed_try_with(|| {
             Ok(MountedVolumeActorState {
                 volume_control: VolumeControlPlane::mounted(),
@@ -797,6 +798,22 @@ impl MountedVolumeAccess<'_> {
     pub(crate) fn identity_snapshot(&self) -> DriverResult<crate::identity::IdentitySnapshot> {
         self.runtime.identity.capture()
     }
+
+    /// Pins the access authority and the identity table for one operation.
+    /// # Errors
+    /// Returns finite reference-budget exhaustion.
+    pub(crate) fn access_snapshot(&self) -> DriverResult<crate::access_authority::AccessSnapshot> {
+        Ok(crate::access_authority::AccessSnapshot::new(
+            self.runtime.identity.capture()?,
+            self.runtime.security.try_acquire()?,
+        ))
+    }
+
+    /// Authority of the Windows read-only attribute on this volume.
+    pub(crate) fn attribute_source(&self) -> crate::metadata::AttributeSource {
+        self.runtime.security.get().attribute_source()
+    }
+
     /// Lends only projection storage. Each IRP supplies its own admitted mapping.
     pub(crate) fn open_descriptors(&self) -> &crate::identity::OpenDescriptors {
         &self.runtime.identity.descriptors

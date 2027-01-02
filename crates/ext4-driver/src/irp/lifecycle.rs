@@ -1372,7 +1372,9 @@ impl<'a> PendingIrpLease<'a> {
     /// # Errors
     ///
     /// Returns an invariant error when the queued request was not prepared as set-security.
-    pub(crate) fn set_security_parts(self) -> DriverResult<(SecuritySelection, &'a [u8])> {
+    pub(crate) fn set_security_parts(
+        self,
+    ) -> DriverResult<crate::security_descriptor::SetSecurityInput<'a>> {
         self.owner.context.set_security_parts()
     }
 

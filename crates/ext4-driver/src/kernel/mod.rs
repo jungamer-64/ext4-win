@@ -20,6 +20,7 @@ pub(crate) mod operational_trace;
 pub(crate) mod paging_file;
 pub(crate) mod requestor_subject;
 pub(crate) mod section;
+pub(crate) mod security_object;
 pub(crate) mod status;
 pub(crate) mod storage;
 mod storage_admission;

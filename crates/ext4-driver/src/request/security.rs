@@ -1,11 +1,14 @@
 //! Windows descriptor boundary for authoritative ext4 ownership and POSIX access policy.
 use super::DriverMutationPass;
+use crate::access_authority::{AccessAuthority, AccessSnapshot};
 use crate::irp::{CapturedRequestorOutput, IrpCompletion, PendingIrpLease};
 use crate::kernel::status::{DriverError, DriverResult};
-use crate::security_descriptor::{SecurityDescriptorRef, SecuritySelection};
+use crate::security_descriptor::{
+    OwnerAssignment, SecurityDescriptorRef, SecuritySelection, SetSecurityInput,
+};
 use crate::state::OpenedObject;
-use ext4_core::{CommittedReadPass, Ext4Access, NodeId};
-use ext4_security::{Components, Descriptor, IdentityMap};
+use ext4_core::{CommittedReadPass, DirectoryNodeId, Ext4Access, NodeId};
+use ext4_security::{Components, Descriptor, IdentityMap, NtDescriptor};
 
 /// The image lifetime ends with the synchronous access check, before any suspension.
 #[derive(Debug)]
@@ -19,96 +22,191 @@ enum DescriptorImage<'a> {
 /// Complete DWORD-aligned native descriptor retained through access checks.
 #[derive(Debug)]
 pub(crate) struct CreateSecurityDescriptor<'a> {
-    /// RTL-built image owns its native alignment and complete initialized storage.
-    descriptor: DescriptorImage<'a>,
-    /// Validated policy retained for request-specific group-class checks.
-    access: Ext4Access,
-    /// Immutable identity interpretation pinned by the operation.
-    map: &'a IdentityMap,
+    /// Image together with the authority that gives it meaning.
+    source: DescriptorSource<'a>,
 }
+
+/// Owned descriptor of one access authority.
+#[derive(Debug)]
+enum DescriptorSource<'a> {
+    /// Projection of inode ownership, mode and POSIX ACL.
+    Posix {
+        /// RTL-built image owns its native alignment and complete initialized storage.
+        image: DescriptorImage<'a>,
+        /// Validated policy retained for request-specific group-class checks.
+        access: Ext4Access,
+        /// Immutable identity interpretation pinned by the operation.
+        map: &'a IdentityMap,
+    },
+    /// Stored or inherited Windows descriptor.
+    Nt(NtDescriptor),
+}
+
 impl<'a> CreateSecurityDescriptor<'a> {
     /// Projects a validated access policy with its pinned identity table.
     /// # Errors
     /// Returns descriptor validation or allocation failure.
     pub(crate) fn from_access(access: Ext4Access, map: &'a IdentityMap) -> DriverResult<Self> {
-        let descriptor = Descriptor::encode(&access, map, Components::ALL)?;
+        let image = DescriptorImage::Owned(Descriptor::encode(&access, map, Components::ALL)?);
         Ok(Self {
-            descriptor: DescriptorImage::Owned(descriptor),
-            access,
-            map,
+            source: DescriptorSource::Posix { image, access, map },
         })
     }
-    /// The target policy is observed anew for every open, including an oplock retry.
-    /// Only its self-relative representation may be shared between native checks.
-    /// # Errors
-    /// Returns projection failures for the selected owner, group and access policy.
-    pub(super) fn for_open(
-        access: Ext4Access,
-        map: &'a IdentityMap,
-        descriptors: &'a crate::identity::OpenDescriptors,
-    ) -> DriverResult<Self> {
-        match descriptors.open_mode(map, &access)? {
-            Some(image) => Ok(Self {
-                descriptor: DescriptorImage::Pinned(image),
-                access,
-                map,
-            }),
-            None => Self::from_access(access, map),
+
+    /// Takes the complete Windows policy of one inode.
+    pub(crate) const fn from_nt(descriptor: NtDescriptor) -> Self {
+        Self {
+            source: DescriptorSource::Nt(descriptor),
         }
     }
 
-    /// Loads and projects a node using the operation's pinned identity table.
+    /// The target policy is observed anew for every open, including an oplock retry.
+    /// Only a mode projection's self-relative representation may be shared between native checks.
+    /// # Errors
+    /// Returns projection or resolution failures for the observed inode.
+    pub(super) fn for_open(
+        read: &mut impl CommittedReadPass,
+        observed: &ext4_core::NodeObservation,
+        parent: Option<DirectoryNodeId>,
+        authority: AccessAuthority<'a>,
+        descriptors: &'a crate::identity::OpenDescriptors,
+    ) -> DriverResult<Self> {
+        if let AccessAuthority::Posix(map) = authority {
+            let access = observed.access()?;
+            if let Some(image) = descriptors.open_mode(map, &access)? {
+                return Ok(Self {
+                    source: DescriptorSource::Posix {
+                        image: DescriptorImage::Pinned(image),
+                        access,
+                        map,
+                    },
+                });
+            }
+        }
+        Self::for_observed(read, observed, parent, authority)
+    }
+
+    /// Resolves the policy of an inode that the caller already observed in this pass.
+    /// # Errors
+    /// Propagates projection, resolution and allocation failures.
+    pub(crate) fn for_observed(
+        read: &mut impl CommittedReadPass,
+        observed: &ext4_core::NodeObservation,
+        parent: Option<DirectoryNodeId>,
+        authority: AccessAuthority<'a>,
+    ) -> DriverResult<Self> {
+        match authority {
+            AccessAuthority::Posix(map) => Self::from_access(observed.access()?, map),
+            AccessAuthority::Nt(volume) => {
+                volume.resolve(read, observed, parent).map(Self::from_nt)
+            }
+        }
+    }
+
+    /// Loads and resolves a file reached through `parent`, or a directory.
     /// # Errors
     /// Propagates metadata, validation and allocation failures.
     pub(crate) fn for_node(
         read: &mut impl CommittedReadPass,
         node: NodeId,
-        map: &'a IdentityMap,
+        parent: Option<DirectoryNodeId>,
+        authority: AccessAuthority<'a>,
     ) -> DriverResult<Self> {
-        Self::from_access(read.load_access(node)?, map)
+        let observed = read.observe_node(node)?;
+        Self::for_observed(read, &observed, parent, authority)
     }
+
+    /// Loads and resolves a directory, whose own parent entry locates inherited policy.
+    /// # Errors
+    /// Propagates metadata, validation and allocation failures.
+    pub(crate) fn for_directory(
+        read: &mut impl CommittedReadPass,
+        directory: DirectoryNodeId,
+        authority: AccessAuthority<'a>,
+    ) -> DriverResult<Self> {
+        Self::for_node(read, NodeId::Directory(directory), None, authority)
+    }
+
+    /// Returns the Windows policy when that model is selected.
+    pub(super) const fn nt(&self) -> Option<&NtDescriptor> {
+        match &self.source {
+            DescriptorSource::Nt(descriptor) => Some(descriptor),
+            DescriptorSource::Posix { .. } => None,
+        }
+    }
+
     /// Borrows the encoded descriptor during one native check.
     #[expect(
         unsafe_code,
         reason = "the shared native descriptor owner establishes layout, alignment and complete storage"
     )]
     pub(crate) fn as_native(&self) -> SecurityDescriptorRef<'_> {
-        unsafe {
-            // SAFETY: The immutable RTL-built image owns DWORD-aligned storage.
-            SecurityDescriptorRef::from_validated_bytes(
-                match &self.descriptor {
-                    DescriptorImage::Owned(image) => image.bytes(),
-                    DescriptorImage::Pinned(image) => image.bytes(),
-                },
-                &self.access,
-                self.map,
-            )
+        match &self.source {
+            DescriptorSource::Posix { image, access, map } => unsafe {
+                // SAFETY: The immutable RTL-built image owns DWORD-aligned storage.
+                SecurityDescriptorRef::from_validated_bytes(
+                    match image {
+                        DescriptorImage::Owned(image) => image.bytes(),
+                        DescriptorImage::Pinned(image) => image.bytes(),
+                    },
+                    access,
+                    map,
+                )
+            },
+            DescriptorSource::Nt(descriptor) => SecurityDescriptorRef::from_nt(descriptor),
         }
     }
 }
-/// Executes a descriptor query with the table captured at operation admission.
+
+/// Directory through which an open handle reached its inode, while that link still exists.
+pub(crate) fn opened_parent(opened: &OpenedObject<'_>) -> Option<DirectoryNodeId> {
+    match &*opened.location() {
+        crate::state::OpenedLocation::DirectoryEntry { parent, .. } if !opened.delete_pending() => {
+            Some(*parent)
+        }
+        _ => None,
+    }
+}
+
+/// Executes a descriptor query with the authority captured at operation admission.
 /// # Errors
-/// Propagates request, access metadata, descriptor encoding, length and copy failures. A short
+/// Propagates request, access metadata, descriptor resolution, length and copy failures. A short
 /// buffer returns an overflow completion with the required length without copying a prefix.
 pub(crate) fn query(
     request: PendingIrpLease<'_>,
     read: &mut ext4_core::EpochReadPass<'_, '_, '_>,
     volume: &crate::state::MountedVolumeAccess<'_>,
-    map: &IdentityMap,
+    authority: AccessAuthority<'_>,
 ) -> DriverResult<IrpCompletion> {
     let request = QuerySecurityRequest::decode(request, volume)?;
-    let access = request.node.observe(read)?.access()?;
-    let descriptor = Descriptor::encode(
-        &access,
-        map,
-        Components::new(request.selection.required_information())?,
-    )?;
-    let required = descriptor.bytes().len();
-    if let Some(shortfall) = short_output_completion(required, request.output.capacity()) {
+    let observed = request.node.observe(read)?;
+    match authority {
+        AccessAuthority::Posix(map) => {
+            let components = request.selection.posix_components()?;
+            let descriptor = Descriptor::encode(&observed.access()?, map, components)?;
+            copy_descriptor(descriptor.bytes(), request.output)
+        }
+        AccessAuthority::Nt(volume) => {
+            let descriptor = volume.resolve(read, &observed, request.parent)?;
+            let selected =
+                crate::kernel::security_object::select(&descriptor, request.selection.queried())?;
+            copy_descriptor(selected.as_slice(), request.output)
+        }
+    }
+}
+
+/// Publishes the complete selected descriptor or the length that it needs.
+/// # Errors
+/// Propagates length conversion and captured-output copy failures.
+fn copy_descriptor(
+    bytes: &[u8],
+    output: &mut CapturedRequestorOutput,
+) -> DriverResult<IrpCompletion> {
+    if let Some(shortfall) = short_output_completion(bytes.len(), output.capacity()) {
         return shortfall;
     }
-    request.output.copy_from_owned(descriptor.bytes())?;
-    IrpCompletion::from_usize(required)
+    output.copy_from_owned(bytes)?;
+    IrpCompletion::from_usize(bytes.len())
 }
 
 /// Selects the size-probe completion for an output that cannot hold the whole descriptor.
@@ -141,14 +239,14 @@ pub(crate) enum SecuritySource {
     Acl,
 }
 
-/// Stages a representable POSIX security change, or reports unchanged fields without staging.
+/// Stages a security change, or reports unchanged fields without staging.
 /// # Errors
-/// Propagates request, metadata and staging failures. The selected descriptor fields must map
-/// to the supported POSIX projection; arbitrary Windows ACLs cannot be applied.
+/// Propagates request, metadata and staging failures. Under the Linux model the selected
+/// descriptor fields must map to the supported projection of owner, group and mode.
 pub(crate) fn set(
     request: PendingIrpLease<'_>,
     mutation: &mut DriverMutationPass<'_, '_, '_>,
-    map: &IdentityMap,
+    access: &AccessSnapshot,
     source: SecuritySource,
     volume: &crate::state::MountedVolumeAccess<'_>,
 ) -> DriverResult<SetSecurityOutcome> {
@@ -159,13 +257,13 @@ pub(crate) fn set(
         }
         SecuritySource::Descriptor => {
             let request = SetSecurityRequest::decode(request)?;
+            let map = match access.authority() {
+                AccessAuthority::Posix(map) => map,
+                AccessAuthority::Nt(volume) => return modify(&request, mutation, volume),
+            };
+            let components = request.input.selection.posix_components()?;
             let current = mutation.load_access(request.node)?;
-            let security = Descriptor::decode(
-                request.descriptor,
-                map,
-                Components::new(request.selection.required_information())?,
-                &current,
-            )?;
+            let security = Descriptor::decode(request.input.descriptor, map, components, &current)?;
             (request.node, current.security(), security)
         }
         SecuritySource::Posix => {
@@ -183,7 +281,7 @@ pub(crate) fn set(
             })?;
             let current = mutation.load_access(node)?.security();
             let security = edit
-                .resolve(current, map)?
+                .resolve(current, access.map())?
                 .ok_or(ext4_core::Error::ReadConflict)?;
             if matches!(edit, ext4_security::SecurityEdit::Ownership(_)) {
                 let target = mutation.node(node)?;
@@ -205,6 +303,35 @@ pub(crate) fn set(
     mutation.set_posix_security(node, security)?;
     Ok(SetSecurityOutcome::Staged)
 }
+
+/// Composes the captured modification with the effective descriptor and stores the result. The
+/// inode's own ownership and mode belong to Linux and keep their values.
+/// # Errors
+/// Rejects an owner that the requestor cannot assign and components outside owner, group and
+/// both lists. Propagates resolution, composition and attribute staging failures.
+fn modify(
+    request: &SetSecurityRequest<'_>,
+    mutation: &mut DriverMutationPass<'_, '_, '_>,
+    volume: &crate::access_authority::VolumeSecurity,
+) -> DriverResult<SetSecurityOutcome> {
+    let information = request.input.selection.modified()?;
+    if request.input.owner == OwnerAssignment::Refused {
+        return Err(DriverError::SecurityCheckFailed(
+            wdk_sys::STATUS_INVALID_OWNER,
+        ));
+    }
+    let observed = mutation.observe_node(request.node)?;
+    let current = volume.resolve(mutation, &observed, request.parent)?;
+    let modified =
+        crate::kernel::security_object::modify(&current, information, request.input.descriptor)?;
+    // An inherited policy that the request confirms must still become this inode's own.
+    if crate::access_authority::is_stored(&observed) && modified.bytes() == current.bytes() {
+        return Ok(SetSecurityOutcome::Unchanged);
+    }
+    crate::access_authority::store(&modified, mutation, request.node)?;
+    Ok(SetSecurityOutcome::Staged)
+}
+
 /// A query borrows the queued output and copies the encoded descriptor only if it fits.
 struct QuerySecurityRequest<'a> {
     /// Captured destination. Its capacity may be smaller than the encoded descriptor.
@@ -213,6 +340,8 @@ struct QuerySecurityRequest<'a> {
     selection: SecuritySelection,
     /// ext4 node selected by the opened FILE_OBJECT.
     node: crate::request::OpenedInode<'a>,
+    /// Directory through which the handle reached the node.
+    parent: Option<DirectoryNodeId>,
 }
 
 impl<'a> QuerySecurityRequest<'a> {
@@ -225,28 +354,32 @@ impl<'a> QuerySecurityRequest<'a> {
         mut request: PendingIrpLease<'a>,
         volume: &'a crate::state::MountedVolumeAccess<'_>,
     ) -> Result<Self, DriverError> {
-        let node = request.with_active(|active| {
+        let (node, parent) = request.with_active(|active| {
             let file_object = active.current_stack()?.file_object()?;
             let opened_file = OpenedObject::decode(file_object)?;
-            super::OpenedInode::select(&opened_file, volume)
+            Ok::<_, DriverError>((
+                super::OpenedInode::select(&opened_file, volume)?,
+                opened_parent(&opened_file),
+            ))
         })?;
         let (selection, output) = request.query_security_parts()?;
         Ok(Self {
             output,
             selection,
             node,
+            parent,
         })
     }
 }
 
 /// A set operation reads the descriptor snapshot retained by the queued request.
 struct SetSecurityRequest<'a> {
-    /// Selected security descriptor components.
-    selection: SecuritySelection,
-    /// Immutable bytes borrowed from the capture for the duration of this request lease.
-    descriptor: &'a [u8],
+    /// Immutable capture borrowed for the duration of this request lease.
+    input: SetSecurityInput<'a>,
     /// ext4 node selected by the opened FILE_OBJECT.
     node: NodeId,
+    /// Directory through which the handle reached the node.
+    parent: Option<DirectoryNodeId>,
 }
 
 impl<'a> SetSecurityRequest<'a> {
@@ -256,17 +389,16 @@ impl<'a> SetSecurityRequest<'a> {
     /// Returns a stack, file-object or open-context error. A queued request without the captured
     /// set-security payload is an invariant violation.
     fn decode(mut request: PendingIrpLease<'a>) -> Result<Self, DriverError> {
-        let node = request.with_active(|active| {
+        let (node, parent) = request.with_active(|active| {
             let file_object = active.current_stack()?.file_object()?;
             let opened_file = OpenedObject::decode(file_object)?;
             opened_file.require_linked()?;
-            Ok::<_, DriverError>(opened_file.node())
+            Ok::<_, DriverError>((opened_file.node(), opened_parent(&opened_file)))
         })?;
-        let (selection, descriptor) = request.set_security_parts()?;
         Ok(Self {
-            selection,
-            descriptor,
+            input: request.set_security_parts()?,
             node,
+            parent,
         })
     }
 }

@@ -82,7 +82,7 @@ enum PreparedMutationRequest {
     /// Logical create pins the access mapping and any required child ownership before replay.
     Create {
         /// Immutable mapping observed by traverse, existing open and prepared child security.
-        mapping: crate::identity::IdentitySnapshot,
+        access: crate::access_authority::AccessSnapshot,
         /// Explicit creator mapping may be absent for an existing-object open.
         creator: crate::identity::CreationIdentity,
         /// A missing durable policy may admit only the direct volume recovery path.
@@ -91,12 +91,12 @@ enum PreparedMutationRequest {
     /// Owner/mode mutation pins the same mapping for every replay and reverse conversion.
     Security {
         /// Both entry points pin the same identity table for access and notifications.
-        mapping: crate::identity::IdentitySnapshot,
+        access: crate::access_authority::AccessSnapshot,
         /// Determines how the captured request represents the requested security state.
         source: crate::request::security::SecuritySource,
     },
     /// File-information mutation pins the mapping used for replacement-target authorization.
-    SetInformation(crate::identity::IdentitySnapshot),
+    SetInformation(crate::access_authority::AccessSnapshot),
     /// Regular-file data write with handle or paging stream authority.
     DataWrite {
         /// Stream access is rechecked on every resolution attempt.
@@ -227,24 +227,24 @@ impl PreparedMutationRequest {
                 })
             }
             MutationRequestKind::SetSecurity(source) => Ok(Self::Security {
-                mapping: access.identity_snapshot()?,
+                access: access.access_snapshot()?,
                 source,
             }),
             MutationRequestKind::SetInformation => {
-                access.identity_snapshot().map(Self::SetInformation)
+                access.access_snapshot().map(Self::SetInformation)
             }
             MutationRequestKind::Create => {
-                let mapping = access.identity_snapshot()?;
+                let snapshot = access.access_snapshot()?;
                 let creator = owned.request().with_active(|active| {
                     let parameters = active.current_stack()?.create()?.parameters();
                     if access.mounted_profile().access() == ext4_core::MediaAccess::ReadOnly {
                         parameters.require_read_only_open()?;
                     }
                     let mut state = active.create_access_state(parameters.access_check())?;
-                    parameters.capture_creator(|| state.creator_identity(&mapping.get().map))
+                    parameters.capture_creator(|| state.creator_identity(snapshot.map()))
                 })?;
                 Ok(Self::Create {
-                    mapping,
+                    access: snapshot,
                     creator,
                     quota_admission: CreateQuotaAdmission::Normal,
                 })

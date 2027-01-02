@@ -276,7 +276,9 @@ pub(super) fn query_file_information(
         } => {
             let (metadata, ea_size) = {
                 let (inode, xattrs) = node.observe(read)?.into_parts();
-                let metadata = WindowsNodeMetadata::from_ext4(inode, &xattrs)?.into();
+                let metadata =
+                    WindowsNodeMetadata::from_ext4(inode, &xattrs, volume.attribute_source())?
+                        .into();
                 let ea_size = crate::request::ea::information_size_from_xattrs(&xattrs)?;
                 (metadata, ea_size)
             };
@@ -324,7 +326,7 @@ pub(super) fn query_file_information(
     }
     let metadata = {
         let (inode, xattrs) = node.observe(read)?.into_parts();
-        WindowsNodeMetadata::from_ext4(inode, &xattrs)?.into()
+        WindowsNodeMetadata::from_ext4(inode, &xattrs, volume.attribute_source())?.into()
     };
     if information_class == QueryFileInformationClass::Compression {
         let bytes = compression_size(read, &node, metadata, stream_sizes.file_size())?;
@@ -725,6 +727,8 @@ pub(super) struct FileMetadata {
     pub(super) links_count: Ext4LinkCount,
     /// Windows-specific overlay bits retained for metadata mutations.
     pub(super) overlay_attributes: u32,
+    /// Authority of the read-only attribute.
+    pub(super) attribute_source: crate::metadata::AttributeSource,
     /// Complete Windows file attributes derived by the coherent core snapshot.
     pub(super) file_attributes: u32,
     /// Windows reparse metadata projected from a native symlink or private xattr.
@@ -862,6 +866,7 @@ impl From<WindowsNodeMetadata> for FileMetadata {
             times: snapshot.times(),
             links_count: snapshot.links_count(),
             overlay_attributes: snapshot.windows_attributes().bits(),
+            attribute_source: snapshot.attribute_source(),
             file_attributes: snapshot.windows_file_attributes(),
             reparse_point,
         }
@@ -876,8 +881,9 @@ impl From<WindowsNodeMetadata> for FileMetadata {
 pub(super) fn metadata_from_node(
     read: &mut impl CommittedReadPass,
     node_id: NodeId,
+    source: crate::metadata::AttributeSource,
 ) -> DriverResult<FileMetadata> {
-    Ok(crate::metadata::load_node_metadata(read, node_id)?.into())
+    Ok(crate::metadata::load_node_metadata(read, node_id, source)?.into())
 }
 
 /// Writes the four basic timestamps and attributes. Inodes without a creation time
@@ -1064,12 +1070,12 @@ fn pack_compression(output: &mut [u8], bytes: i64) -> DriverResult<IrpCompletion
 
 /// Resolves identity, effective access and stat metadata in one read epoch.
 /// # Errors
-/// Propagates token, descriptor, mapping, metadata and output capacity failures.
+/// Propagates token, descriptor, identity, metadata and output capacity failures.
 pub(crate) fn query_stat(
     mut request: PendingIrpLease<'_>,
     read: &mut ext4_core::EpochReadPass<'_, '_, '_>,
     volume: &MountedVolumeAccess<'_>,
-    mapping: &ext4_security::IdentityMap,
+    authority: crate::access_authority::AccessAuthority<'_>,
 ) -> DriverResult<IrpCompletion> {
     let (length, lx, node, parent, deletion, sizes) = request.with_active(|active| {
         let current = active.current_stack()?;
@@ -1096,19 +1102,14 @@ pub(crate) fn query_stat(
     })?;
     let observed = node.observe(read)?;
     let (inode, xattrs) = observed.parts();
-    let metadata = WindowsNodeMetadata::from_ext4(inode, xattrs)?.into();
-    let descriptor = crate::request::security::CreateSecurityDescriptor::from_access(
-        observed.access()?,
-        mapping,
+    let metadata = WindowsNodeMetadata::from_ext4(inode, xattrs, volume.attribute_source())?.into();
+    let descriptor = crate::request::security::CreateSecurityDescriptor::for_observed(
+        read, &observed, parent, authority,
     )?;
     let node = node.id();
     let parent = parent
         .map(|id| {
-            crate::request::security::CreateSecurityDescriptor::for_node(
-                read,
-                NodeId::Directory(id),
-                mapping,
-            )
+            crate::request::security::CreateSecurityDescriptor::for_directory(read, id, authority)
         })
         .transpose()?;
     let rights = request.stat_access(
@@ -1193,7 +1194,7 @@ pub(crate) fn query_posix_stat(
     }
     let metadata: FileMetadata = {
         let (inode, xattrs) = node.observe(read)?.into_parts();
-        WindowsNodeMetadata::from_ext4(inode, &xattrs)?.into()
+        WindowsNodeMetadata::from_ext4(inode, &xattrs, volume.attribute_source())?.into()
     };
     let stat = metadata.linux_stat(streams)?;
     request.with_active(|active| {

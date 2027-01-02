@@ -3,9 +3,10 @@
 use core::{num::NonZeroU32, ptr::NonNull};
 
 use ext4_core::{CommittedReadPass, DirectoryNodeId, Ext4Name, Ext4Security, NodeId};
-use ext4_security::ChildKind;
+use ext4_security::{ChildKind, NtDescriptor};
 
 use crate::{
+    access_authority::AccessAuthority,
     irp::{
         AtomicOplockReservation, CreateAction, CreateCompletion, CreateDeletion,
         CreateTargetRequirement, GrantedAccess, NamespaceOplockPlan, NamespaceParentOplockEffect,
@@ -40,6 +41,8 @@ pub(super) struct AuthorizedChildCreation<'a> {
     aliases: OpenedAliases,
     /// Kind and initial owner/mode used when staging the inode.
     target: ChildCreationTarget,
+    /// Complete Windows policy stored with the inode under that access model.
+    descriptor: Option<NtDescriptor>,
 }
 
 impl<'a> AuthorizedChildCreation<'a> {
@@ -56,8 +59,6 @@ impl<'a> AuthorizedChildCreation<'a> {
         read: &mut impl CommittedReadPass,
     ) -> DriverResult<Self> {
         let requirement = owner.parameters().target_requirement();
-        let parent_access = read.load_access(NodeId::Directory(parent))?;
-        let parent_security = parent_access.security();
         let kind = match requirement {
             CreateTargetRequirement::Directory => ChildKind::Directory,
             CreateTargetRequirement::Any | CreateTargetRequirement::NonDirectory => ChildKind::File,
@@ -65,27 +66,51 @@ impl<'a> AuthorizedChildCreation<'a> {
         owner
             .metadata
             .validate_new_child(kind, owner.parameters().deletion())?;
-        let identity = owner.access.identity;
-        let creator = owner.creator.require()?;
-        let security = ext4_security::child_security(creator, parent_security, kind)?;
-        let child_access = read.child_access(parent, security)?;
-        let security = child_access.security();
-        let parent_descriptor = CreateSecurityDescriptor::from_access(parent_access, identity)?;
-        let child_descriptor = CreateSecurityDescriptor::from_access(child_access, identity)?;
         let required = match kind {
             ChildKind::Directory => wdk_sys::FILE_ADD_SUBDIRECTORY,
             ChildKind::File => wdk_sys::FILE_ADD_FILE,
         };
-        let requested = owner.parameters().desired_access();
-        let granted_access = owner.access.with_access_state(|state| {
-            state.authorize_operation(parent_descriptor.as_native(), required)?;
-            state.authorize_requested(
-                child_descriptor.as_native(),
-                requested,
-                Some(parent_descriptor.as_native()),
-                0,
-            )
-        })?;
+        let parent_descriptor =
+            CreateSecurityDescriptor::for_directory(read, parent, owner.access.authority)?;
+        let parent_security = read
+            .load_node_metadata(NodeId::Directory(parent))?
+            .security();
+        let creator = match owner.access.authority {
+            AccessAuthority::Posix(_) => owner.creator.require()?,
+            AccessAuthority::Nt(_) => owner.creator.or_directory(parent_security.owner())?,
+        };
+        let security = ext4_security::child_security(creator, parent_security, kind)?;
+        let child_access = read.child_access(parent, security)?;
+        let security = child_access.security();
+        let (granted_access, descriptor) = match (owner.access.authority, parent_descriptor.nt()) {
+            (AccessAuthority::Posix(map), None) => {
+                let child_descriptor = CreateSecurityDescriptor::from_access(child_access, map)?;
+                let requested = owner.parameters().desired_access();
+                let granted = owner.access.with_access_state(|state| {
+                    state.authorize_operation(parent_descriptor.as_native(), required)?;
+                    state.authorize_requested(
+                        child_descriptor.as_native(),
+                        requested,
+                        Some(parent_descriptor.as_native()),
+                        0,
+                    )
+                })?;
+                (granted, None)
+            }
+            (AccessAuthority::Nt(_), Some(directory)) => {
+                let (granted, descriptor) = owner.access.with_access_state(|state| {
+                    state.authorize_operation(parent_descriptor.as_native(), required)?;
+                    Ok((
+                        state.authorize_new_object(parent_descriptor.as_native())?,
+                        state.assign_descriptor(directory, kind)?,
+                    ))
+                })?;
+                (granted, Some(descriptor))
+            }
+            (AccessAuthority::Posix(_), Some(_)) | (AccessAuthority::Nt(_), None) => {
+                return Err(DriverError::InternalInvariantViolation);
+            }
+        };
         Ok(Self {
             owner,
             granted_access,
@@ -93,6 +118,7 @@ impl<'a> AuthorizedChildCreation<'a> {
             name,
             aliases,
             target: child_creation_target(kind, security),
+            descriptor,
         })
     }
 
@@ -121,6 +147,7 @@ impl<'a> AuthorizedChildCreation<'a> {
             name,
             aliases,
             target,
+            descriptor,
         } = self;
         let parameters = owner.parameters();
         create_ea.authorize_knowledge(parameters.no_ea_knowledge())?;
@@ -151,9 +178,12 @@ impl<'a> AuthorizedChildCreation<'a> {
             ),
         };
         let parent_metadata = mutation.load_node_metadata(NodeId::Directory(parent))?;
-        let parent_attributes =
-            crate::metadata::staged_node_metadata(mutation, NodeId::Directory(parent))?
-                .windows_attributes();
+        let parent_attributes = crate::metadata::staged_node_metadata(
+            mutation,
+            NodeId::Directory(parent),
+            operations.attribute_source(),
+        )?
+        .windows_attributes();
         let parent_comparison = crate::metadata::DirectoryNameComparison::load(mutation, parent)?;
         let tunneled = if parent_comparison.select(parameters.name_case()) == NameCase::Insensitive
             && !parent_metadata.is_encrypted()
@@ -176,7 +206,7 @@ impl<'a> AuthorizedChildCreation<'a> {
         let node = creation.node();
         let notification = DirectoryChange::new(
             mutation,
-            owner.access.identity,
+            owner.access.authority,
             parent,
             &name,
             node,
@@ -190,7 +220,11 @@ impl<'a> AuthorizedChildCreation<'a> {
             crate::request::file_info::CreationAttributeOrigin::NewChild {
                 parent: parent_attributes,
             },
+            operations.attribute_source(),
         )?;
+        if let Some(descriptor) = &descriptor {
+            crate::access_authority::store(descriptor, mutation, node)?;
+        }
         let stored = crate::short_name::store(mutation, parent, &name, node, alias)?;
         let link = LinkChange::added(parent, &name, stored);
         if let NodeId::Directory(directory) = node {
@@ -219,7 +253,7 @@ impl<'a> AuthorizedChildCreation<'a> {
             )?;
         }
         let staged_stream = StagedNodeStreamMetadata::try_from_staged_snapshot(
-            crate::metadata::staged_node_metadata(mutation, node)?,
+            crate::metadata::staged_node_metadata(mutation, node, operations.attribute_source())?,
             operations.volume_geometry().cluster_size(),
         )?;
         let file_object =

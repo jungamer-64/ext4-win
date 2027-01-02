@@ -44,6 +44,25 @@ NTSTATUS NTAPI ext4win_require_requestor_privilege(PIRP irp, ULONG privilege)
     return allowed ? STATUS_SUCCESS : STATUS_PRIVILEGE_NOT_HELD;
 }
 
+/* A requestor may name itself, a group it can own objects as, or any owner while it holds the
+ * restore privilege. Descriptor assignment applies exactly this rule to an explicit owner, so
+ * its result is discarded. STATUS_INVALID_OWNER alone reports a completed check that failed. */
+NTSTATUS NTAPI ext4win_require_assignable_owner(PIRP irp, PSECURITY_DESCRIPTOR descriptor)
+{
+    SECURITY_SUBJECT_CONTEXT subject;
+    PSECURITY_DESCRIPTOR assigned = NULL;
+    NTSTATUS status;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) { return STATUS_INVALID_DEVICE_STATE; }
+    if (irp->RequestorMode == KernelMode) { return STATUS_SUCCESS; }
+    status = ext4win_capture_irp_subject(irp, &subject);
+    if (!NT_SUCCESS(status)) { return status; }
+    status = SeAssignSecurityEx(NULL, descriptor, &assigned, NULL, FALSE,
+        SEF_AVOID_PRIVILEGE_CHECK, &subject, IoGetFileObjectGenericMapping(), PagedPool);
+    if (NT_SUCCESS(status)) { (VOID)SeDeassignSecurity(&assigned); }
+    SeReleaseSubjectContext(&subject);
+    return status;
+}
+
 /* The work item references the device until PASSIVE_LEVEL token retirement completes.
  * Queue cancellation may transfer this unique cleanup owner at DISPATCH_LEVEL. */
 static VOID ext4win_subject_destroy(PEXT4WIN_REQUESTOR_SUBJECT subject)

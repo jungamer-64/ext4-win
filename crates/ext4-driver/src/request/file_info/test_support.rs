@@ -38,6 +38,7 @@ pub(super) fn test_metadata_with_permissions(
         times: Ext4Times::new(timestamp, timestamp, timestamp, Some(timestamp)),
         links_count: Ext4LinkCount::ONE,
         overlay_attributes,
+        attribute_source: crate::metadata::AttributeSource::Mode,
         file_attributes,
         reparse_point: match kind {
             super::FileMetadataKind::File | super::FileMetadataKind::Directory => {

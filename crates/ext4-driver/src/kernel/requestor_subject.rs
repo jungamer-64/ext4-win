@@ -217,21 +217,30 @@ impl RequestorSubject {
         {
             use ext4_security::AccessDecision;
             let link_rights = match _parent {
-                Some(parent) if self.permits_change(parent, Some(_descriptor))? => wdk_sys::DELETE,
-                _ => 0,
+                Some(parent) => unsafe {
+                    // SAFETY: This synchronous actor turn owns the captured subject, with no
+                    // native lock held.
+                    parent.link_rights(
+                        self.subject.context(),
+                        _descriptor,
+                        wdk_sys::MAXIMUM_ALLOWED,
+                    )?
+                },
+                None => 0,
             };
             let locked = unsafe {
                 // SAFETY: This request retains the subject beyond the probe sequence, and the
                 // directory check above released its own lock.
                 LockedSubject::lock(self.subject.context())
             };
-            let decision = ext4_security::evaluate_access(
-                ext4_security::MAXIMUM_ALLOWED,
-                link_rights,
-                |wanted, previous| {
-                    locked.check_user_access(&_descriptor.prepare(wanted)?, wanted, previous)
-                },
-            )?;
+            let check = |wanted, previous| {
+                locked.check_user_access(&_descriptor.prepare(wanted)?, wanted, previous)
+            };
+            let decision = if _descriptor.is_complete_policy() {
+                check(ext4_security::MAXIMUM_ALLOWED, link_rights)?
+            } else {
+                ext4_security::evaluate_access(ext4_security::MAXIMUM_ALLOWED, link_rights, check)?
+            };
             Ok(match decision {
                 AccessDecision::Granted(mask) => mask,
                 AccessDecision::Denied(_) => 0,
@@ -240,12 +249,28 @@ impl RequestorSubject {
     }
 
     /// Requires the captured requestor to be able to add a name in the actual target directory.
+    /// The check is independent of the file object's original open grant.
     /// # Errors
-    /// Denies insertion if write and search are not granted together. Native failures propagate.
-    pub(crate) fn require_insertion(&self, parent: SecurityDescriptorRef<'_>) -> DriverResult<()> {
+    /// Denies insertion when the directory withholds it. Native failures propagate.
+    #[cfg_attr(
+        not(test),
+        expect(
+            unsafe_code,
+            reason = "the captured native allocation retains its subject prefix until RequestorSubject drops"
+        )
+    )]
+    pub(crate) fn require_insertion(
+        &self,
+        parent: SecurityDescriptorRef<'_>,
+        directory: bool,
+    ) -> DriverResult<()> {
         #[cfg(not(test))]
         {
-            if self.permits_change(parent, None)? {
+            if unsafe {
+                // SAFETY: This synchronous actor turn owns the captured subject, with no native
+                // lock held.
+                parent.permits_insertion(self.subject.context(), directory)?
+            } {
                 Ok(())
             } else {
                 Err(DriverError::AccessDenied)
@@ -253,27 +278,8 @@ impl RequestorSubject {
         }
         #[cfg(test)]
         {
-            core::hint::black_box(parent);
+            core::hint::black_box((parent, directory));
             Err(DriverError::NotSupported)
-        }
-    }
-
-    /// Evaluates the retained subject, independent of the file object's original open grant.
-    /// # Errors
-    /// Propagates descriptor, SID and access monitor failures.
-    #[cfg(not(test))]
-    #[expect(
-        unsafe_code,
-        reason = "the captured native allocation retains its subject prefix until RequestorSubject drops"
-    )]
-    fn permits_change(
-        &self,
-        parent: SecurityDescriptorRef<'_>,
-        child: Option<SecurityDescriptorRef<'_>>,
-    ) -> DriverResult<bool> {
-        unsafe {
-            // SAFETY: This synchronous actor turn owns the captured subject, with no native lock held.
-            parent.permits_directory_change(self.subject.context(), child)
         }
     }
 
@@ -317,12 +323,17 @@ impl RequestorSubject {
     /// Requires authority to remove the different inode selected for namespace replacement.
     /// Same-inode link operations do not consume this authority.
     ///
-    /// The ext4 parent directory alone decides removal for a user: projected descriptors never
-    /// carry `DELETE` or `FILE_DELETE_CHILD`, and such a right would bypass the sticky-directory
-    /// owner rule. A kernel requestor is not constrained.
+    /// A kernel requestor is not constrained.
     /// # Errors
-    /// Denies a user without parent write and search rights, or without the owner match that a
-    /// sticky directory requires. Native failures propagate. Host fixtures return `NotSupported`.
+    /// Denies a user without removal authority under the volume's access model. Native failures
+    /// propagate. Host fixtures return `NotSupported`.
+    #[cfg_attr(
+        not(test),
+        expect(
+            unsafe_code,
+            reason = "the captured native allocation retains its subject prefix until RequestorSubject drops"
+        )
+    )]
     pub(crate) fn require_replacement(
         &self,
         target: SecurityDescriptorRef<'_>,
@@ -330,7 +341,13 @@ impl RequestorSubject {
     ) -> DriverResult<()> {
         #[cfg(not(test))]
         {
-            if self.trust == RequestorTrust::Kernel || self.permits_change(parent, Some(target))? {
+            if self.trust == RequestorTrust::Kernel
+                || unsafe {
+                    // SAFETY: This synchronous actor turn owns the captured subject, with no
+                    // native lock held.
+                    parent.permits_removal(self.subject.context(), target)?
+                }
+            {
                 Ok(())
             } else {
                 Err(DriverError::AccessDenied)

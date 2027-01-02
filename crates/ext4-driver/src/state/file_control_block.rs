@@ -560,6 +560,7 @@ impl StreamMetadataUpdates {
     pub(crate) fn try_new(
         snapshots: &[ext4_core::NodeMetadataUpdate],
         cluster_size: ClusterSize,
+        source: crate::metadata::AttributeSource,
     ) -> DriverResult<Self> {
         let retired_count = snapshots
             .iter()
@@ -575,7 +576,7 @@ impl StreamMetadataUpdates {
             match snapshot {
                 ext4_core::NodeMetadataUpdate::Live { metadata, xattrs } => {
                     nodes.try_push(NodeStreamMetadata::try_from_snapshot(
-                        WindowsNodeMetadata::from_ext4(*metadata, xattrs)?,
+                        WindowsNodeMetadata::from_ext4(*metadata, xattrs, source)?,
                         cluster_size,
                     )?)?;
                 }

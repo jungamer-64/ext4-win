@@ -123,6 +123,8 @@ pub struct NodeMetadataSnapshot {
     links_count: Ext4LinkCount,
     /// Payload mutation eligibility derived from the observed inode's protection flags.
     data_policy: NodeDataPolicy,
+    /// Whether inode flags permit changing the inode's names, entries and attributes.
+    namespace_changes: bool,
     /// Whether cached or mapped writes can be accepted before quota admission.
     cache_write_coverage: CacheWriteCoverage,
 }
@@ -206,6 +208,8 @@ impl NodeMetadataSnapshot {
             } else {
                 NodeDataPolicy::ReadOnly
             },
+            // Names, entries and attributes share the immutable and append-only exclusions.
+            namespace_changes: inode.metadata_mutation().is_ok(),
             cache_write_coverage,
         }
     }
@@ -226,6 +230,13 @@ impl NodeMetadataSnapshot {
     #[must_use]
     pub const fn is_encrypted(self) -> bool {
         self.encrypted
+    }
+
+    /// Whether the immutable and append-only flags allow removing this inode's names, or the
+    /// entries of this directory. Access rights never override the flags.
+    #[must_use]
+    pub const fn permits_namespace_change(self) -> bool {
+        self.namespace_changes
     }
 
     /// Payload eligibility from the same inode/epoch as the remaining metadata.

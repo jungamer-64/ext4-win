@@ -57,13 +57,21 @@ pub(super) fn prepare(
     let before_inode = mutation.load_node_metadata(node)?;
     let (mut filter, xattrs_changed) = {
         let before_xattrs = mutation.read_xattrs(node)?;
-        let before = WindowsNodeMetadata::from_ext4(before_inode, &before_xattrs)?;
+        let before = WindowsNodeMetadata::from_ext4(
+            before_inode,
+            &before_xattrs,
+            operations.attribute_source(),
+        )?;
         // The projection owns no xattrs. Release them before reading the staged set unless
         // this request uses the full comparison to select an additional notification.
         let before_xattrs = compare_xattrs.then_some(before_xattrs);
         let after_inode = mutation.staged_node_metadata(node)?;
         let after_xattrs = mutation.staged_xattrs(node)?;
-        let after = WindowsNodeMetadata::from_ext4(after_inode, &after_xattrs)?;
+        let after = WindowsNodeMetadata::from_ext4(
+            after_inode,
+            &after_xattrs,
+            operations.attribute_source(),
+        )?;
         (
             metadata_filter(before, after),
             before_xattrs
@@ -72,7 +80,7 @@ pub(super) fn prepare(
         )
     };
     if xattrs_changed {
-        if let PreparedMutationRequest::SetInformation(mapping) = request {
+        if let PreparedMutationRequest::SetInformation(access) = request {
             let selected = owned.request().with_active(|active| {
                 let stack = active.current_stack()?;
                 match stack.set_file()?.operation() {
@@ -91,7 +99,7 @@ pub(super) fn prepare(
                 changes
                     .try_push_owned(DirectoryChange::modified(
                         mutation,
-                        &mapping.get().map,
+                        access.authority(),
                         parent,
                         &name,
                         wdk_sys::FILE_NOTIFY_CHANGE_ATTRIBUTES,
@@ -113,21 +121,21 @@ pub(super) fn prepare(
     if filter == 0 {
         return Ok(changes);
     }
-    let captured_identity;
-    let mapping = match request {
-        PreparedMutationRequest::Create { mapping, .. }
-        | PreparedMutationRequest::Security { mapping, .. }
-        | PreparedMutationRequest::SetInformation(mapping) => &mapping.get().map,
+    let captured;
+    let authority = match request {
+        PreparedMutationRequest::Create { access, .. }
+        | PreparedMutationRequest::Security { access, .. }
+        | PreparedMutationRequest::SetInformation(access) => access.authority(),
         _ => {
-            captured_identity = operations.identity_snapshot()?;
-            &captured_identity.get().map
+            captured = operations.access_snapshot()?;
+            captured.authority()
         }
     };
     match node {
         NodeId::Directory(directory) if directory != ext4_core::DirectoryNodeId::ROOT => {
             changes
                 .try_push_owned(DirectoryChange::modified_directory(
-                    mutation, mapping, directory, filter,
+                    mutation, authority, directory, filter,
                 )?)
                 .map_err(|error| error.into_parts().0)?;
         }
@@ -168,7 +176,7 @@ pub(super) fn prepare(
                 }
                 changes
                     .try_push_owned(DirectoryChange::modified(
-                        mutation, mapping, *parent, name, filter,
+                        mutation, authority, *parent, name, filter,
                     )?)
                     .map_err(|error| error.into_parts().0)?;
             }
@@ -240,12 +248,19 @@ mod tests {
     fn full_xattr_comparison_is_reserved_for_metadata_notifications() -> DriverResult<()> {
         use crate::irp::NamespaceParent;
 
-        let mapping = ext4_shared::Shared::try_new(ext4_security::MappingSnapshot {
-            uuid: ext4_core::FilesystemUuid::from_bytes([7; 16]),
-            generation: 0,
-            map: ext4_security::IdentityMap::empty(),
-        })?;
-        let set = PreparedMutationRequest::SetInformation(mapping.try_acquire()?);
+        let snapshot = || -> DriverResult<_> {
+            Ok(crate::access_authority::AccessSnapshot::new(
+                ext4_shared::Shared::try_new(ext4_security::MappingSnapshot {
+                    uuid: ext4_core::FilesystemUuid::from_bytes([7; 16]),
+                    generation: 0,
+                    map: ext4_security::IdentityMap::empty(),
+                })?,
+                ext4_shared::Shared::try_new(crate::access_authority::VolumeSecurity::new(
+                    ext4_control::SecurityModel::Posix,
+                ))?,
+            ))
+        };
+        let set = PreparedMutationRequest::SetInformation(snapshot()?);
         for op in [SetFileOperation::ShortName, SetFileOperation::KnownFolder] {
             assert!(compares_xattrs(&set, || Ok(op)));
         }
@@ -276,7 +291,7 @@ mod tests {
         for request in [
             PreparedMutationRequest::SetEa,
             PreparedMutationRequest::Security {
-                mapping,
+                access: snapshot()?,
                 source: crate::request::security::SecuritySource::Descriptor,
             },
         ] {

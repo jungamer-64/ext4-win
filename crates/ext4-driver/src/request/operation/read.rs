@@ -47,11 +47,11 @@ pub(crate) enum ReadRequestKind {
 #[derive(Debug)]
 enum PreparedReadRequest {
     /// Descriptor query pins one immutable UUID mapping before metadata reads can suspend.
-    Security(crate::identity::IdentitySnapshot),
+    Security(crate::access_authority::AccessSnapshot),
     /// Traversal and access checks of a create name share one mapping across metadata reads.
-    Open(crate::identity::IdentitySnapshot),
+    Open(crate::access_authority::AccessSnapshot),
     /// Ownership and access checks share a mapping across suspended metadata reads.
-    Stat(crate::identity::IdentitySnapshot),
+    Stat(crate::access_authority::AccessSnapshot),
     /// Quota selectors and emitted SIDs share this immutable mapping across I/O.
     Quota(crate::identity::IdentitySnapshot),
     /// The admitted SID is interpreted through one mapping across I/O.
@@ -81,11 +81,11 @@ impl PreparedReadRequest {
             owned.actor_request(),
             crate::irp::ActorRequest::Captured(crate::irp::PreparedRequest::StatInformation { .. })
         ) {
-            access.identity_snapshot().map(Self::Stat)
+            access.access_snapshot().map(Self::Stat)
         } else if kind == ReadRequestKind::QueryOpen {
-            access.identity_snapshot().map(Self::Open)
+            access.access_snapshot().map(Self::Open)
         } else if kind == ReadRequestKind::QuerySecurity {
-            access.identity_snapshot().map(Self::Security)
+            access.access_snapshot().map(Self::Security)
         } else if kind == ReadRequestKind::QueryQuota {
             access.identity_snapshot().map(Self::Quota)
         } else if kind == ReadRequestKind::QueryOwnQuota {
@@ -299,17 +299,17 @@ impl ReadRequestOperation {
                 direct_scratch,
                 access,
             ),
-            PreparedReadRequest::Stat(mapping) => crate::request::file_info::query_stat(
+            PreparedReadRequest::Stat(snapshot) => crate::request::file_info::query_stat(
                 owned.request(),
                 read,
                 access,
-                &mapping.get().map,
+                snapshot.authority(),
             ),
-            PreparedReadRequest::Open(mapping) => crate::request::create::query_open(
+            PreparedReadRequest::Open(snapshot) => crate::request::create::query_open(
                 owned.request(),
                 access,
                 read,
-                &mapping.get().map,
+                snapshot.authority(),
             ),
             PreparedReadRequest::Other(ReadRequestKind::QueryInformation) => {
                 crate::request::file_info::query(
@@ -344,8 +344,8 @@ impl ReadRequestOperation {
                     *uid,
                 )
             }
-            PreparedReadRequest::Security(mapping) => {
-                crate::request::security::query(owned.request(), read, access, &mapping.get().map)
+            PreparedReadRequest::Security(snapshot) => {
+                crate::request::security::query(owned.request(), read, access, snapshot.authority())
             }
             PreparedReadRequest::Other(ReadRequestKind::FileAllocation) => {
                 let mut request = owned.request();

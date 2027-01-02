@@ -490,7 +490,7 @@ pub(crate) struct DirectoryParent {
 /// Resolves a non-root directory's parent from its dot-dot entry.
 /// # Errors
 /// Rejects a missing or self-referential dot-dot entry and propagates storage failure.
-fn directory_parent_id(
+pub(crate) fn directory_parent_id(
     read: &mut impl CommittedReadPass,
     directory: DirectoryNodeId,
 ) -> DriverResult<DirectoryNodeId> {

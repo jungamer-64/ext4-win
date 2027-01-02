@@ -13,6 +13,7 @@ use core::ptr::NonNull;
 use ext4_core::{CommittedReadPass, DirectoryNodeId, NodeId};
 
 use crate::{
+    access_authority::AccessAuthority,
     irp::{
         CreateAction, CreateCompletion, CreateParameters, CreateSymlinkReparseBuffer,
         CreateTargetRequirement, GrantedAccess, NamespaceOplockPlan, PendingIrpLease,
@@ -100,7 +101,7 @@ pub(crate) fn execute<'a, P: CreatePass>(
         namespace_oplocks,
         checked_oplock,
     } = continuation;
-    let identity = creation.mapping;
+    let authority = creation.authority;
     let creator = creation.creator;
     if pending_existing.is_some() {
         quota_admission.check(None)?;
@@ -110,12 +111,12 @@ pub(crate) fn execute<'a, P: CreatePass>(
             mutation,
             pending_existing,
             prepared_write_open,
-            identity,
+            authority,
             creator,
         );
     }
     let mounted_volume = operations.file_object_owner();
-    let decoded = PreparedCreateRequest::decode(request, mounted_volume, identity, creator)?;
+    let decoded = PreparedCreateRequest::decode(request, mounted_volume, authority, creator)?;
     quota_admission.check(Some(&decoded.target))?;
     if P::READ_ONLY {
         decoded.owner.parameters().require_read_only_open()?;
@@ -218,6 +219,7 @@ impl RequestedCreationMetadata {
         mutation: &mut DriverMutationPass<'_, '_, '_>,
         mode: crate::irp::CreateFileMode,
         origin: crate::request::file_info::CreationAttributeOrigin,
+        source: crate::metadata::AttributeSource,
     ) -> DriverResult<()> {
         let allocation =
             u64::try_from(self.allocation).map_err(|_| DriverError::InvalidParameter)?;
@@ -230,7 +232,13 @@ impl RequestedCreationMetadata {
                 ext4_core::FileAllocationSize::from_bytes(allocation),
             )?;
         }
-        crate::request::file_info::set_creation_attributes(mutation, node, self.attributes, origin)
+        crate::request::file_info::set_creation_attributes(
+            mutation,
+            node,
+            self.attributes,
+            origin,
+            source,
+        )
     }
 }
 
@@ -261,8 +269,8 @@ struct CreateCompletionOwner<'a> {
 /// Authorization of one create stack, without authority over its FILE_OBJECT contexts.
 #[derive(Debug)]
 struct CreateAccess<'a> {
-    /// Immutable identity table pinned by the logical operation across every replay.
-    identity: &'a ext4_security::IdentityMap,
+    /// Access authority pinned by the logical operation across every replay.
+    authority: AccessAuthority<'a>,
     /// Pending IRP lease retaining every create-time pointer through terminal completion.
     request: PendingIrpLease<'a>,
     /// Owned semantic create parameters decoded before suspension.
@@ -287,7 +295,7 @@ impl<'a> PreparedCreateRequest<'a> {
     fn decode(
         mut request: PendingIrpLease<'a>,
         mounted_volume: NonNull<VolumeControlBlock>,
-        identity: &'a ext4_security::IdentityMap,
+        authority: AccessAuthority<'a>,
         creator: crate::identity::CreationIdentity,
     ) -> Result<Self, crate::kernel::status::DriverError> {
         let (device, parameters, metadata, target, create_ea) = request.with_active(|active| {
@@ -322,7 +330,7 @@ impl<'a> PreparedCreateRequest<'a> {
         Ok(Self {
             owner: CreateCompletionOwner {
                 access: CreateAccess {
-                    identity,
+                    authority,
                     request,
                     parameters,
                 },
@@ -365,8 +373,7 @@ impl CreateAccess<'_> {
         if !required {
             return Ok(());
         }
-        let descriptor =
-            CreateSecurityDescriptor::for_node(read, NodeId::Directory(directory), self.identity)?;
+        let descriptor = CreateSecurityDescriptor::for_directory(read, directory, self.authority)?;
         self.with_access_state(|state| {
             state.authorize_operation(descriptor.as_native(), wdk_sys::FILE_TRAVERSE)
         })
@@ -384,55 +391,99 @@ impl CreateAccess<'_> {
         descriptors: &crate::identity::OpenDescriptors,
         read: &mut P,
     ) -> DriverResult<(GrantedAccess, WindowsNodeMetadata)> {
-        let (metadata, access) = {
-            let observed = read.observe_node(node)?;
+        let observed = read.observe_node(node)?;
+        let metadata = {
             let (inode, xattrs) = observed.parts();
             crate::request::ea::authorize_open_from_xattrs(
                 xattrs,
                 self.parameters.no_ea_knowledge(),
             )?;
-            (
-                WindowsNodeMetadata::from_ext4(inode, xattrs)?,
-                observed.access()?,
-            )
+            WindowsNodeMetadata::from_ext4(inode, xattrs, self.authority.attribute_source())?
         };
-        let descriptor = CreateSecurityDescriptor::for_open(access, self.identity, descriptors)?;
+        let containing = match location {
+            crate::state::OpenedLocation::DirectoryEntry { parent, .. } => Some(*parent),
+            crate::state::OpenedLocation::Root | crate::state::OpenedLocation::FileReference(_) => {
+                None
+            }
+        };
+        let descriptor = CreateSecurityDescriptor::for_open(
+            read,
+            &observed,
+            containing,
+            self.authority,
+            descriptors,
+        )?;
+        drop(observed);
         let required = self.parameters.existing_operation_required_access();
         let requested = self.parameters.desired_access();
-        let parent = match location {
-            crate::state::OpenedLocation::DirectoryEntry { parent, .. }
-                if !P::READ_ONLY
-                    && (requested.as_raw() | required)
-                        & (wdk_sys::DELETE | wdk_sys::MAXIMUM_ALLOWED | wdk_sys::GENERIC_ALL)
-                        != 0 =>
-            {
-                Some(CreateSecurityDescriptor::for_node(
-                    read,
-                    NodeId::Directory(*parent),
-                    self.identity,
-                )?)
+        let rights = requested.as_raw() | required;
+        let parent_first = match self.authority {
+            AccessAuthority::Posix(_) => {
+                !P::READ_ONLY
+                    && rights & (wdk_sys::DELETE | wdk_sys::MAXIMUM_ALLOWED | wdk_sys::GENERIC_ALL)
+                        != 0
             }
+            AccessAuthority::Nt(_) => rights & wdk_sys::MAXIMUM_ALLOWED != 0,
+        };
+        let mut parent = match containing {
+            Some(directory) if parent_first => Some(CreateSecurityDescriptor::for_directory(
+                read,
+                directory,
+                self.authority,
+            )?),
             _ => None,
         };
         let exclusive = self.parameters.require_writable_exclusive();
-        let granted_access = self.with_access_state(|state| {
-            if exclusive {
-                state.authorize_operation(descriptor.as_native(), wdk_sys::FILE_WRITE_DATA)?;
+        let granted_access = loop {
+            let attempt = self.with_access_state(|state| {
+                if exclusive {
+                    state.authorize_operation(descriptor.as_native(), wdk_sys::FILE_WRITE_DATA)?;
+                }
+                state.authorize_requested(
+                    descriptor.as_native(),
+                    requested,
+                    parent.as_ref().map(CreateSecurityDescriptor::as_native),
+                    required,
+                )
+            });
+            match (attempt, containing) {
+                // The containing directory can supply deletion or attribute reads that the
+                // file itself withholds. Most opens never need its descriptor.
+                (
+                    Err(DriverError::SecurityCheckFailed(wdk_sys::STATUS_ACCESS_DENIED)),
+                    Some(directory),
+                ) if parent.is_none() && matches!(self.authority, AccessAuthority::Nt(_)) => {
+                    parent = Some(CreateSecurityDescriptor::for_directory(
+                        read,
+                        directory,
+                        self.authority,
+                    )?);
+                }
+                (attempt, _) => break attempt?,
             }
-            state.authorize_requested(
-                descriptor.as_native(),
-                requested,
-                parent.as_ref().map(CreateSecurityDescriptor::as_native),
-                required,
-            )
-        })?;
+        };
+        // Under the Linux model the mode that reports a read-only file also withholds its rights.
+        let protected = matches!(node, NodeId::File(_))
+            && (metadata.data_policy() == ext4_core::NodeDataPolicy::ReadOnly
+                || (matches!(self.authority, AccessAuthority::Nt(_))
+                    && metadata.windows_file_attributes() & wdk_sys::FILE_ATTRIBUTE_READONLY != 0));
+        let granted_access = if requested.as_raw() & wdk_sys::MAXIMUM_ALLOWED != 0 {
+            // A maximum request never fails because a protected object cannot be written.
+            if P::READ_ONLY {
+                granted_access.limited_to_read_only()
+            } else if protected {
+                granted_access.without_data_writes()
+            } else {
+                granted_access
+            }
+        } else {
+            granted_access
+        };
         if P::READ_ONLY {
             granted_access.require_read_only()?;
         }
-        if matches!(node, NodeId::File(_))
-            && metadata.data_policy() == ext4_core::NodeDataPolicy::ReadOnly
-            && granted_access.as_raw() & (wdk_sys::FILE_WRITE_DATA | wdk_sys::FILE_APPEND_DATA) != 0
-        {
+        const DATA_WRITES: u32 = wdk_sys::FILE_WRITE_DATA | wdk_sys::FILE_APPEND_DATA;
+        if protected && (granted_access.as_raw() | requested.as_raw()) & DATA_WRITES != 0 {
             return Err(DriverError::AccessDenied);
         }
         Ok((granted_access, metadata))
@@ -502,11 +553,8 @@ impl<'a> CreateCompletionOwner<'a> {
         requirement: CreateTargetRequirement,
         read: &mut impl CommittedReadPass,
     ) -> DriverResult<AuthorizedOpen<'a>> {
-        let directory_descriptor = CreateSecurityDescriptor::for_node(
-            read,
-            NodeId::Directory(directory),
-            self.access.identity,
-        )?;
+        let directory_descriptor =
+            CreateSecurityDescriptor::for_directory(read, directory, self.access.authority)?;
         let requested = self.parameters().desired_access();
         let granted_access = self.access.with_access_state(|state| {
             let required = match requirement {

@@ -10,6 +10,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+mod access_authority;
 mod administration;
 mod identity;
 mod irp;

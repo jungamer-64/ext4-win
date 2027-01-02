@@ -15,7 +15,7 @@ pub(crate) struct SecurityDescriptorRef<'a> {
         )
     )]
     bytes: &'a [u8],
-    /// Validated POSIX policy underlying this immutable projection.
+    /// Rules that the image alone cannot express.
     #[cfg_attr(
         test,
         expect(
@@ -23,8 +23,13 @@ pub(crate) struct SecurityDescriptorRef<'a> {
             reason = "native token evaluation is unavailable in driver unit tests"
         )
     )]
-    access: &'a ext4_core::Ext4Access,
-    /// Operation-pinned identity interpretation.
+    policy: DescriptorPolicy<'a>,
+}
+
+/// Authority behind one descriptor image.
+#[derive(Clone, Copy, Debug)]
+enum DescriptorPolicy<'a> {
+    /// Projection of a POSIX policy, whose group classes and sticky bit need further rules.
     #[cfg_attr(
         test,
         expect(
@@ -32,7 +37,14 @@ pub(crate) struct SecurityDescriptorRef<'a> {
             reason = "native token evaluation is unavailable in driver unit tests"
         )
     )]
-    map: &'a ext4_security::IdentityMap,
+    Posix {
+        /// Validated policy underlying this immutable projection.
+        access: &'a ext4_core::Ext4Access,
+        /// Operation-pinned identity interpretation.
+        map: &'a ext4_security::IdentityMap,
+    },
+    /// Stored or inherited Windows descriptor; the image is the complete policy.
+    Nt,
 }
 
 impl<'a> SecurityDescriptorRef<'a> {
@@ -53,7 +65,24 @@ impl<'a> SecurityDescriptorRef<'a> {
         access: &'a ext4_core::Ext4Access,
         map: &'a ext4_security::IdentityMap,
     ) -> Self {
-        Self { bytes, access, map }
+        Self {
+            bytes,
+            policy: DescriptorPolicy::Posix { access, map },
+        }
+    }
+
+    /// Borrows a Windows descriptor, whose owner validated its layout and alignment.
+    pub(crate) fn from_nt(descriptor: &'a ext4_security::NtDescriptor) -> Self {
+        Self {
+            bytes: descriptor.bytes(),
+            policy: DescriptorPolicy::Nt,
+        }
+    }
+
+    /// Whether one native check resolves every requested right, including the maximum.
+    #[cfg(not(test))]
+    pub(crate) const fn is_complete_policy(self) -> bool {
+        matches!(self.policy, DescriptorPolicy::Nt)
     }
 
     /// Prepares the exact request projection before native token evaluation.
@@ -61,61 +90,167 @@ impl<'a> SecurityDescriptorRef<'a> {
     /// Returns descriptor allocation or length failure.
     #[cfg(not(test))]
     pub(crate) fn prepare(self, requested: u32) -> DriverResult<PreparedDescriptor<'a>> {
-        if self.access.acl().is_some()
-            && ext4_security::required_permissions(requested).count_ones() > 1
-        {
-            Ok(PreparedDescriptor::Encoded(
-                ext4_security::Descriptor::for_request(self.access, self.map, requested)?,
-            ))
-        } else {
-            Ok(PreparedDescriptor::Borrowed(self.bytes))
+        match self.policy {
+            DescriptorPolicy::Posix { access, map }
+                if access.acl().is_some()
+                    && ext4_security::required_permissions(requested).count_ones() > 1 =>
+            {
+                Ok(PreparedDescriptor::Encoded(
+                    ext4_security::Descriptor::for_request(access, map, requested)?,
+                ))
+            }
+            DescriptorPolicy::Posix { .. } | DescriptorPolicy::Nt => {
+                Ok(PreparedDescriptor::Borrowed(self.bytes))
+            }
         }
     }
 }
 
-/// The access mask is checked in one call so a masked group cannot supply write
-/// while another group supplies search. Traversal bypass is not deletion authority.
 #[cfg(not(test))]
 impl SecurityDescriptorRef<'_> {
-    /// Checks the effective requestor against this directory. Removing an existing
-    /// entry additionally requires matching an owner when the directory is sticky.
+    /// Checks the effective requestor's authority to add an entry to this directory.
     /// # Safety
     /// The captured subject must stay live and unlocked for the duration of the call
-    /// at PASSIVE_LEVEL. Both descriptors must come from the same mapping and epoch.
+    /// at PASSIVE_LEVEL.
     /// # Errors
-    /// Native monitor and token failures propagate independently of ordinary denial.
+    /// Native monitor failures propagate independently of ordinary denial.
     #[expect(
         unsafe_code,
         reason = "the captured token is borrowed for a synchronous directory check with no privileges transferred"
     )]
-    pub(crate) unsafe fn permits_directory_change(
+    pub(crate) unsafe fn permits_insertion(
         self,
         subject: *mut wdk_sys::SECURITY_SUBJECT_CONTEXT,
-        removed: Option<SecurityDescriptorRef<'_>>,
+        directory: bool,
     ) -> DriverResult<bool> {
-        const REQUIRED: u32 = wdk_sys::FILE_ADD_FILE | wdk_sys::FILE_TRAVERSE;
-        let descriptor = self.prepare(REQUIRED)?;
+        let required = match self.policy {
+            DescriptorPolicy::Posix { .. } => wdk_sys::FILE_ADD_FILE | wdk_sys::FILE_TRAVERSE,
+            DescriptorPolicy::Nt if directory => wdk_sys::FILE_ADD_SUBDIRECTORY,
+            DescriptorPolicy::Nt => wdk_sys::FILE_ADD_FILE,
+        };
+        unsafe {
+            // SAFETY: The caller's subject contract covers this single check.
+            self.permits(subject, required)
+        }
+    }
+
+    /// Returns the rights to `child` that this containing directory grants for the link.
+    /// # Safety
+    /// The captured subject must stay live and unlocked for the duration of the call
+    /// at PASSIVE_LEVEL. Both descriptors must come from the same authority and epoch.
+    /// # Errors
+    /// Native monitor and token failures propagate independently of ordinary denial.
+    #[expect(
+        unsafe_code,
+        reason = "the captured token is borrowed for synchronous directory checks with no privileges transferred"
+    )]
+    pub(crate) unsafe fn link_rights(
+        self,
+        subject: *mut wdk_sys::SECURITY_SUBJECT_CONTEXT,
+        child: SecurityDescriptorRef<'_>,
+        desired: u32,
+    ) -> DriverResult<u32> {
+        let wanted = |right| desired & (right | wdk_sys::MAXIMUM_ALLOWED) != 0;
+        let mut rights = 0;
+        match self.policy {
+            DescriptorPolicy::Posix { .. } => {
+                if wanted(wdk_sys::DELETE)
+                    && unsafe {
+                        // SAFETY: The caller's subject and descriptor contract is unchanged.
+                        self.permits_removal(subject, child)?
+                    }
+                {
+                    rights |= wdk_sys::DELETE;
+                }
+            }
+            DescriptorPolicy::Nt => {
+                for (right, source) in [
+                    (wdk_sys::DELETE, wdk_sys::FILE_DELETE_CHILD),
+                    (wdk_sys::FILE_READ_ATTRIBUTES, wdk_sys::FILE_LIST_DIRECTORY),
+                ] {
+                    if wanted(right)
+                        && unsafe {
+                            // SAFETY: The caller's subject contract covers each single check.
+                            self.permits(subject, source)?
+                        }
+                    {
+                        rights |= right;
+                    }
+                }
+            }
+        }
+        Ok(rights)
+    }
+
+    /// Checks the effective requestor's authority to remove `child` from this directory. A
+    /// POSIX directory decides alone, and a sticky one also requires a matching owner.
+    /// # Safety
+    /// The captured subject must stay live and unlocked for the duration of the call
+    /// at PASSIVE_LEVEL. Both descriptors must come from the same authority and epoch.
+    /// # Errors
+    /// Native monitor and token failures propagate independently of ordinary denial.
+    #[expect(
+        unsafe_code,
+        reason = "the captured token is borrowed for synchronous directory checks with no privileges transferred"
+    )]
+    pub(crate) unsafe fn permits_removal(
+        self,
+        subject: *mut wdk_sys::SECURITY_SUBJECT_CONTEXT,
+        child: SecurityDescriptorRef<'_>,
+    ) -> DriverResult<bool> {
+        let (access, map) = match self.policy {
+            DescriptorPolicy::Posix { access, map } => (access, map),
+            DescriptorPolicy::Nt => {
+                return Ok(unsafe {
+                    // SAFETY: The caller's subject contract covers both single checks.
+                    child.permits(subject, wdk_sys::DELETE)?
+                        || self.permits(subject, wdk_sys::FILE_DELETE_CHILD)?
+                });
+            }
+        };
+        if !unsafe {
+            // SAFETY: The caller's subject contract covers this single check.
+            self.permits(subject, wdk_sys::FILE_ADD_FILE | wdk_sys::FILE_TRAVERSE)?
+        } {
+            return Ok(false);
+        }
+        if access.security().permissions().as_u16() & 0o1000 == 0 {
+            return Ok(true);
+        }
+        let DescriptorPolicy::Posix { access: child, .. } = child.policy else {
+            return Err(DriverError::InternalInvariantViolation);
+        };
+        let (user, _) = unsafe {
+            // SAFETY: The monitor released the lock and the caller still owns the captured subject.
+            subject_sids(subject)?
+        };
+        Ok(user == map.user_sid(access.security().owner().uid())?
+            || user == map.user_sid(child.security().owner().uid())?)
+    }
+
+    /// Requires all rights in one check, so a masked group cannot supply write while another
+    /// group supplies search. Traversal bypass is not authority over a directory.
+    /// # Safety
+    /// The captured subject must stay live and unlocked for the duration of the call
+    /// at PASSIVE_LEVEL.
+    /// # Errors
+    /// Native monitor failures propagate independently of ordinary denial.
+    #[expect(
+        unsafe_code,
+        reason = "the captured token is borrowed for one synchronous check with no privileges transferred"
+    )]
+    unsafe fn permits(
+        self,
+        subject: *mut wdk_sys::SECURITY_SUBJECT_CONTEXT,
+        required: u32,
+    ) -> DriverResult<bool> {
+        let descriptor = self.prepare(required)?;
         let decision = unsafe {
             // SAFETY: The caller retains the unlocked subject beyond this statement-scoped lock.
             LockedSubject::lock(subject)
         }
-        .check_user_access(&descriptor, REQUIRED, 0)?;
-        if matches!(decision, AccessDecision::Denied(_)) {
-            return Ok(false);
-        }
-        if let Some(child) = removed
-            && self.access.security().permissions().as_u16() & 0o1000 != 0
-        {
-            let (user, _) = unsafe {
-                // SAFETY: The monitor released the lock and the caller still owns the captured subject.
-                subject_sids(subject)?
-            };
-            return Ok(
-                user == self.map.user_sid(self.access.security().owner().uid())?
-                    || user == self.map.user_sid(child.access.security().owner().uid())?,
-            );
-        }
-        Ok(true)
+        .check_user_access(&descriptor, required, 0)?;
+        Ok(matches!(decision, AccessDecision::Granted(_)))
     }
 }
 
@@ -146,7 +281,8 @@ impl LockedSubject {
     }
 
     /// Evaluates rights as a user-mode requestor, whatever mode issued the request.
-    /// `wanted` must exclude `MAXIMUM_ALLOWED`; `previous` is access that is already authorized.
+    /// A POSIX projection must exclude `MAXIMUM_ALLOWED` from `wanted`. `previous` is access that
+    /// is already authorized.
     /// # Errors
     /// Returns monitor execution failures. An ordinary refusal is a denied decision.
     #[expect(
@@ -220,7 +356,9 @@ fn access_decision(
     granted: u32,
     wanted: u32,
 ) -> DriverResult<AccessDecision> {
-    if allowed && granted & wanted == wanted {
+    // A maximum request names no right of its own.
+    let explicit = wanted & !wdk_sys::MAXIMUM_ALLOWED;
+    if allowed && granted & explicit == explicit {
         Ok(AccessDecision::Granted(granted))
     } else if !allowed
         && matches!(
@@ -297,91 +435,116 @@ impl PreparedDescriptor<'_> {
     }
 }
 
-/// Selection state for one self-relative security descriptor component.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum SecurityComponentSelection {
-    /// Component was not selected by this IRP.
-    Omitted,
-    /// Component was selected by this IRP.
-    Selected,
-}
-
-/// Security descriptor components accepted by the POSIX owner/mode boundary.
+/// Security information selected by one IRP.
 ///
-/// DACL inheritance-control flags are intentionally outside this type because ext4 owner and mode
-/// bits have no state capable of representing Windows ACL inheritance.
+/// The selection keeps every component Windows defines. Each access model admits the subset
+/// that its policy can hold.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct SecuritySelection {
-    /// Owner SID selection.
-    owner: SecurityComponentSelection,
-    /// Group SID selection.
-    group: SecurityComponentSelection,
-    /// DACL selection.
-    dacl: SecurityComponentSelection,
-}
+pub(crate) struct SecuritySelection(wdk_sys::SECURITY_INFORMATION);
 
 impl SecuritySelection {
-    /// Builds a security selection from already-decoded component states.
-    pub(crate) const fn from_components(
-        owner: SecurityComponentSelection,
-        group: SecurityComponentSelection,
-        dacl: SecurityComponentSelection,
-    ) -> Self {
-        Self { owner, group, dacl }
-    }
+    /// Owner, group, access list and system list: the components a modification may carry.
+    const DESCRIPTOR: wdk_sys::SECURITY_INFORMATION = wdk_sys::OWNER_SECURITY_INFORMATION
+        | wdk_sys::GROUP_SECURITY_INFORMATION
+        | wdk_sys::DACL_SECURITY_INFORMATION
+        | wdk_sys::SACL_SECURITY_INFORMATION;
+    /// Whether a replaced list keeps receiving entries from the containing directory.
+    const INHERITANCE: wdk_sys::SECURITY_INFORMATION = 0xF000_0000;
+    /// Integrity label, resource attributes, central policy, trust label and access filter all
+    /// live in the system list.
+    const SYSTEM_PARTS: wdk_sys::SECURITY_INFORMATION = 0x0000_01F0;
+    /// Every component at once.
+    const BACKUP: wdk_sys::SECURITY_INFORMATION = 0x0001_0000;
 
-    /// Converts raw `SECURITY_INFORMATION` bits into supported component state.
+    /// Validates raw `SECURITY_INFORMATION` bits independently of the access model.
     /// # Errors
     ///
-    /// Returns an error when SACL access is requested or when unsupported information, including
-    /// DACL inheritance-control state, is present.
+    /// Rejects an empty selection and bits that Windows does not define.
     pub(crate) fn from_raw(value: wdk_sys::SECURITY_INFORMATION) -> DriverResult<Self> {
-        let supported = wdk_sys::OWNER_SECURITY_INFORMATION
-            | wdk_sys::GROUP_SECURITY_INFORMATION
-            | wdk_sys::DACL_SECURITY_INFORMATION;
         if value == 0 {
             return Err(DriverError::InvalidParameter);
         }
-        if value & wdk_sys::SACL_SECURITY_INFORMATION != 0 {
-            return Err(DriverError::AccessDenied);
-        }
-        if value & !supported != 0 {
+        if value & !(Self::DESCRIPTOR | Self::INHERITANCE | Self::SYSTEM_PARTS | Self::BACKUP) != 0
+        {
             return Err(DriverError::NotSupported);
         }
-
-        Ok(Self::from_components(
-            security_component(value, wdk_sys::OWNER_SECURITY_INFORMATION),
-            security_component(value, wdk_sys::GROUP_SECURITY_INFORMATION),
-            security_component(value, wdk_sys::DACL_SECURITY_INFORMATION),
-        ))
+        Ok(Self(value))
     }
 
-    /// Reconstructs the validated `SECURITY_INFORMATION` mask for native validation.
+    /// Returns the components representable by inode ownership and mode.
+    /// # Errors
+    ///
+    /// Denies system-list access and rejects inheritance control, which ext4 owner and mode bits
+    /// cannot hold.
+    pub(crate) fn posix_components(self) -> DriverResult<ext4_security::Components> {
+        if self.0 & wdk_sys::SACL_SECURITY_INFORMATION != 0 {
+            return Err(DriverError::AccessDenied);
+        }
+        ext4_security::Components::new(self.0).map_err(|_| DriverError::NotSupported)
+    }
+
+    /// Returns the complete selection for native component selection.
+    pub(crate) const fn queried(self) -> wdk_sys::SECURITY_INFORMATION {
+        self.0
+    }
+
+    /// Returns the selection for native composition with a stored descriptor.
+    /// # Errors
+    ///
+    /// Rejects separate updates of labels, attributes and policies inside the system list.
+    pub(crate) fn modified(self) -> DriverResult<wdk_sys::SECURITY_INFORMATION> {
+        if self.0 & (Self::SYSTEM_PARTS | Self::BACKUP) != 0 {
+            return Err(DriverError::NotSupported);
+        }
+        Ok(self.0)
+    }
+
+    /// Returns the components that the captured modification must contain.
     pub(crate) const fn required_information(self) -> wdk_sys::SECURITY_INFORMATION {
-        let mut information = 0;
-        if matches!(self.owner, SecurityComponentSelection::Selected) {
-            information |= wdk_sys::OWNER_SECURITY_INFORMATION;
-        }
-        if matches!(self.group, SecurityComponentSelection::Selected) {
-            information |= wdk_sys::GROUP_SECURITY_INFORMATION;
-        }
-        if matches!(self.dacl, SecurityComponentSelection::Selected) {
-            information |= wdk_sys::DACL_SECURITY_INFORMATION;
-        }
-        information
+        self.0 & Self::DESCRIPTOR
+    }
+
+    /// Whether the request names a new owner.
+    pub(crate) const fn selects_owner(self) -> bool {
+        self.0 & wdk_sys::OWNER_SECURITY_INFORMATION != 0
     }
 }
 
-/// Converts one security bit into component selection.
-const fn security_component(
-    value: wdk_sys::SECURITY_INFORMATION,
-    bit: wdk_sys::SECURITY_INFORMATION,
-) -> SecurityComponentSelection {
-    if value & bit == 0 {
-        SecurityComponentSelection::Omitted
-    } else {
-        SecurityComponentSelection::Selected
+/// Requestor's authority over the owner named by a captured modification.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OwnerAssignment {
+    /// The modification names no owner.
+    Unchanged,
+    /// The requestor's token may assign this owner.
+    Permitted,
+    /// The completed token check refused this owner.
+    Refused,
+}
+
+impl OwnerAssignment {
+    /// Separates a completed refusal from a failed token check.
+    /// # Errors
+    /// Preserves every other failing status.
+    pub(crate) fn from_status(status: wdk_sys::NTSTATUS) -> DriverResult<Self> {
+        if status == wdk_sys::STATUS_INVALID_OWNER {
+            Ok(Self::Refused)
+        } else if status < 0 {
+            Err(DriverError::SecurityCheckFailed(status))
+        } else {
+            Ok(Self::Permitted)
+        }
     }
+}
+
+/// Captured set-security input borrowed from its queued request.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SetSecurityInput<'a> {
+    /// Selected components.
+    pub(crate) selection: SecuritySelection,
+    /// Validated self-relative modification.
+    pub(crate) descriptor: &'a [u8],
+    /// Token decision made while the issuing thread was current.
+    pub(crate) owner: OwnerAssignment,
 }
 
 #[cfg(test)]
@@ -425,42 +588,72 @@ mod tests {
     }
 
     #[test]
-    fn required_information_round_trips_supported_bits() {
-        let information = wdk_sys::OWNER_SECURITY_INFORMATION
-            | wdk_sys::GROUP_SECURITY_INFORMATION
-            | wdk_sys::DACL_SECURITY_INFORMATION;
-        let selection = SecuritySelection::from_raw(information);
-        assert!(selection.is_ok());
-        if let Ok(selection) = selection {
-            assert_eq!(selection.required_information(), information);
+    fn each_access_model_admits_its_own_components() {
+        use wdk_sys::{
+            DACL_SECURITY_INFORMATION as DACL, GROUP_SECURITY_INFORMATION as GROUP,
+            OWNER_SECURITY_INFORMATION as OWNER, SACL_SECURITY_INFORMATION as SACL,
+        };
+        const PROTECTED_DACL: u32 = 0x8000_0000;
+        const LABEL: u32 = 0x10;
+        for (raw, posix, modified) in [
+            (
+                OWNER | GROUP | DACL,
+                Ok(OWNER | GROUP | DACL),
+                Ok(OWNER | GROUP | DACL),
+            ),
+            (DACL | SACL, Err(DriverError::AccessDenied), Ok(DACL | SACL)),
+            (
+                DACL | PROTECTED_DACL,
+                Err(DriverError::NotSupported),
+                Ok(DACL | PROTECTED_DACL),
+            ),
+            (
+                LABEL,
+                Err(DriverError::NotSupported),
+                Err(DriverError::NotSupported),
+            ),
+        ] {
+            let selection = SecuritySelection::from_raw(raw);
+            assert_eq!(
+                selection.and_then(|selection| Ok(selection.posix_components()?.bits())),
+                posix
+            );
+            assert_eq!(selection.and_then(SecuritySelection::modified), modified);
+            assert_eq!(selection.map(SecuritySelection::queried), Ok(raw));
         }
-    }
-
-    #[test]
-    fn rejects_an_empty_security_information_mask() {
         assert_eq!(
-            SecuritySelection::from_raw(0)
-                .err()
-                .map(crate::kernel::status::DriverError::ntstatus),
-            Some(wdk_sys::STATUS_INVALID_PARAMETER)
+            SecuritySelection::from_raw(DACL | PROTECTED_DACL)
+                .map(SecuritySelection::required_information),
+            Ok(DACL)
         );
     }
 
     #[test]
-    fn rejects_dacl_inheritance_control_bits() {
-        const UNPROTECTED_DACL_SECURITY_INFORMATION: wdk_sys::SECURITY_INFORMATION = 0x2000_0000;
-        const PROTECTED_DACL_SECURITY_INFORMATION: wdk_sys::SECURITY_INFORMATION = 0x8000_0000;
-
-        for information in [
-            wdk_sys::DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
-            wdk_sys::DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+    fn only_a_completed_check_decides_owner_assignment() {
+        use super::OwnerAssignment;
+        for (status, decision) in [
+            (wdk_sys::STATUS_SUCCESS, Ok(OwnerAssignment::Permitted)),
+            (wdk_sys::STATUS_INVALID_OWNER, Ok(OwnerAssignment::Refused)),
+            (
+                wdk_sys::STATUS_INSUFFICIENT_RESOURCES,
+                Err(DriverError::SecurityCheckFailed(
+                    wdk_sys::STATUS_INSUFFICIENT_RESOURCES,
+                )),
+            ),
         ] {
-            assert_eq!(
-                SecuritySelection::from_raw(information)
-                    .err()
-                    .map(crate::kernel::status::DriverError::ntstatus),
-                Some(wdk_sys::STATUS_NOT_SUPPORTED)
-            );
+            assert_eq!(OwnerAssignment::from_status(status), decision);
         }
+    }
+
+    #[test]
+    fn rejects_empty_and_undefined_security_information() {
+        assert_eq!(
+            SecuritySelection::from_raw(0),
+            Err(DriverError::InvalidParameter)
+        );
+        assert_eq!(
+            SecuritySelection::from_raw(0x0000_0200),
+            Err(DriverError::NotSupported)
+        );
     }
 }

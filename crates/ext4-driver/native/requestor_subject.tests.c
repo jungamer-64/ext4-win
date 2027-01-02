@@ -10,6 +10,10 @@
 #define STATUS_ACCESS_DENIED (-3)
 #define STATUS_INVALID_PARAMETER (-4)
 #define STATUS_PRIVILEGE_NOT_HELD (-5)
+#define STATUS_INVALID_OWNER (-6)
+#define SEF_AVOID_PRIVILEGE_CHECK 8
+#define PagedPool 1
+#define FALSE 0
 #define KernelMode 0
 #define UserMode 1
 #define SE_MANAGE_VOLUME_PRIVILEGE 28
@@ -28,6 +32,8 @@
 typedef int NTSTATUS, KPROCESSOR_MODE, BOOLEAN;
 typedef unsigned ULONG;
 typedef void *PVOID;
+typedef PVOID PSECURITY_DESCRIPTOR;
+typedef struct { unsigned identity; } GENERIC_MAPPING, *PGENERIC_MAPPING;
 typedef struct { unsigned token; } SECURITY_SUBJECT_CONTEXT;
 typedef SECURITY_SUBJECT_CONTEXT *PSECURITY_SUBJECT_CONTEXT;
 typedef struct { unsigned identity; } DEVICE_OBJECT, *PDEVICE_OBJECT;
@@ -68,6 +74,30 @@ static BOOLEAN SePrivilegeCheck(PRIVILEGE_SET *required, PSECURITY_SUBJECT_CONTE
     assert(subject->token == 77);
     assert(required->Privilege[0].Luid == SE_MANAGE_VOLUME_PRIVILEGE);
     return management_privilege;
+}
+static GENERIC_MAPPING file_mapping;
+static unsigned assignable_owner;
+static int assigned_descriptors;
+static PGENERIC_MAPPING IoGetFileObjectGenericMapping(void) { return &file_mapping; }
+/* The explicit owner is valid only for the captured token's own principal. */
+static NTSTATUS SeAssignSecurityEx(PSECURITY_DESCRIPTOR parent, PSECURITY_DESCRIPTOR explicit_owner,
+    PSECURITY_DESCRIPTOR *assigned, PVOID object_type, BOOLEAN directory, ULONG flags,
+    PSECURITY_SUBJECT_CONTEXT subject, PGENERIC_MAPPING mapping, int pool_type)
+{
+    assert(irql == PASSIVE_LEVEL && subject->token == 77 && parent == NULL && object_type == NULL);
+    assert(!directory && flags == SEF_AVOID_PRIVILEGE_CHECK && mapping == &file_mapping);
+    assert(pool_type == PagedPool && *assigned == NULL);
+    if (*(unsigned *)explicit_owner != assignable_owner) { return STATUS_INVALID_OWNER; }
+    assigned_descriptors++;
+    *assigned = explicit_owner;
+    return STATUS_SUCCESS;
+}
+static NTSTATUS SeDeassignSecurity(PSECURITY_DESCRIPTOR *assigned)
+{
+    assert(assigned_descriptors == 1 && *assigned != NULL);
+    assigned_descriptors--;
+    *assigned = NULL;
+    return STATUS_SUCCESS;
 }
 static PVOID ExAllocatePool2(int flags, size_t bytes, unsigned tag)
 {
@@ -151,6 +181,17 @@ int main(void)
     request.process = &process;
     assert(ext4win_require_requestor_privilege(&request, SE_MANAGE_VOLUME_PRIVILEGE)
         == STATUS_PRIVILEGE_NOT_HELD);
+
+    {
+        unsigned own = 5, other = 6;
+        assignable_owner = own;
+        assert(ext4win_require_assignable_owner(&request, &own) == STATUS_SUCCESS);
+        assert(ext4win_require_assignable_owner(&request, &other) == STATUS_INVALID_OWNER);
+        assert(subjects == 0 && assigned_descriptors == 0);
+        request.RequestorMode = KernelMode;
+        assert(ext4win_require_assignable_owner(&request, &other) == STATUS_SUCCESS);
+        request.RequestorMode = UserMode;
+    }
 
     /* A same-process worker cannot use either its own token or the issuing thread's new token. */
     current_thread = &worker;

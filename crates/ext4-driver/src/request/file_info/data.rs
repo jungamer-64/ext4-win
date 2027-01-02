@@ -1716,7 +1716,8 @@ pub(crate) fn write(
         )?
     };
     let node = NodeId::File(file_id);
-    let metadata = crate::metadata::staged_node_metadata(mutation, node)?;
+    let metadata =
+        crate::metadata::staged_node_metadata(mutation, node, access.attribute_source())?;
     if let RegularFileDataAuthority::Paging(paging) = authority {
         // Cc accepted this data earlier and picks its own moment for the writeback, which
         // applications must not observe as a later modification.

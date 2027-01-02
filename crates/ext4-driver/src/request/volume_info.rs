@@ -1105,6 +1105,7 @@ mod tests {
         let mut catalog = crate::administration::ControlCatalog::empty();
         let mut binding = MountedVolumeBinding::from_completed_mount(
             *mount_fixture(&filesystem)?,
+            ext4_control::SecurityModel::Posix,
             MountedStorage::primary(target, LowerStorageDevice::from_device(target, length)?),
             crate::kernel::operational_trace::OperationalTrace::host_test(),
             &mut catalog.mount_directory(),

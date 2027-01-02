@@ -251,6 +251,19 @@ ext4win_measure_relative_security_descriptor(
         }
     }
 
+    if (((required_information & SACL_SECURITY_INFORMATION) != 0) &&
+        ((header.Control & SE_SACL_PRESENT) != 0) &&
+        (header.Sacl != 0)) {
+        status = ext4win_measure_relative_acl(
+            source,
+            header.Sacl,
+            maximum_length,
+            &measured_length);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
+    }
+
     *measured_length_out = measured_length;
     return STATUS_SUCCESS;
 }
@@ -269,13 +282,15 @@ ext4win_retain_selected_security_information(
         descriptor->Control &= ~SE_GROUP_DEFAULTED;
     }
 
-    descriptor->Sacl = 0;
-    descriptor->Control &= ~(
-        SE_SACL_PRESENT |
-        SE_SACL_DEFAULTED |
-        SE_SACL_AUTO_INHERIT_REQ |
-        SE_SACL_AUTO_INHERITED |
-        SE_SACL_PROTECTED);
+    if ((required_information & SACL_SECURITY_INFORMATION) == 0) {
+        descriptor->Sacl = 0;
+        descriptor->Control &= ~(
+            SE_SACL_PRESENT |
+            SE_SACL_DEFAULTED |
+            SE_SACL_AUTO_INHERIT_REQ |
+            SE_SACL_AUTO_INHERITED |
+            SE_SACL_PROTECTED);
+    }
 
     if ((required_information & DACL_SECURITY_INFORMATION) == 0) {
         descriptor->Dacl = 0;
@@ -303,7 +318,8 @@ ext4win_capture_io_manager_security_descriptor(
     const SECURITY_INFORMATION supported_information =
         OWNER_SECURITY_INFORMATION |
         GROUP_SECURITY_INFORMATION |
-        DACL_SECURITY_INFORMATION;
+        DACL_SECURITY_INFORMATION |
+        SACL_SECURITY_INFORMATION;
     PVOID snapshot;
     ULONG candidate_length;
     NTSTATUS status;

@@ -25,7 +25,7 @@ pub(crate) enum CreationIdentity {
     ExistingOnly,
     /// Both token principals are explicitly mapped.
     Mapped(ext4_core::Ext4Owner),
-    /// Existing-object opens remain possible, but inode creation is forbidden.
+    /// The token has no numeric identity. Existing-object opens remain possible.
     Unmapped,
 }
 impl CreationIdentity {
@@ -39,13 +39,28 @@ impl CreationIdentity {
             Self::Unmapped => Err(DriverError::AccessDenied),
         }
     }
+
+    /// Selects an inode owner when ownership takes no part in access decisions. An unmapped
+    /// creator's file belongs to the owner of its containing directory.
+    /// # Errors
+    /// Detects an existing-only request reaching child creation.
+    pub(crate) const fn or_directory(
+        self,
+        directory: ext4_core::Ext4Owner,
+    ) -> DriverResult<ext4_core::Ext4Owner> {
+        match self {
+            Self::ExistingOnly => Err(DriverError::InternalInvariantViolation),
+            Self::Mapped(owner) => Ok(owner),
+            Self::Unmapped => Ok(directory),
+        }
+    }
 }
 
 /// Identity inputs pinned together for one logical create, including restartable resolution.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CreationContext<'a> {
-    /// The same immutable table used by every descriptor and creator conversion.
-    pub(crate) mapping: &'a ext4_security::IdentityMap,
+    /// The same authority decides traversal, existing opens and child creation.
+    pub(crate) authority: crate::access_authority::AccessAuthority<'a>,
     /// Effective token principals for requests that can create an inode.
     pub(crate) creator: CreationIdentity,
 }

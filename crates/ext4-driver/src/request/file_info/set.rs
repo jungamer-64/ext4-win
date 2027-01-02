@@ -1,7 +1,9 @@
 //! File-information mutation planning, decoding, and publication.
 
 use super::*;
+use crate::access_authority::AccessAuthority;
 use crate::kernel::name_expression::NameCase;
+use crate::metadata::AttributeSource;
 
 /// Captures paging EOF extension before ordinary set-information mutation admission.
 /// # Errors
@@ -661,7 +663,7 @@ pub(super) fn set_file_information(
     operations: &mut MountedVolumeAccess<'_>,
     mutation: &mut DriverMutationPass<'_, '_, '_>,
     continuation: SetFileContinuation<'_>,
-    mapping: &ext4_security::IdentityMap,
+    authority: AccessAuthority<'_>,
 ) -> DriverResult<SetFileResolution> {
     if let Some(pending) = continuation.pending_disposition.as_ref() {
         pending.with_origin(&mut request, |_| ())?;
@@ -677,6 +679,7 @@ pub(super) fn set_file_information(
             node,
             pending.pending.target_ref(),
             pending.readonly,
+            operations.attribute_source(),
         )?;
         let Some(pending) = continuation.pending_disposition.take() else {
             return Err(DriverError::InternalInvariantViolation);
@@ -691,7 +694,7 @@ pub(super) fn set_file_information(
             operations,
             mutation,
             continuation,
-            mapping,
+            authority,
         ),
         SetFilePlan::Rename {
             mutation: rename,
@@ -712,7 +715,7 @@ pub(super) fn set_file_information(
                 }
             }
             let Some(prepared) =
-                PreparedRenameMutation::prepare(rename, operations, mutation, &request, mapping)?
+                PreparedRenameMutation::prepare(rename, operations, mutation, &request, authority)?
             else {
                 return Ok(SetFileResolution::Mutation(SetFilePublication::None));
             };
@@ -819,7 +822,7 @@ fn apply_set_file_plan(
     operations: &mut MountedVolumeAccess<'_>,
     mutation: &mut DriverMutationPass<'_, '_, '_>,
     continuation: SetFileContinuation<'_>,
-    mapping: &ext4_security::IdentityMap,
+    authority: AccessAuthority<'_>,
 ) -> DriverResult<SetFileResolution> {
     let resolution = match plan {
         OrdinarySetFilePlan::Complete => SetFileResolution::Complete(IrpCompletion::EMPTY),
@@ -844,7 +847,14 @@ fn apply_set_file_plan(
             policy,
             attributes,
             node,
-        } => match apply_basic_information(times, policy, attributes, node, mutation)? {
+        } => match apply_basic_information(
+            times,
+            policy,
+            attributes,
+            node,
+            mutation,
+            operations.attribute_source(),
+        )? {
             BasicMetadataEffect::Unchanged => {
                 publish_timestamp_policy(request, times.policy(policy));
                 SetFileResolution::Complete(IrpCompletion::EMPTY)
@@ -891,6 +901,7 @@ fn apply_set_file_plan(
                 node,
                 pending.pending.target_ref(),
                 pending.readonly,
+                operations.attribute_source(),
             )?;
             if let Some(check) = pending.check {
                 *continuation.pending_disposition = Some(pending);
@@ -912,7 +923,7 @@ fn apply_set_file_plan(
         }
         OrdinarySetFilePlan::Link { mutation: link } => {
             let prepared =
-                PreparedHardLinkMutation::prepare(link, operations, mutation, request, mapping)?;
+                PreparedHardLinkMutation::prepare(link, operations, mutation, request, authority)?;
             let oplocks = prepared.oplock_plan();
             if continuation.namespace_oplocks != Some(oplocks) {
                 SetFileResolution::CheckNamespaceOplocks(oplocks)
@@ -1028,8 +1039,11 @@ pub(crate) fn set_creation_attributes(
     node: NodeId,
     attributes: u32,
     origin: CreationAttributeOrigin,
+    source: AttributeSource,
 ) -> DriverResult<()> {
-    let metadata = FileMetadata::from(crate::metadata::staged_node_metadata(mutation, node)?);
+    let metadata = FileMetadata::from(crate::metadata::staged_node_metadata(
+        mutation, node, source,
+    )?);
     let update = assigned_attributes(
         metadata,
         creation_attribute_bits(metadata.kind, attributes, origin),
@@ -1203,8 +1217,9 @@ fn apply_basic_information(
     attributes: u32,
     node_id: NodeId,
     transaction: &mut DriverMutationPass<'_, '_, '_>,
+    source: AttributeSource,
 ) -> DriverResult<BasicMetadataEffect> {
-    let metadata = metadata_from_node(transaction, node_id)?;
+    let metadata = metadata_from_node(transaction, node_id, source)?;
     let attributes = set_basic_attributes(metadata, BasicAttributeTarget::of(node_id), attributes)?;
     let node = transaction.node(node_id)?;
     if let Some(security) = attributes.security() {
@@ -1213,7 +1228,7 @@ fn apply_basic_information(
     if let Some(overlay) = attributes.overlay() {
         overlay.store(transaction, node)?;
     }
-    let staged_times = crate::metadata::staged_node_metadata(transaction, node_id)?.times();
+    let staged_times = crate::metadata::staged_node_metadata(transaction, node_id, source)?.times();
     let times = update.times(metadata.times, staged_times, policy);
     let touches_change_time = update.touches_change_time(policy);
     if times != staged_times {
@@ -1270,7 +1285,7 @@ impl PreservedHandleTimes {
         };
         Ok(Some(Self {
             node,
-            before: crate::metadata::staged_node_metadata(mutation, node)?.times(),
+            before: mutation.staged_node_metadata(node)?.times(),
             policy,
         }))
     }
@@ -1279,7 +1294,7 @@ impl PreservedHandleTimes {
     /// # Errors
     /// Returns staged inode observation or timestamp staging failures.
     pub(crate) fn restore(self, mutation: &mut DriverMutationPass<'_, '_, '_>) -> DriverResult<()> {
-        let after = crate::metadata::staged_node_metadata(mutation, self.node)?.times();
+        let after = mutation.staged_node_metadata(self.node)?.times();
         let retained = self.policy.preserve(self.before, after);
         if retained != after {
             let node = mutation.node(self.node)?;
@@ -1511,14 +1526,15 @@ fn decode_extended_disposition(flags: wdk_sys::ULONG) -> DriverResult<FileDispos
 /// Validates the exact parent/name/inode identity before publishing delete-pending.
 /// # Errors
 ///
-/// Returns `CannotDelete` if the link no longer names the opened inode or if a read-only target
-/// lacks an authorized override. Nonempty directories are rejected. Lookup and
-/// metadata read failures propagate.
+/// Returns `CannotDelete` if the link no longer names the opened inode, if a read-only target
+/// lacks an authorized override, or if ext4 inode flags forbid removing the name. Nonempty
+/// directories are rejected. Lookup and metadata read failures propagate.
 pub(crate) fn validate_pending_deletion(
     read: &mut impl CommittedReadPass,
     node: NodeId,
     target: &FileDeleteTarget,
     readonly: DeleteReadonlyPolicy,
+    source: AttributeSource,
 ) -> DriverResult<()> {
     match read.lookup_child(target.parent(), target.name())? {
         ChildLookup::Found(child) if *child.node() == node => {}
@@ -1526,7 +1542,13 @@ pub(crate) fn validate_pending_deletion(
             return Err(DriverError::CannotDelete);
         }
     }
-    let metadata = metadata_from_node(read, node)?;
+    // The removal itself runs after the handle closes, when no caller can see its failure.
+    for inode in [node, NodeId::Directory(target.parent())] {
+        if !read.load_node_metadata(inode)?.permits_namespace_change() {
+            return Err(DriverError::CannotDelete);
+        }
+    }
+    let metadata = metadata_from_node(read, node, source)?;
     readonly.validate_attributes(metadata.file_attributes)?;
     if let NodeId::Directory(directory_id) = node {
         require_empty_directory(read, directory_id)?;
@@ -1593,6 +1615,8 @@ struct HardLinkMutation {
     target_collision: NamespaceTargetPolicy,
     /// Whether the source open established destination deletion authority.
     namespace_replacement: NamespaceReplacementAccess,
+    /// Directory through which the handle reached the source.
+    source_parent: Option<DirectoryNodeId>,
 }
 
 impl HardLinkMutation {
@@ -1628,6 +1652,7 @@ impl HardLinkMutation {
             target,
             target_collision,
             namespace_replacement: opened_file.namespace_replacement(),
+            source_parent: Some(source_parent),
         })
     }
 }
@@ -1829,7 +1854,8 @@ impl PreparedNamespaceDestination {
             return Ok((ordinary, None));
         };
         let node = NodeId::from(*target);
-        let metadata = crate::metadata::staged_node_metadata(mutation, node)?;
+        let metadata =
+            crate::metadata::staged_node_metadata(mutation, node, operations.attribute_source())?;
         let location = OpenedLocation::try_directory_entry(parent, existing_name)?;
         match ReplacedInodeLinks::after_removal(metadata.links_count()) {
             ReplacedInodeLinks::Remaining => {
@@ -1964,6 +1990,8 @@ struct PreparedHardLinkMutation {
     changes: HardLinkDirectoryChanges,
     /// Shared location update needed only when an existing same-inode link changes spelling.
     location: Option<PreparedLinkRename>,
+    /// Inherited policy that the inode must own once two directories name it.
+    policy: Option<ext4_security::NtDescriptor>,
 }
 
 impl PreparedHardLinkMutation {
@@ -1976,19 +2004,27 @@ impl PreparedHardLinkMutation {
         operations: &mut MountedVolumeAccess<'_>,
         read: &mut impl CommittedReadPass,
         owned: &PendingIrpLease<'_>,
-        mapping: &ext4_security::IdentityMap,
+        authority: AccessAuthority<'_>,
     ) -> DriverResult<Self> {
         let HardLinkMutation {
             source,
             target,
             target_collision,
             namespace_replacement,
+            source_parent,
         } = request;
         let source_node = NodeId::from(source);
         let (target_parent, lookup) = resolve_namespace_target(read, &target, operations.names())?;
         operations.ensure_directory_openable(target_parent)?;
-        require_namespace_insertion(namespace_replacement, read, owned, target_parent, mapping)?;
-        let source_metadata = metadata_from_node(read, source_node)?;
+        require_namespace_insertion(
+            namespace_replacement,
+            read,
+            owned,
+            target_parent,
+            source_node,
+            authority,
+        )?;
+        let source_metadata = metadata_from_node(read, source_node, operations.attribute_source())?;
         let (destination, changes) = prepare_hard_link_destination(
             operations,
             read,
@@ -1998,7 +2034,7 @@ impl PreparedHardLinkMutation {
             target_collision,
             namespace_replacement,
             owned,
-            mapping,
+            authority,
         )?;
         let target_name = lookup.into_requested();
         destination
@@ -2016,9 +2052,17 @@ impl PreparedHardLinkMutation {
             _ => None,
         };
         let archive_overlay = archive_overlay(source_metadata.overlay_attributes)?;
+        let policy = crate::access_authority::detached_policy(
+            read,
+            source_node,
+            source_parent,
+            target_parent,
+            authority,
+        )?;
         Ok(Self {
             source,
             source_node,
+            policy,
             target_parent,
             target_name,
             destination,
@@ -2060,6 +2104,9 @@ impl PreparedHardLinkMutation {
                 .removed_link(mutation, self.target_parent, self.source_node)?
         {
             names.try_push(replaced)?;
+        }
+        if let Some(policy) = &self.policy {
+            crate::access_authority::store(policy, mutation, self.source_node)?;
         }
         let source = mutation.hard_link_source(self.source)?;
         let target_parent = mutation.directory(self.target_parent)?;
@@ -2127,7 +2174,7 @@ fn prepare_hard_link_destination(
     target_collision: NamespaceTargetPolicy,
     namespace_replacement: NamespaceReplacementAccess,
     owned: &PendingIrpLease<'_>,
-    mapping: &ext4_security::IdentityMap,
+    authority: AccessAuthority<'_>,
 ) -> DriverResult<(PreparedNamespaceDestination, HardLinkDirectoryChanges)> {
     let target = crate::namespace::lookup_child(read, target_parent, lookup, operations.names())?;
     let target_name = lookup.requested();
@@ -2138,7 +2185,7 @@ fn prepare_hard_link_destination(
                 HardLinkDirectoryChanges {
                     first: DirectoryChange::new(
                         read,
-                        mapping,
+                        authority,
                         target_parent,
                         target_name,
                         source_node,
@@ -2173,7 +2220,7 @@ fn prepare_hard_link_destination(
             owned,
             target_node,
             target_parent,
-            mapping,
+            authority,
         )?;
         let NamespaceTargetPolicy::Replace { open, .. } = target_collision else {
             return Err(DriverError::ObjectNameCollision);
@@ -2183,7 +2230,7 @@ fn prepare_hard_link_destination(
             open,
         )
     };
-    let target_metadata = metadata_from_node(read, target_node)?;
+    let target_metadata = metadata_from_node(read, target_node, operations.attribute_source())?;
     if replacement_requires_attribute_access(
         target_metadata.kind,
         target_metadata.file_attributes,
@@ -2194,7 +2241,8 @@ fn prepare_hard_link_destination(
         let descriptor = crate::request::security::CreateSecurityDescriptor::for_node(
             read,
             target_node,
-            mapping,
+            Some(target_parent),
+            authority,
         )?;
         owned
             .namespace_subject()?
@@ -2203,21 +2251,26 @@ fn prepare_hard_link_destination(
 
     let changes = if &existing_name == target_name {
         HardLinkDirectoryChanges {
-            first: DirectoryChange::hard_link_replaced(read, mapping, target_parent, target_name)?
-                .with_tunnel(
-                    read,
-                    target_parent,
-                    &existing_name,
-                    target_node,
-                    operations.names(),
-                )?,
+            first: DirectoryChange::hard_link_replaced(
+                read,
+                authority,
+                target_parent,
+                target_name,
+            )?
+            .with_tunnel(
+                read,
+                target_parent,
+                &existing_name,
+                target_node,
+                operations.names(),
+            )?,
             second: None,
         }
     } else {
         HardLinkDirectoryChanges {
             first: DirectoryChange::new(
                 read,
-                mapping,
+                authority,
                 target_parent,
                 &existing_name,
                 target_node,
@@ -2232,7 +2285,7 @@ fn prepare_hard_link_destination(
             )?,
             second: Some(DirectoryChange::new(
                 read,
-                mapping,
+                authority,
                 target_parent,
                 target_name,
                 source_node,
@@ -2257,19 +2310,18 @@ fn require_namespace_insertion(
     read: &mut impl CommittedReadPass,
     owned: &PendingIrpLease<'_>,
     parent: DirectoryNodeId,
-    mapping: &ext4_security::IdentityMap,
+    source: NodeId,
+    authority: AccessAuthority<'_>,
 ) -> DriverResult<()> {
     if access == NamespaceReplacementAccess::Restore {
         return Ok(());
     }
-    let directory = crate::request::security::CreateSecurityDescriptor::for_node(
-        read,
-        NodeId::Directory(parent),
-        mapping,
-    )?;
-    owned
-        .namespace_subject()?
-        .require_insertion(directory.as_native())
+    let directory =
+        crate::request::security::CreateSecurityDescriptor::for_directory(read, parent, authority)?;
+    owned.namespace_subject()?.require_insertion(
+        directory.as_native(),
+        matches!(source, NodeId::Directory(_)),
+    )
 }
 
 /// Authorizes replacement against the exact target and parent resolved in this epoch.
@@ -2283,18 +2335,19 @@ fn require_namespace_replacement(
     owned: &PendingIrpLease<'_>,
     target: NodeId,
     parent: DirectoryNodeId,
-    mapping: &ext4_security::IdentityMap,
+    authority: AccessAuthority<'_>,
 ) -> DriverResult<()> {
     if access == NamespaceReplacementAccess::Restore {
         return Ok(());
     }
-    let target =
-        crate::request::security::CreateSecurityDescriptor::for_node(read, target, mapping)?;
-    let parent = crate::request::security::CreateSecurityDescriptor::for_node(
+    let target = crate::request::security::CreateSecurityDescriptor::for_node(
         read,
-        NodeId::Directory(parent),
-        mapping,
+        target,
+        Some(parent),
+        authority,
     )?;
+    let parent =
+        crate::request::security::CreateSecurityDescriptor::for_directory(read, parent, authority)?;
     owned
         .namespace_subject()?
         .require_replacement(target.as_native(), parent.as_native())
@@ -2482,6 +2535,8 @@ struct PreparedRenameMutation {
     notifications: RenameDirectoryNameChanges,
     /// Advisory destination metadata retained until the same mutation can apply it.
     tunneled: Option<crate::kernel::name_tunnel::TunneledName>,
+    /// Inherited policy that the inode must own in a different directory.
+    policy: Option<ext4_security::NtDescriptor>,
 }
 
 impl PreparedRenameMutation {
@@ -2496,7 +2551,7 @@ impl PreparedRenameMutation {
         operations: &mut MountedVolumeAccess<'_>,
         read: &mut impl CommittedReadPass,
         owned: &PendingIrpLease<'_>,
-        mapping: &ext4_security::IdentityMap,
+        authority: AccessAuthority<'_>,
     ) -> DriverResult<Option<Self>> {
         let RenameMutation {
             source_parent,
@@ -2513,7 +2568,14 @@ impl PreparedRenameMutation {
         if source_parent == target_parent && &source_name == lookup.requested() {
             return Ok(None);
         }
-        require_namespace_insertion(namespace_replacement, read, owned, target_parent, mapping)?;
+        require_namespace_insertion(
+            namespace_replacement,
+            read,
+            owned,
+            target_parent,
+            source_node,
+            authority,
+        )?;
         let child =
             crate::namespace::lookup_child(read, target_parent, &lookup, operations.names())?;
         let target_name = lookup.into_requested();
@@ -2533,7 +2595,7 @@ impl PreparedRenameMutation {
                         Some(
                             DirectoryChange::new(
                                 read,
-                                mapping,
+                                authority,
                                 target_parent,
                                 &existing_name,
                                 source_node,
@@ -2573,9 +2635,10 @@ impl PreparedRenameMutation {
                     owned,
                     *child.node(),
                     target_parent,
-                    mapping,
+                    authority,
                 )?;
-                let metadata = metadata_from_node(read, *child.node())?;
+                let metadata =
+                    metadata_from_node(read, *child.node(), operations.attribute_source())?;
                 if replacement_requires_attribute_access(
                     metadata.kind,
                     metadata.file_attributes,
@@ -2584,7 +2647,8 @@ impl PreparedRenameMutation {
                     let descriptor = crate::request::security::CreateSecurityDescriptor::for_node(
                         read,
                         *child.node(),
-                        mapping,
+                        Some(target_parent),
+                        authority,
                     )?;
                     owned
                         .namespace_subject()?
@@ -2599,7 +2663,7 @@ impl PreparedRenameMutation {
                     HardLinkNodeId::try_from(target_node).map_err(|_| DriverError::AccessDenied)?;
                 let removed = DirectoryChange::new(
                     read,
-                    mapping,
+                    authority,
                     target_parent,
                     &existing_name,
                     target_node,
@@ -2625,7 +2689,7 @@ impl PreparedRenameMutation {
             replaced_target,
             old_source_name: DirectoryChange::new(
                 read,
-                mapping,
+                authority,
                 source_parent,
                 &source_name,
                 source_node,
@@ -2650,7 +2714,7 @@ impl PreparedRenameMutation {
                 }
                 RenameNamespaceAction::Coalesce { .. } => Some(DirectoryChange::new(
                     read,
-                    mapping,
+                    authority,
                     target_parent,
                     &target_name,
                     source_node,
@@ -2658,7 +2722,7 @@ impl PreparedRenameMutation {
                 )?),
                 RenameNamespaceAction::Move(_) => Some(DirectoryChange::new(
                     read,
-                    mapping,
+                    authority,
                     target_parent,
                     &target_name,
                     source_node,
@@ -2686,7 +2750,15 @@ impl PreparedRenameMutation {
         } else {
             None
         };
+        let policy = crate::access_authority::detached_policy(
+            read,
+            source_node,
+            Some(source_parent),
+            target_parent,
+            authority,
+        )?;
         Ok(Some(Self {
+            policy,
             source_parent,
             source_name,
             source_node,
@@ -2727,8 +2799,12 @@ impl PreparedRenameMutation {
             location,
             notifications,
             tunneled,
+            policy,
             ..
         } = self;
+        if let Some(policy) = &policy {
+            crate::access_authority::store(policy, mutation, source_node)?;
+        }
         let target_parent_id = target_parent;
         let alias = crate::short_name::prepare(
             mutation,
@@ -3585,10 +3661,9 @@ impl BasicAttributeUpdate {
     }
 }
 
-/// Mode-derived read-only and overlay bits eligible for assignment. Basic-information
-/// requests also check the node kind and preserve protected root attributes.
-const ASSIGNABLE_ATTRIBUTES: u32 =
-    wdk_sys::FILE_ATTRIBUTE_READONLY | WindowsAttributes::SUPPORTED_MASK;
+/// Bits eligible for assignment. Basic-information requests also check the node kind and
+/// preserve protected root attributes.
+const ASSIGNABLE_ATTRIBUTES: u32 = WindowsAttributes::SUPPORTED_MASK;
 
 /// The root directory keeps its hidden and system state against basic-information requests.
 const ROOT_PROTECTED_ATTRIBUTES: u32 = WindowsAttributes::HIDDEN | WindowsAttributes::SYSTEM;
@@ -3664,8 +3739,15 @@ fn assigned_attributes(
     metadata: FileMetadata,
     assigned: u32,
 ) -> DriverResult<BasicAttributeUpdate> {
-    let security = readonly_security_update(metadata.security, assigned)?;
-    let overlay_bits = assigned & WindowsAttributes::SUPPORTED_MASK;
+    let (security, overlay_bits) = match metadata.attribute_source {
+        AttributeSource::Overlay => (None, assigned & WindowsAttributes::SUPPORTED_MASK),
+        // A read-only bit stored under the Windows model stays dormant instead of being lost.
+        AttributeSource::Mode => (
+            readonly_security_update(metadata.security, assigned)?,
+            (assigned & WindowsAttributes::SUPPORTED_MASK & !WindowsAttributes::READONLY)
+                | (metadata.overlay_attributes & WindowsAttributes::READONLY),
+        ),
+    };
     let overlay = if overlay_bits == metadata.overlay_attributes {
         None
     } else {

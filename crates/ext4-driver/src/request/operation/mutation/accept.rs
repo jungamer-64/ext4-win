@@ -290,6 +290,7 @@ impl MutationRequestOperation {
         let stream_metadata = match crate::state::StreamMetadataUpdates::try_new(
             reserved.node_metadata_updates(),
             access.volume_geometry().cluster_size(),
+            access.attribute_source(),
         ) {
             Ok(stream_metadata) => stream_metadata,
             Err(error) => {

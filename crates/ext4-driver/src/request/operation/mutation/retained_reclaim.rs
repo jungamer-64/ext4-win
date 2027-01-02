@@ -181,6 +181,7 @@ impl RetainedReclaimOperation {
         let metadata = StreamMetadataUpdates::try_new(
             reserved.node_metadata_updates(),
             access.volume_geometry().cluster_size(),
+            access.attribute_source(),
         )?;
         reserved.discard_node_metadata_updates();
         let StreamPublicationPreparation::Ready(streams) = access.prepare_stream_publication(

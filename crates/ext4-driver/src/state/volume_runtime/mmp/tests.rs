@@ -473,6 +473,7 @@ pub(in crate::state) fn binding(
     let mut catalog = crate::administration::ControlCatalog::empty();
     crate::state::MountedVolumeBinding::from_completed_mount(
         disk.mount()?,
+        ext4_control::SecurityModel::Posix,
         MountedStorage::primary(device, lower),
         crate::kernel::operational_trace::OperationalTrace::host_test(),
         &mut catalog.mount_directory(),

@@ -384,7 +384,9 @@ impl MountedVolumeOperation for DirectoryRequestOperation {
                                 Err(error) => return self.fail(error),
                             };
                             let metadata = match crate::metadata::WindowsNodeMetadata::from_ext4(
-                                metadata, &xattrs,
+                                metadata,
+                                &xattrs,
+                                access.attribute_source(),
                             ) {
                                 Ok(metadata) => metadata,
                                 Err(error) => return self.fail(error),

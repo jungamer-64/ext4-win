@@ -110,6 +110,7 @@ pub(super) fn apply(
     mutation: &mut crate::request::DriverMutationPass<'_, '_, '_>,
     operation: &FrozenOperation,
     prepared: &FrozenStream,
+    source: crate::metadata::AttributeSource,
 ) -> DriverResult<IrpCompletion> {
     let id = request.with_active(|active| {
         let opened = OpenedRegularFile::decode(active.current_stack()?.file_object()?)?;
@@ -118,7 +119,7 @@ pub(super) fn apply(
         }
         Ok(opened.id())
     })?;
-    let metadata = crate::metadata::staged_node_metadata(mutation, NodeId::File(id))?;
+    let metadata = crate::metadata::staged_node_metadata(mutation, NodeId::File(id), source)?;
     if let FrozenOperation::Zero { start, end } = *operation
         && let Some((start, count)) = lock_window(start, end, metadata.size().bytes())?
     {

@@ -16,7 +16,7 @@ use core::ffi::c_void;
 
 use crate::kernel::name_expression::NameCase;
 use ext4_core::FileOffset;
-use wdk_sys::{STATUS_ACCESS_DENIED, STATUS_INVALID_PARAMETER, STATUS_NOT_SUPPORTED};
+use wdk_sys::{STATUS_INVALID_PARAMETER, STATUS_NOT_SUPPORTED};
 
 use super::{
     ActiveFileObject, CREATE_DISPOSITION_SHIFT, CreateAccessCheck, CreateAction, CreateCompletion,
@@ -2150,58 +2150,6 @@ fn query_security_stack_preserves_file_object_information_and_length() {
             );
             assert_eq!(query.length().as_usize(), 256);
         }
-    }
-}
-
-#[test]
-fn query_security_stack_rejects_sacl_at_decode() {
-    let mut stack = wdk_sys::IO_STACK_LOCATION::default();
-    let mut file_object_storage = wdk_sys::FILE_OBJECT::default();
-    let file_object = NonNull::from(&mut file_object_storage);
-    stack.FileObject = file_object.as_ptr();
-    stack.Parameters.QuerySecurity = wdk_sys::_IO_STACK_LOCATION__bindgen_ty_1__bindgen_ty_18 {
-        SecurityInformation: wdk_sys::SACL_SECURITY_INFORMATION,
-        Length: 256,
-        ..Default::default()
-    };
-
-    let current = current_stack_fixture(&mut stack);
-    assert!(current.is_ok());
-    if let Ok(current) = current {
-        assert_eq!(
-            current
-                .query_security()
-                .err()
-                .map(crate::kernel::status::DriverError::ntstatus),
-            Some(STATUS_ACCESS_DENIED)
-        );
-    }
-}
-
-#[test]
-fn query_security_stack_rejects_unsupported_bits_at_decode() {
-    const LABEL_SECURITY_INFORMATION: wdk_sys::SECURITY_INFORMATION = 0x10;
-
-    let mut stack = wdk_sys::IO_STACK_LOCATION::default();
-    let mut file_object_storage = wdk_sys::FILE_OBJECT::default();
-    let file_object = NonNull::from(&mut file_object_storage);
-    stack.FileObject = file_object.as_ptr();
-    stack.Parameters.QuerySecurity = wdk_sys::_IO_STACK_LOCATION__bindgen_ty_1__bindgen_ty_18 {
-        SecurityInformation: LABEL_SECURITY_INFORMATION,
-        Length: 256,
-        ..Default::default()
-    };
-
-    let current = current_stack_fixture(&mut stack);
-    assert!(current.is_ok());
-    if let Ok(current) = current {
-        assert_eq!(
-            current
-                .query_security()
-                .err()
-                .map(crate::kernel::status::DriverError::ntstatus),
-            Some(STATUS_NOT_SUPPORTED)
-        );
     }
 }
 

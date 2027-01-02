@@ -16,7 +16,7 @@ use crate::{
     kernel::status::{DriverError, DriverResult},
     memory,
     memory::DriverVec,
-    security_descriptor::SecuritySelection,
+    security_descriptor::{OwnerAssignment, SecuritySelection, SetSecurityInput},
     state::{KernelDevice, KernelFileObject, KernelVpb},
 };
 
@@ -811,7 +811,7 @@ impl QueueContextOwnership {
     /// # Errors
     ///
     /// Returns an invariant error when this is not captured set-security metadata.
-    pub(super) fn set_security_parts(&self) -> DriverResult<(SecuritySelection, &[u8])> {
+    pub(super) fn set_security_parts(&self) -> DriverResult<SetSecurityInput<'_>> {
         match self {
             Self::Captured(context) => context.set_security_parts(),
             Self::Finalize(_) => Err(DriverError::InternalInvariantViolation),
@@ -1055,12 +1055,17 @@ impl QueueContext {
     /// # Errors
     ///
     /// Returns an invariant error when this context is not a file-scoped set-security request.
-    pub(super) fn set_security_parts(&self) -> DriverResult<(SecuritySelection, &[u8])> {
+    pub(super) fn set_security_parts(&self) -> DriverResult<SetSecurityInput<'_>> {
         match &self.prepared {
             PreparedRequest::SetSecurity {
                 selection,
                 descriptor,
-            } => Ok((*selection, descriptor.as_slice())),
+                owner,
+            } => Ok(SetSecurityInput {
+                selection: *selection,
+                descriptor: descriptor.as_slice(),
+                owner: *owner,
+            }),
             _ => Err(DriverError::InternalInvariantViolation),
         }
     }
@@ -1085,6 +1090,35 @@ fn authorize_symbolic_link(target: &ActiveIrp<'_>) -> Result<(), IrpCompletion> 
         target,
         wdk_sys::SE_CREATE_SYMBOLIC_LINK_PRIVILEGE,
     ))
+}
+
+/// Decides whether the issuing token may assign the captured descriptor's owner.
+/// # Errors
+/// Returns capture or token failures. A refused owner is a completed decision.
+#[cfg_attr(
+    not(test),
+    expect(
+        unsafe_code,
+        reason = "dispatch retains the IRP and the owned descriptor while native code checks the issuing token"
+    )
+)]
+fn requestor_owner_assignment(
+    _target: &ActiveIrp<'_>,
+    _descriptor: &CapturedSetSecurityDescriptor,
+) -> Result<OwnerAssignment, IrpCompletion> {
+    #[cfg(not(test))]
+    {
+        let status = unsafe {
+            // SAFETY: The active dispatch retains the IRP, and capture validated the descriptor.
+            ffi::ext4win_require_assignable_owner(
+                _target.irp.as_ptr(),
+                _descriptor.address.as_ptr().cast(),
+            )
+        };
+        OwnerAssignment::from_status(status).map_err(IrpCompletion::from_error)
+    }
+    #[cfg(test)]
+    Err(IrpCompletion::from_error(DriverError::NotSupported))
 }
 
 /// Performs the native privilege check on the active issuing context.
@@ -1331,6 +1365,8 @@ pub(crate) enum PreparedRequest {
         selection: SecuritySelection,
         /// Owned descriptor snapshot.
         descriptor: CapturedSetSecurityDescriptor,
+        /// Decision of the issuing token about a new owner.
+        owner: OwnerAssignment,
     },
     /// Volume shadow-copy consistency barrier; no requestor buffer is deferred.
     Snapshot,
@@ -1745,10 +1781,16 @@ impl PreparedRequest {
                     set.security_descriptor_source(),
                     set.selection(),
                 )?;
+                let owner = if set.selection().selects_owner() {
+                    requestor_owner_assignment(target, &descriptor)?
+                } else {
+                    OwnerAssignment::Unchanged
+                };
                 Ok((
                     Self::SetSecurity {
                         selection: set.selection(),
                         descriptor,
+                        owner,
                     },
                     QueueCancellationKey::File(
                         stack

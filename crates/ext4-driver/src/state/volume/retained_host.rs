@@ -32,6 +32,8 @@ use ext4_core::{
     WriteAdmission, WrittenMutation,
 };
 
+mod windows_security;
+
 /// Counts one direct-volume open whose share claim is gone, and returns its detached contexts.
 /// Native share admission needs the I/O Manager, so the fixture starts after Cleanup.
 pub(crate) fn closed_volume_handle(
@@ -212,6 +214,7 @@ fn streams_for(
     let updates = StreamMetadataUpdates::try_new(
         reserved.node_metadata_updates(),
         access.volume_geometry().cluster_size(),
+        access.attribute_source(),
     )?;
     match access.prepare_stream_publication(
         updates,
@@ -237,6 +240,7 @@ fn streams_for(
             let updates = StreamMetadataUpdates::try_new(
                 reserved.node_metadata_updates(),
                 access.volume_geometry().cluster_size(),
+                access.attribute_source(),
             )?;
             let StreamPublicationPreparation::Ready(streams) = access.prepare_stream_publication(
                 updates,
@@ -582,7 +586,11 @@ fn open_recipient<'mount>(
         Ok((pass.load_node_metadata(node)?, pass.read_xattrs(node)?))
     })?;
     let epoch = access.acquire_epoch()?.epoch().sequence();
-    let metadata = crate::metadata::WindowsNodeMetadata::from_ext4(metadata, &xattrs)?;
+    let metadata = crate::metadata::WindowsNodeMetadata::from_ext4(
+        metadata,
+        &xattrs,
+        access.attribute_source(),
+    )?;
     let stream = super::super::file_control_block::NodeStreamMetadata::try_from_snapshot(
         metadata,
         access.volume_geometry().cluster_size(),
@@ -1886,6 +1894,7 @@ fn unmapped_growth_uses_one_reservation_and_is_published_when_accepted() -> Driv
             let updates = StreamMetadataUpdates::try_new(
                 reserved.node_metadata_updates(),
                 access.volume_geometry().cluster_size(),
+                access.attribute_source(),
             )?;
             let StreamPublicationPreparation::Ready(streams) = access.prepare_stream_publication(
                 updates,
@@ -1943,6 +1952,7 @@ fn cached_growth_stays_exclusive_from_publication_until_its_copy_ends() -> Drive
             let updates = StreamMetadataUpdates::try_new(
                 reserved.node_metadata_updates(),
                 access.volume_geometry().cluster_size(),
+                access.attribute_source(),
             )?;
             let StreamPublicationPreparation::Ready(mut streams) = access
                 .prepare_stream_publication(

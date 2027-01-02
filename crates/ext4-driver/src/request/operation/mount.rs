@@ -137,6 +137,8 @@ struct MountRequestOperation {
     state: MountRequestState,
     /// Mount admission retained across lower I/O until publication transfers census membership.
     reservation: crate::state::MountReservation<'static>,
+    /// Access authority captured with the mount policy before recovery starts.
+    security: Option<ext4_control::SecurityModel>,
     /// Driver-lifetime event capability propagated into the mounted VCB and its streams.
     trace: crate::kernel::operational_trace::MountTrace,
 }
@@ -158,6 +160,7 @@ impl MountRequestOperation {
         match memory::boxed_try_map((owned, reservation), |(owned, reservation)| Self {
             state: MountRequestState::QueryLength { owned, admission },
             reservation,
+            security: None,
             trace: crate::kernel::operational_trace::MountTrace::new(trace),
         }) {
             Ok(operation) => {
@@ -219,6 +222,7 @@ impl MountRequestOperation {
                     Ok(policy) => policy,
                     Err(error) => return Self::fail(self.trace, owned, error),
                 };
+                self.security = Some(policy.security);
                 let now = match crate::kernel::time::mmp_time() {
                     Ok(now) => now,
                     Err(error) => return Self::fail(self.trace, owned, error),
@@ -331,6 +335,7 @@ impl MountRequestOperation {
                     self.reservation,
                     devices,
                     completed,
+                    self.security,
                     self.trace.provider(),
                     catalog,
                 );
@@ -522,6 +527,7 @@ impl MountRequestOperation {
         reservation: crate::state::MountReservation<'static>,
         devices: MountedStorage,
         completed: Box<ext4_core::CompletedMount>,
+        security: Option<ext4_control::SecurityModel>,
         trace: OperationalTrace,
         catalog: &mut crate::administration::MountDirectory<'_>,
     ) -> DriverResult<crate::state::KernelDevice> {
@@ -530,7 +536,11 @@ impl MountRequestOperation {
             return Err(DriverError::InvalidParameter);
         };
         let binding = crate::state::MountedVolumeBinding::from_completed_mount(
-            *completed, devices, trace, catalog,
+            *completed,
+            security.ok_or(DriverError::InternalInvariantViolation)?,
+            devices,
+            trace,
+            catalog,
         )?;
 
         let device = MountedVolumeDevice::publish_mount(
