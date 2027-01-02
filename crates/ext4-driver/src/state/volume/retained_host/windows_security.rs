@@ -1,12 +1,12 @@
 //! Windows descriptors resolved and stored on a real in-memory ext4 volume.
 
 use super::*;
-use crate::access_authority::{AccessAuthority, VolumeSecurity, detached_policy, store};
+use crate::access_authority::{AccessAuthority, VolumeSecurity, detached_policy};
 use crate::metadata::AttributeSource;
 use alloc::string::String;
 use core::ffi::c_void;
 use ext4_control::SecurityModel;
-use ext4_core::{FileSize, NewDirectoryMetadata};
+use ext4_core::NewDirectoryMetadata;
 use ext4_security::{NtDescriptor, VolumeTemplate};
 
 #[expect(
@@ -154,8 +154,11 @@ fn assign(
     node: NodeId,
     policy: &NtDescriptor,
 ) -> DriverResult<()> {
-    ordinary(access, disk, |pass, _actor| {
-        store(policy, pass, node).map_err(core_from_driver)
+    ordinary(access, disk, |pass, actor| {
+        actor
+            .security()
+            .store(policy, pass, node)
+            .map_err(core_from_driver)
     })
 }
 
@@ -371,21 +374,29 @@ fn equal_policies_share_one_attribute_block() -> DriverResult<()> {
     with_fixture(|actor, disk| {
         actor.with_access(|access| {
             let root = DirectoryNodeId::ROOT;
-            let policy =
+            let common =
                 descriptor("O:BAG:BAD:AI(A;ID;FA;;;BA)(A;ID;FA;;;SY)(A;ID;0x1301bf;;;AU)")?;
-            let mut files = alloc::vec::Vec::new();
-            for name in ["a", "b", "c"] {
+            let other = descriptor("O:BAG:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;FR;;;AU)(A;;FR;;;BU)")?;
+            let blocks = |access: &mut MountedVolumeAccess<'_>, disk: &mut Device, name, policy| {
                 let file = add(access, disk, root, name, 0o644, false)?;
-                assign(access, disk, file, &policy)?;
-                files.push(file);
-            }
-            let sizes = read(access, disk, |pass, _actor| {
-                files
-                    .iter()
-                    .map(|file| Ok(pass.load_node_metadata(*file)?.size()))
-                    .collect::<ext4_core::Result<alloc::vec::Vec<_>>>()
-            })?;
-            assert!(sizes.iter().all(|size| *size == FileSize::from_bytes(0)));
+                let before = access
+                    .acquire_epoch()?
+                    .epoch()
+                    .geometry()
+                    .free_cluster_count();
+                assign(access, disk, file, policy)?;
+                let after = access
+                    .acquire_epoch()?
+                    .epoch()
+                    .geometry()
+                    .free_cluster_count();
+                Ok::<_, DriverError>(before.as_u64().checked_sub(after.as_u64()))
+            };
+            assert_eq!(blocks(access, disk, "a", &common)?, Some(1));
+            assert_eq!(blocks(access, disk, "b", &other)?, Some(1));
+            // Each policy keeps its own donor.
+            assert_eq!(blocks(access, disk, "c", &common)?, Some(0));
+            assert_eq!(blocks(access, disk, "d", &other)?, Some(0));
             Ok(())
         })
     })

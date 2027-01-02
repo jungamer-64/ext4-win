@@ -2106,7 +2106,9 @@ impl PreparedHardLinkMutation {
             names.try_push(replaced)?;
         }
         if let Some(policy) = &self.policy {
-            crate::access_authority::store(policy, mutation, self.source_node)?;
+            operations
+                .security()
+                .store(policy, mutation, self.source_node)?;
         }
         let source = mutation.hard_link_source(self.source)?;
         let target_parent = mutation.directory(self.target_parent)?;
@@ -2803,7 +2805,7 @@ impl PreparedRenameMutation {
             ..
         } = self;
         if let Some(policy) = &policy {
-            crate::access_authority::store(policy, mutation, source_node)?;
+            operations.security().store(policy, mutation, source_node)?;
         }
         let target_parent_id = target_parent;
         let alias = crate::short_name::prepare(

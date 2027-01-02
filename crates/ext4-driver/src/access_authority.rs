@@ -15,7 +15,7 @@ use ext4_security::{IdentityMap, NtDescriptor, VolumeTemplate};
 use ext4_shared::Shared;
 
 use crate::kernel::status::{DriverError, DriverResult};
-use crate::memory::DriverVec;
+use crate::memory::{DriverVec, ShortLock};
 use crate::metadata::AttributeSource;
 
 /// Local name below `security.`. Linux reserves changes in that namespace to administrators.
@@ -32,6 +32,20 @@ pub(crate) struct VolumeSecurity {
     model: SecurityModel,
     /// Classification of the volume root, fixed by its first observation.
     template: AtomicU8,
+    /// Inodes that recently stored a policy, offered to others that store the same one.
+    donors: ShortLock<[Option<PolicyDonor>; DONOR_SLOTS]>,
+}
+
+/// Distinct policies remembered per volume. Ordinary trees use a few dozen at most.
+const DONOR_SLOTS: usize = 32;
+
+/// Advisory relation between a policy value and an inode that held it.
+#[derive(Clone, Copy, Debug)]
+struct PolicyDonor {
+    /// Hash of the complete persistent value. The core compares the bytes themselves.
+    hash: u64,
+    /// Inode that stored the value.
+    node: NodeId,
 }
 
 /// The root has not been classified yet.
@@ -47,7 +61,47 @@ impl VolumeSecurity {
         Self {
             model,
             template: AtomicU8::new(TEMPLATE_UNKNOWN),
+            donors: ShortLock::new([None; DONOR_SLOTS]),
         }
+    }
+
+    /// Stores the complete policy of one inode, sharing storage with an inode that recently
+    /// stored the same policy.
+    /// # Errors
+    /// Returns value, allocation or ext4 attribute staging failure.
+    pub(crate) fn store(
+        &self,
+        descriptor: &NtDescriptor,
+        mutation: &mut crate::request::DriverMutationPass<'_, '_, '_>,
+        node: NodeId,
+    ) -> DriverResult<()> {
+        let value = descriptor.to_value()?;
+        // FNV-1a: collisions only cost a failed comparison.
+        let hash = value.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+        let slot = usize::try_from(hash % 32).unwrap_or(0);
+        let donor = self.donors.with(|donors| {
+            donors
+                .get(slot)
+                .copied()
+                .flatten()
+                .filter(|donor| donor.hash == hash)
+        });
+        let target = mutation.node(node)?;
+        mutation.set_repeated_xattr(
+            target,
+            XattrName::new(XattrNamespace::Security, DESCRIPTOR_LOCAL_NAME)?,
+            XattrValue::new(&value)?,
+            donor.map(|donor| donor.node),
+        )?;
+        // An abandoned mutation leaves a donor that the core later rejects.
+        self.donors.with(|donors| {
+            if let Some(entry) = donors.get_mut(slot) {
+                *entry = Some(PolicyDonor { hash, node });
+            }
+        });
+        Ok(())
     }
 
     /// Mode bits describe Windows attributes only while they also decide access.
@@ -210,23 +264,6 @@ pub(crate) fn is_stored(observed: &NodeObservation) -> bool {
         .1
         .get_by_components(XattrNamespace::Security, DESCRIPTOR_LOCAL_NAME)
         .is_some()
-}
-
-/// Stores the complete policy of one inode.
-/// # Errors
-/// Returns value, allocation or ext4 attribute staging failure.
-pub(crate) fn store(
-    descriptor: &NtDescriptor,
-    mutation: &mut crate::request::DriverMutationPass<'_, '_, '_>,
-    node: NodeId,
-) -> DriverResult<()> {
-    let node = mutation.node(node)?;
-    let value = XattrValue::new(&descriptor.to_value()?)?;
-    Ok(mutation.set_xattr(
-        node,
-        XattrName::new(XattrNamespace::Security, DESCRIPTOR_LOCAL_NAME)?,
-        value,
-    )?)
 }
 
 /// Identity table and mount authority retained by one admitted operation.

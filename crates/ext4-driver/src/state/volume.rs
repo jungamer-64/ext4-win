@@ -809,9 +809,14 @@ impl MountedVolumeAccess<'_> {
         ))
     }
 
+    /// Access authority selected for this mounted session.
+    pub(crate) fn security(&self) -> &crate::access_authority::VolumeSecurity {
+        self.runtime.security.get()
+    }
+
     /// Authority of the Windows read-only attribute on this volume.
     pub(crate) fn attribute_source(&self) -> crate::metadata::AttributeSource {
-        self.runtime.security.get().attribute_source()
+        self.security().attribute_source()
     }
 
     /// Lends only projection storage. Each IRP supplies its own admitted mapping.

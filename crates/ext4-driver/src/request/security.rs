@@ -328,7 +328,7 @@ fn modify(
     if crate::access_authority::is_stored(&observed) && modified.bytes() == current.bytes() {
         return Ok(SetSecurityOutcome::Unchanged);
     }
-    crate::access_authority::store(&modified, mutation, request.node)?;
+    volume.store(&modified, mutation, request.node)?;
     Ok(SetSecurityOutcome::Staged)
 }
 

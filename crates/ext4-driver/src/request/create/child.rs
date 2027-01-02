@@ -223,7 +223,7 @@ impl<'a> AuthorizedChildCreation<'a> {
             operations.attribute_source(),
         )?;
         if let Some(descriptor) = &descriptor {
-            crate::access_authority::store(descriptor, mutation, node)?;
+            operations.security().store(descriptor, mutation, node)?;
         }
         let stored = crate::short_name::store(mutation, parent, &name, node, alias)?;
         let link = LinkChange::added(parent, &name, stored);
