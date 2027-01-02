@@ -144,9 +144,19 @@ impl WindowsNodeMetadata {
     pub(crate) const fn size(self) -> FileSize {
         self.inode.size()
     }
-    /// Coherent physical allocation charge.
+    /// Coherent physical allocation of the payload. Like NTFS, this leaves out the storage of
+    /// the access policy and other attributes.
     pub(crate) const fn allocation_size(self) -> FileAllocationSize {
-        self.inode.allocation_size()
+        FileAllocationSize::from_bytes(
+            self.inode
+                .allocation_size()
+                .bytes()
+                .saturating_sub(self.inode.attribute_allocation().bytes()),
+        )
+    }
+    /// Coherent physical allocation charged for extended attributes.
+    pub(crate) const fn attribute_allocation(self) -> FileAllocationSize {
+        self.inode.attribute_allocation()
     }
     /// Coherent POSIX ownership and mode.
     pub(crate) const fn security(self) -> Ext4Security {

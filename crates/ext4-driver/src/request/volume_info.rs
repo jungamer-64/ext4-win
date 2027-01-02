@@ -232,7 +232,12 @@ fn prepare_query(
                 ),
                 QueryVolumeInformationClass::Attribute => {
                     let profile = operations.mounted_profile();
-                    pack_attribute_information(output, profile.access(), profile.has_user_quotas())
+                    pack_attribute_information(
+                        output,
+                        profile.access(),
+                        profile.has_user_quotas(),
+                        operations.security().model(),
+                    )
                 }
                 QueryVolumeInformationClass::Control => {
                     let profile = operations.mounted_profile();
@@ -821,6 +826,7 @@ fn pack_attribute_information(
     output: &mut [u8],
     access: ext4_core::MediaAccess,
     has_user_quotas: bool,
+    security: ext4_control::SecurityModel,
 ) -> DriverResult<IrpCompletion> {
     let header = core::mem::offset_of!(FILE_FS_ATTRIBUTE_INFORMATION, FileSystemName);
     let name_len = FILE_SYSTEM_NAME
@@ -857,6 +863,11 @@ fn pack_attribute_information(
                 wdk_sys::FILE_VOLUME_QUOTAS
             } else {
                 0
+            }
+            | match security {
+                // Windows offers its permission editor only where access lists persist.
+                ext4_control::SecurityModel::Nt => wdk_sys::FILE_PERSISTENT_ACLS,
+                ext4_control::SecurityModel::Posix => 0,
             }
             | match access {
                 ext4_core::MediaAccess::ReadWrite => wdk_sys::FILE_SUPPORTS_POSIX_UNLINK_RENAME,
@@ -1005,12 +1016,18 @@ mod tests {
         pack_attribute_information, pack_control_information, pack_device_information,
         volume_label_from_file_fs_label,
     };
+    use ext4_control::SecurityModel;
     use ext4_core::{Ext4VolumeLabel, FilesystemUuid};
 
     #[test]
     fn native_volume_information_reports_read_only_user_quota_support() -> Result<(), DriverError> {
         let mut attributes = [0_u8; 32];
-        pack_attribute_information(&mut attributes, ext4_core::MediaAccess::ReadOnly, true)?;
+        pack_attribute_information(
+            &mut attributes,
+            ext4_core::MediaAccess::ReadOnly,
+            true,
+            SecurityModel::Posix,
+        )?;
         let writer = LittleEndianInput::new(&attributes);
         assert_ne!(
             writer.read_u32(WireOffset::new(0))? & wdk_sys::FILE_VOLUME_QUOTAS,
@@ -1558,14 +1575,19 @@ mod tests {
     fn attribute_information_reports_read_only_media() {
         let mut buffer = [0; 128];
         assert!(
-            pack_attribute_information(&mut buffer, ext4_core::MediaAccess::ReadOnly, false)
-                .is_ok()
+            pack_attribute_information(
+                &mut buffer,
+                ext4_core::MediaAccess::ReadOnly,
+                false,
+                SecurityModel::Posix
+            )
+            .is_ok()
         );
         let attributes = LittleEndianInput::new(&buffer).read_u32(WireOffset::new(
             core::mem::offset_of!(wdk_sys::FILE_FS_ATTRIBUTE_INFORMATION, FileSystemAttributes),
         ));
         assert!(
-            matches!(attributes, Ok(flags) if flags & wdk_sys::FILE_READ_ONLY_VOLUME != 0 && flags & wdk_sys::FILE_SUPPORTS_POSIX_UNLINK_RENAME == 0)
+            matches!(attributes, Ok(flags) if flags & wdk_sys::FILE_READ_ONLY_VOLUME != 0 && flags & (wdk_sys::FILE_SUPPORTS_POSIX_UNLINK_RENAME | wdk_sys::FILE_PERSISTENT_ACLS) == 0)
         );
     }
 
@@ -1576,6 +1598,7 @@ mod tests {
             buffer.as_mut_slice(),
             ext4_core::MediaAccess::ReadWrite,
             false,
+            SecurityModel::Nt,
         );
         assert_eq!(written, IrpCompletion::from_usize(20));
         let attributes = LittleEndianInput::new(buffer.as_slice()).read_u32(WireOffset::new(
@@ -1584,6 +1607,7 @@ mod tests {
         assert!(attributes.is_ok());
         if let Ok(attributes) = attributes {
             assert_ne!(attributes & wdk_sys::FILE_SUPPORTS_HARD_LINKS, 0);
+            assert_ne!(attributes & wdk_sys::FILE_PERSISTENT_ACLS, 0);
             assert_ne!(attributes & wdk_sys::FILE_SUPPORTS_POSIX_UNLINK_RENAME, 0);
             assert_ne!(attributes & wdk_sys::FILE_SUPPORTS_OPEN_BY_FILE_ID, 0);
             assert_ne!(attributes & wdk_sys::FILE_SUPPORTS_CASE_SENSITIVE_DIRS, 0);
@@ -1603,20 +1627,35 @@ mod tests {
 
         let mut exact = [0xA5; 20];
         assert_eq!(
-            pack_attribute_information(&mut exact, ext4_core::MediaAccess::ReadWrite, false),
+            pack_attribute_information(
+                &mut exact,
+                ext4_core::MediaAccess::ReadWrite,
+                false,
+                SecurityModel::Nt
+            ),
             IrpCompletion::from_usize(20)
         );
         assert_eq!(buffer.get(..20), Some(exact.as_slice()));
 
         let mut short = [0xA5; 19];
         assert_eq!(
-            pack_attribute_information(&mut short, ext4_core::MediaAccess::ReadWrite, false),
+            pack_attribute_information(
+                &mut short,
+                ext4_core::MediaAccess::ReadWrite,
+                false,
+                SecurityModel::Nt
+            ),
             IrpCompletion::buffer_overflow(19)
         );
         assert_eq!(buffer.get(..19), Some(short.as_slice()));
         let mut header_only = [0xA5; 12];
         assert_eq!(
-            pack_attribute_information(&mut header_only, ext4_core::MediaAccess::ReadWrite, false),
+            pack_attribute_information(
+                &mut header_only,
+                ext4_core::MediaAccess::ReadWrite,
+                false,
+                SecurityModel::Nt
+            ),
             IrpCompletion::buffer_overflow(12)
         );
         assert_eq!(buffer.get(..12), Some(header_only.as_slice()));
@@ -1625,7 +1664,8 @@ mod tests {
             pack_attribute_information(
                 &mut missing_header,
                 ext4_core::MediaAccess::ReadWrite,
-                false
+                false,
+                SecurityModel::Nt
             ),
             Err(DriverError::InfoLengthMismatch)
         );

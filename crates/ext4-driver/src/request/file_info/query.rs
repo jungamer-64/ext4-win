@@ -717,8 +717,10 @@ pub(super) struct FileMetadata {
     pub(super) kind: FileMetadataKind,
     /// Payload size in bytes.
     pub(super) size: FileSize,
-    /// ext4 allocation charge in bytes.
+    /// Physical allocation of the payload in bytes.
     pub(super) allocation_size: FileAllocationSize,
+    /// Physical allocation charged for extended attributes, which only Linux reports.
+    pub(super) attribute_allocation: FileAllocationSize,
     /// POSIX security metadata retained for metadata mutations.
     pub(super) security: Ext4Security,
     /// ext4 inode timestamps.
@@ -754,7 +756,7 @@ impl FileMetadata {
         streams: crate::kernel::stream::StreamSizes,
     ) -> DriverResult<ext4_control::stat::PosixStat> {
         let bytes = |value| u64::try_from(value).map_err(|_| DriverError::InvalidBufferSize);
-        let (size, allocation) = match self.kind {
+        let (size, payload) = match self.kind {
             FileMetadataKind::File => (
                 bytes(streams.file_size())?,
                 bytes(streams.allocation_charge())?,
@@ -771,7 +773,9 @@ impl FileMetadata {
             gid: owner.gid().as_u32(),
             links: self.links_count.on_disk_count(),
             size,
-            allocation,
+            allocation: payload
+                .checked_add(self.attribute_allocation.bytes())
+                .ok_or(DriverError::InvalidBufferSize)?,
             accessed: self.times.accessed().seconds(),
             modified: self.times.modified().seconds(),
             changed: self.times.changed().seconds(),
@@ -862,6 +866,7 @@ impl From<WindowsNodeMetadata> for FileMetadata {
             kind,
             size: snapshot.size(),
             allocation_size: snapshot.allocation_size(),
+            attribute_allocation: snapshot.attribute_allocation(),
             security: snapshot.security(),
             times: snapshot.times(),
             links_count: snapshot.links_count(),

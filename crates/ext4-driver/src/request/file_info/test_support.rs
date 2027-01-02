@@ -31,6 +31,7 @@ pub(super) fn test_metadata_with_permissions(
         kind,
         size: FileSize::from_bytes(0),
         allocation_size: FileAllocationSize::from_bytes(0),
+        attribute_allocation: FileAllocationSize::from_bytes(0),
         security: Ext4Security::new(
             Ext4Owner::new(Ext4Uid::from_u32(0), Ext4Gid::from_u32(0)),
             Ext4Permissions::new(permissions).ok()?,
