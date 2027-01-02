@@ -106,26 +106,104 @@ fn write_single_payload_transaction(
     home: u32,
     payload: &[u8; BLOCK_BYTES],
 ) -> Result<()> {
+    write_home_images_transaction(journal, start, sequence, home, &[payload])
+}
+
+/// Writes one descriptor that logs every image for the same home, in order, and its commit.
+/// # Errors
+/// Returns an unrepresentable or truncated fixture range.
+fn write_home_images_transaction(
+    journal: &mut [u8],
+    start: u32,
+    sequence: u32,
+    home: u32,
+    images: &[&[u8; BLOCK_BYTES]],
+) -> Result<()> {
     let seed = journal_checksum_seed(journal)?;
     let uuid = journal
         .get(JOURNAL_SUPER + 0x30..JOURNAL_SUPER + 0x40)
-        .ok_or(Error::DeviceRange)?;
+        .ok_or(Error::DeviceRange)?
+        .to_vec();
     let mut descriptor = control_block(1, sequence)?;
-    put(&mut descriptor, 12, &home.to_be_bytes())?;
-    put(&mut descriptor, 16, &8_u32.to_be_bytes())?;
-    let checksum = fixture_crc32c(fixture_crc32c(seed, &sequence.to_be_bytes()), payload);
-    put(&mut descriptor, 24, &checksum.to_be_bytes())?;
-    put(&mut descriptor, 28, uuid)?;
+    let mut logical = start;
+    let tags = descriptor.get_mut(12..).ok_or(Error::DeviceRange)?;
+    for (index, (tag, image)) in tags
+        .as_chunks_mut::<32>()
+        .0
+        .iter_mut()
+        .zip(images)
+        .enumerate()
+    {
+        // Every tag carries its UUID; only the last one has LAST_TAG.
+        let last = images.len().checked_sub(1) == Some(index);
+        let flags = if last { 8_u32 } else { 0 };
+        put(tag, 0, &home.to_be_bytes())?;
+        put(tag, 4, &flags.to_be_bytes())?;
+        let checksum = fixture_crc32c(
+            fixture_crc32c(seed, &sequence.to_be_bytes()),
+            image.as_slice(),
+        );
+        put(tag, 12, &checksum.to_be_bytes())?;
+        put(tag, 16, &uuid)?;
+        logical = logical.checked_add(1).ok_or(Error::DeviceRange)?;
+        put(journal, block_offset(logical)?, image.as_slice())?;
+    }
     let tail = fixture_crc32c(seed, &descriptor);
     put(&mut descriptor, BLOCK_BYTES - 4, &tail.to_be_bytes())?;
     put(journal, block_offset(start)?, &descriptor)?;
-    let data = start.checked_add(1).ok_or(Error::DeviceRange)?;
-    put(journal, block_offset(data)?, payload)?;
     write_commit(
         journal,
-        data.checked_add(1).ok_or(Error::DeviceRange)?,
+        logical.checked_add(1).ok_or(Error::DeviceRange)?,
         sequence,
     )
+}
+
+/// Data journaling can log one home through its file mapping and again through the device.
+#[test]
+fn the_last_image_of_a_home_wins_within_one_transaction() -> Result<()> {
+    for access in JOURNALED_MODES {
+        let mut fixture = Fixture::new()?;
+        let file = fixture.a;
+        let marker = [0x5c; BLOCK_BYTES];
+        fixture.mutate(|pass| {
+            let file = pass.file(file)?;
+            pass.write_file_range(file, FileOffset::ZERO, &marker)
+        })?;
+        let home = fixture
+            .disk
+            .filesystem
+            .as_chunks::<BLOCK_BYTES>()
+            .0
+            .iter()
+            .position(|block| *block == marker)
+            .ok_or(Error::DeviceRange)?;
+        let home = u32::try_from(home).map_err(|_| Error::ArithmeticOverflow)?;
+        let journal = &mut fixture.disk.journal;
+        let first = be32(
+            journal.get(JOURNAL_SUPER..).ok_or(Error::DeviceRange)?,
+            0x14,
+        )?;
+        set_tail(journal, first, 79)?;
+        write_home_images_transaction(
+            journal,
+            first,
+            79,
+            home,
+            &[&[0x31; BLOCK_BYTES], &[0x32; BLOCK_BYTES]],
+        )?;
+        let (profile, epoch, coordinator, _mmp) = fixture.disk.mount(access)?.into_parts();
+        fixture.profile = profile;
+        fixture.cache = MetadataCache::try_new(&epoch)?;
+        fixture.epoch = epoch;
+        fixture.coordinator = coordinator;
+        let mut actual = [0; BLOCK_BYTES];
+        assert_eq!(
+            fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut actual))?,
+            ReadBytes::from_usize(BLOCK_BYTES)
+        );
+        assert!(actual.iter().all(|&byte| byte == 0x32));
+    }
+    Ok(())
 }
 
 #[test]

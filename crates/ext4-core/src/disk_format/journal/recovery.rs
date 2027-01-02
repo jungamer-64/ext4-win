@@ -1042,9 +1042,12 @@ impl JournalRecoveryOperation {
     }
 
     /// Parses descriptor tags into the transaction-bounded preallocated address vector.
+    /// One transaction can log a home block more than once, for example through its file and
+    /// device mappings under data journaling. Replay writes homes in log order, so the last
+    /// image wins.
     /// # Errors
     ///
-    /// Returns an error for invalid tags, targets, duplicates, capacity, or ring arithmetic.
+    /// Returns an error for invalid tags, targets, capacity, or ring arithmetic.
     fn process_descriptor(&mut self, block: &[u8]) -> Result<()> {
         let descriptor_cursor = self.journal.data.next_logical(self.walk.cursor)?;
         let start = self.tags.len();
@@ -1054,9 +1057,6 @@ impl JournalRecoveryOperation {
         let mut payload_cursor = descriptor_cursor;
         journal.data.for_each_descriptor_tag(block, |tag| {
             journal.data.validate_replay_target(tag.block)?;
-            if tags.iter().any(|existing| existing.home == tag.block) {
-                return Err(Error::JournalCorrupt);
-            }
             let recovery_tag = RecoveryTag {
                 home: tag.block,
                 journal_block: payload_cursor,
